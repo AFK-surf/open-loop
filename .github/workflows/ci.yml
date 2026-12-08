@@ -46,7 +46,7 @@ jobs:
 
       - name: Install OTP, Gleam and rebar3 (cache miss only)
         if: steps.beam.outputs.cache-hit != 'true'
-        uses: erlef/setup-beam@54075bcc5e429e4758d363f27d099f55d843f124 # v1.24.1
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           version-type: strict
           otp-version: ${{ env.OTP_VERSION }}
