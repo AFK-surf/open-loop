@@ -144,6 +144,7 @@ pub type BuildRun {
     cycle: Int,
     monoid_chat: Option(String),
     branch: String,
+    head_sha: Option(String),
     pr_url: Option(String),
     pr_number: Option(Int),
     metric_before: Int,
@@ -283,15 +284,14 @@ pub fn validate_repo(raw: String) -> Result(String, String) {
 }
 
 /// Parse and bind a reported PR URL (and optional PR number) to `repo`:
-/// - `dry-run://<repo>/...` -> explicit dry-run PR (`dry_run = True`).
-/// - `https://github.com/<owner>/<name>/pull/<num>` -> verifies `<owner>/<name>` matches `repo`,
-///   extracts `<num>`, and rejects mismatched explicit `pr_number`.
-/// - Other `http(s)://.../pull/<num>` (e.g. GitHub Enterprise) -> extracts `<num>` and checks consistency.
+/// - `dry-run://<repo>/...` -> explicit dry-run PR (`dry_run = True`, host = `"dry-run"`).
+/// - `https://<host>/<owner>/<name>/pull/<num>` -> verifies `<owner>/<name>` matches `repo`,
+///   extracts `<num>` and lowercase `<host>` (without port), and rejects mismatched explicit `pr_number`.
 pub fn parse_pr_ref(
   repo: String,
   raw_url: String,
   pr_number_opt: Option(Int),
-) -> Result(#(String, Option(Int), Bool), String) {
+) -> Result(#(String, Option(Int), Bool, String), String) {
   let trimmed = string.trim(raw_url)
   case string.starts_with(trimmed, "dry-run://") {
     True -> {
@@ -302,7 +302,7 @@ pub fn parse_pr_ref(
           string.lowercase(repo) <> "/",
         )
       {
-        True -> Ok(#(trimmed, pr_number_opt, True))
+        True -> Ok(#(trimmed, pr_number_opt, True, "dry-run"))
         False -> Error("dry-run PR URL must belong to repo " <> repo)
       }
     }
@@ -330,7 +330,12 @@ pub fn parse_pr_ref(
             string.split(clean2, "/")
             |> list.filter(fn(s) { s != "" })
           case parts {
-            [_host, owner, name, "pull", num_str, ..] -> {
+            [raw_host, owner, name, "pull", num_str, ..] -> {
+              let host_lc = string.lowercase(raw_host)
+              let url_host = case string.split_once(host_lc, ":") {
+                Ok(#(h, _)) -> h
+                Error(_) -> host_lc
+              }
               let url_repo = owner <> "/" <> name
               case string.lowercase(url_repo) == string.lowercase(repo) {
                 False ->
@@ -353,7 +358,7 @@ pub fn parse_pr_ref(
                             <> int.to_string(parsed_num)
                             <> ")",
                           )
-                        _ -> Ok(#(trimmed, Some(parsed_num), False))
+                        _ -> Ok(#(trimmed, Some(parsed_num), False, url_host))
                       }
                     _ ->
                       Error(
@@ -1026,6 +1031,7 @@ pub fn build_run_to_json(r: BuildRun) -> Json {
     #("cycle", json.int(r.cycle)),
     #("monoid_chat", json.nullable(r.monoid_chat, json.string)),
     #("branch", json.string(r.branch)),
+    #("head_sha", json.nullable(r.head_sha, json.string)),
     #("pr_url", json.nullable(r.pr_url, json.string)),
     #("pr_number", json.nullable(r.pr_number, json.int)),
     #("metric_before", json.int(r.metric_before)),
@@ -1048,6 +1054,11 @@ pub fn build_run_decoder() -> Decoder(BuildRun) {
     decode.optional(decode.string),
   )
   use branch <- decode.field("branch", decode.string)
+  use head_sha <- decode.optional_field(
+    "head_sha",
+    None,
+    decode.optional(decode.string),
+  )
   use pr_url <- decode.field("pr_url", decode.optional(decode.string))
   use pr_number <- decode.field("pr_number", decode.optional(decode.int))
   use metric_before <- decode.optional_field("metric_before", 0, decode.int)
@@ -1066,6 +1077,7 @@ pub fn build_run_decoder() -> Decoder(BuildRun) {
     cycle:,
     monoid_chat:,
     branch:,
+    head_sha:,
     pr_url:,
     pr_number:,
     metric_before:,

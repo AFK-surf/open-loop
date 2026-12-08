@@ -448,6 +448,13 @@ pub fn all() -> List(Op) {
         Param("pr_url", Body, Str, True, "Pull request URL"),
         Param("pr_number", Body, IntType, False, "Optional pull request number"),
         Param(
+          "head_sha",
+          Body,
+          Str,
+          False,
+          "Verified head commit SHA of the PR (required for live GitHub auto-merge)",
+        ),
+        Param(
           "test_summary",
           Body,
           Str,
@@ -1038,6 +1045,7 @@ fn run_report_pr(
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
   use pr_url <- result.try(req_string_bounded(args, "pr_url", 400))
   use pr_number <- result.try(opt_int(args, "pr_number"))
+  use head_sha <- result.try(opt_string(args, "head_sha"))
   use test_summary_opt <- result.try(opt_string(args, "test_summary"))
   let test_summary = test_summary_opt |> option.unwrap("")
   use log_excerpt_opt <- result.try(opt_string(args, "log_excerpt"))
@@ -1047,7 +1055,15 @@ fn run_report_pr(
     |> result.map_error(map_worker_error),
   )
   use #(loop, run) <- result.try(
-    worker.report_pr(w, run_id, pr_url, pr_number, test_summary, log_excerpt)
+    worker.report_pr(
+      w,
+      run_id,
+      pr_url,
+      pr_number,
+      head_sha,
+      test_summary,
+      log_excerpt,
+    )
     |> result.map_error(map_worker_error),
   )
   Ok(OpResult(
@@ -1523,9 +1539,8 @@ fn opt_string(
   case dict.get(args, key) {
     Error(_) -> Ok(None)
     Ok(d) ->
-      case decode.run(d, decode.optional(decode.string)) {
-        Ok(None) -> Ok(None)
-        Ok(Some(s)) ->
+      case decode.run(d, decode.string) {
+        Ok(s) ->
           case string.trim(s) {
             "" -> Ok(None)
             trimmed -> Ok(Some(trimmed))
@@ -1553,7 +1568,8 @@ fn opt_int(
   case dict.get(args, key) {
     Error(_) -> Ok(None)
     Ok(d) ->
-      decode.run(d, decode.optional(decode.int))
+      decode.run(d, decode.int)
+      |> result.map(Some)
       |> result.replace_error(InvalidArgument(
         "field must be an integer: " <> key,
       ))
@@ -1567,8 +1583,7 @@ fn opt_int_dict(
   case dict.get(args, key) {
     Error(_) -> Ok(dict.new())
     Ok(d) ->
-      decode.run(d, decode.optional(decode.dict(decode.string, decode.int)))
-      |> result.map(fn(o) { option.unwrap(o, dict.new()) })
+      decode.run(d, decode.dict(decode.string, decode.int))
       |> result.replace_error(InvalidArgument(
         "field must be a map of string to integer: " <> key,
       ))
@@ -1582,8 +1597,7 @@ fn opt_string_list(
   case dict.get(args, key) {
     Error(_) -> Ok([])
     Ok(d) ->
-      decode.run(d, decode.optional(decode.list(decode.string)))
-      |> result.map(fn(o) { option.unwrap(o, []) })
+      decode.run(d, decode.list(decode.string))
       |> result.replace_error(InvalidArgument(
         "field must be a list of strings: " <> key,
       ))

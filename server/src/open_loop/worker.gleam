@@ -33,7 +33,8 @@ import open_loop/model.{
 import open_loop/monoid.{type MonoidClient}
 import open_loop/store.{type Store}
 import open_loop/vcs.{
-  type VcsProvider, MergePending, MergeSucceeded, PrClosed, PrMerged, PrOpen,
+  type VcsProvider, ChecksFailed, ChecksPassed, ChecksPending, MergePending,
+  MergeSucceeded, PrClosed, PrMerged, PrOpen,
 }
 
 pub type RuntimeDeps {
@@ -100,6 +101,7 @@ type Message {
     run_id: String,
     pr_url: String,
     pr_number: Option(Int),
+    head_sha: Option(String),
     test_summary: String,
     log_excerpt: String,
     reply: Subject(Result(#(Loop, BuildRun), WorkerError)),
@@ -258,6 +260,7 @@ pub fn report_pr(
   run_id: String,
   pr_url: String,
   pr_number: Option(Int),
+  head_sha: Option(String),
   test_summary: String,
   log_excerpt: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
@@ -265,6 +268,7 @@ pub fn report_pr(
     run_id:,
     pr_url:,
     pr_number:,
+    head_sha:,
     test_summary:,
     log_excerpt:,
     reply: _,
@@ -385,13 +389,22 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       process.send(reply, res)
       actor.continue(next_state)
     }
-    ReportPr(run_id, pr_url, pr_number, test_summary, log_excerpt, reply) -> {
+    ReportPr(
+      run_id,
+      pr_url,
+      pr_number,
+      head_sha,
+      test_summary,
+      log_excerpt,
+      reply,
+    ) -> {
       let res =
         do_report_pr(
           state,
           run_id,
           pr_url,
           pr_number,
+          head_sha,
           test_summary,
           log_excerpt,
         )
@@ -1077,88 +1090,102 @@ fn step_building_check(
   force_prompt: Bool,
 ) -> #(State, Result(AdvanceOutcome, WorkerError)) {
   let now = now_ms()
-  let runs =
+  case
     store.list_runs(state.deps.store, state.loop_id)
-    |> result.unwrap([])
-  let active_run =
-    runs
-    |> list.reverse
-    |> list.find(fn(r) { r.status == "running" && r.cycle == loop.cycle })
-    |> option.from_result
+    |> result.map_error(map_store_err)
+  {
+    Error(e) -> #(state, Error(e))
+    Ok(runs) -> {
+      let active_run =
+        runs
+        |> list.reverse
+        |> list.find(fn(r) { r.status == "running" && r.cycle == loop.cycle })
+        |> option.from_result
 
-  // Recover pre-upgrade legacy builds or runs without any addressable Monoid chat.
-  case loop.monoid_chat, active_run {
-    None, _ | _, None -> {
-      let reason = "recovered interrupted build without active Monoid chat"
-      case active_run {
-        Some(r) -> {
-          let interrupted =
-            BuildRun(
-              ..r,
-              status: "interrupted",
-              test_summary: reason,
-              finished_at_ms: Some(now),
-            )
-          let _ = store.put_run(state.deps.store, interrupted)
-          Nil
+      // Recover pre-upgrade legacy builds or runs without any addressable Monoid chat
+      // ONLY after confirming store read succeeded and no active run/chat exists.
+      case loop.monoid_chat, active_run {
+        None, _ | _, None -> {
+          let reason = "recovered interrupted build without active Monoid chat"
+          case active_run {
+            Some(r) -> {
+              let interrupted =
+                BuildRun(
+                  ..r,
+                  status: "interrupted",
+                  test_summary: reason,
+                  finished_at_ms: Some(now),
+                )
+              let _ = store.put_run(state.deps.store, interrupted)
+              Nil
+            }
+            None -> Nil
+          }
+          case model.transition(loop, BuildFailed(reason), now) {
+            Ok(recovered) ->
+              case save_loop(state, recovered) {
+                Ok(saved) -> #(
+                  State(..state, last_prompt_key: None, prompt_in_flight: None),
+                  Ok(AdvanceOutcome(
+                    loop: saved,
+                    action: "recovered_orphaned_build",
+                    suggestion: None,
+                    solution: None,
+                    run: None,
+                    reflection: None,
+                  )),
+                )
+                Error(e) -> #(state, Error(e))
+              }
+            Error(e) -> #(state, Error(WorkerConflict(e)))
+          }
         }
-        None -> Nil
-      }
-      case model.transition(loop, BuildFailed(reason), now) {
-        Ok(recovered) ->
-          case save_loop(state, recovered) {
-            Ok(saved) -> #(
-              State(..state, last_prompt_key: None, prompt_in_flight: None),
+        Some(chat_ref), Some(run) -> {
+          // If the server restarted after persisting Building but before `send_turn` completed,
+          // `log_excerpt` is still `"dispatching"`: re-dispatch build_prompt idempotently.
+          let should_dispatch = run.log_excerpt == "dispatching" || force_prompt
+          case should_dispatch {
+            False -> #(
+              state,
               Ok(AdvanceOutcome(
-                loop: saved,
-                action: "recovered_orphaned_build",
+                loop:,
+                action: "awaiting_monoid_pr",
                 suggestion: None,
                 solution: None,
-                run: None,
+                run: Some(run),
                 reflection: None,
               )),
             )
-            Error(e) -> #(state, Error(e))
-          }
-        Error(e) -> #(state, Error(WorkerConflict(e)))
-      }
-    }
-    Some(chat_ref), Some(run) -> {
-      // If the server restarted after persisting Building but before `send_turn` completed,
-      // `log_excerpt` is still `"dispatching"`: re-dispatch build_prompt idempotently.
-      let next_state = case run.log_excerpt == "dispatching" || force_prompt {
-        True -> {
-          let sol_opt =
-            store.list_solutions(state.deps.store, state.loop_id)
-            |> result.unwrap([])
-            |> list.find(fn(s) { s.id == run.solution_id })
-            |> option.from_result
-          case sol_opt {
-            Some(sol) ->
-              dispatch_build_async(
-                state,
-                loop,
-                sol,
-                run,
-                chat_ref,
-                force_prompt,
-              )
-            None -> state
+            True ->
+              case
+                store.list_solutions(state.deps.store, state.loop_id)
+                |> result.map_error(map_store_err)
+              {
+                Error(e) -> #(state, Error(e))
+                Ok(solutions) -> {
+                  let next_state = case
+                    list.find(solutions, fn(s) { s.id == run.solution_id })
+                  {
+                    Ok(sol) ->
+                      dispatch_build_async(state, loop, sol, run, chat_ref)
+                    Error(_) -> state
+                  }
+                  #(
+                    next_state,
+                    Ok(AdvanceOutcome(
+                      loop:,
+                      action: "awaiting_monoid_pr",
+                      suggestion: None,
+                      solution: None,
+                      run: Some(run),
+                      reflection: None,
+                    )),
+                  )
+                }
+              }
           }
         }
-        False -> state
       }
-      #(
-        next_state,
-        Ok(AdvanceOutcome(
-          loop:,
-          action: "awaiting_monoid_pr",
-          suggestion: None,
-          solution: None,
-          run: Some(run),
-          reflection: None,
-        )),
-      )
     }
   }
 }
@@ -1169,12 +1196,12 @@ fn dispatch_build_async(
   sol: Solution,
   run: BuildRun,
   chat_ref: String,
-  force: Bool,
 ) -> State {
   let key = "building:" <> run.id
-  case force || state.prompt_in_flight != Some(key) {
-    False -> state
-    True -> {
+  // Always honor per-run in-flight mutex (even on manual advance) to prevent concurrent duplicate sends.
+  case state.prompt_in_flight == Some(key) {
+    True -> state
+    False -> {
       let reply_to = state.self
       let deps = state.deps
       let _ =
@@ -1201,11 +1228,21 @@ fn step_approve_top_solution(
   {
     Error(e) -> #(state, Error(e))
     Ok(solutions) -> {
-      let cycle_sols =
+      // Re-entrant crash recovery: if a previous approval already marked a current-cycle
+      // solution `"approved"` before persisting Building, resume approving that same solution first.
+      let already_approved =
+        list.filter(solutions, fn(s) {
+          s.cycle == loop.cycle && s.status == "approved"
+        })
+      let proposed =
         list.filter(solutions, fn(s) {
           s.cycle == loop.cycle && s.status == "proposed"
         })
-      case list.last(cycle_sols) {
+      let candidate = case list.last(already_approved) {
+        Ok(sol) -> Ok(sol)
+        Error(_) -> list.last(proposed)
+      }
+      case candidate {
         Error(_) -> #(
           state,
           Error(WorkerConflict(
@@ -1259,7 +1296,10 @@ fn do_approve_solution(
       )),
     )
     use _ <- result.try(
-      case sol.cycle == loop.cycle && sol.status == "proposed" {
+      case
+        sol.cycle == loop.cycle
+        && { sol.status == "proposed" || sol.status == "approved" }
+      {
         True -> Ok(Nil)
         False ->
           Error(WorkerConflict(
@@ -1269,37 +1309,56 @@ fn do_approve_solution(
       },
     )
     let approved_sol = Solution(..sol, status: "approved")
-    use _ <- result.try(
-      store.put_solution(state.deps.store, approved_sol)
-      |> result.map_error(map_store_err),
-    )
+    use _ <- result.try(case sol.status == "approved" {
+      True -> Ok(approved_sol)
+      False ->
+        store.put_solution(state.deps.store, approved_sol)
+        |> result.map_error(map_store_err)
+    })
     use building_loop <- result.try(
       model.transition(loop, SolutionApproved, now)
       |> result.map_error(WorkerConflict),
     )
-    let run_id = "run_" <> int.to_string(now) <> "_" <> random_hex(4)
-    let branch = "open-loop/" <> loop.id <> "-c" <> int.to_string(loop.cycle)
-    let running_run =
-      BuildRun(
-        id: run_id,
-        loop_id: state.loop_id,
-        solution_id: approved_sol.id,
-        cycle: building_loop.cycle,
-        monoid_chat: Some(chat_ref),
-        branch:,
-        pr_url: None,
-        pr_number: None,
-        metric_before: building_loop.current_value,
-        test_summary: "dispatched to Monoid chat " <> chat_ref,
-        status: "running",
-        started_at_ms: now,
-        finished_at_ms: None,
-        log_excerpt: "dispatching",
-      )
-    use saved_run <- result.try(
-      store.put_run(state.deps.store, running_run)
+    use existing_runs <- result.try(
+      store.list_runs(state.deps.store, state.loop_id)
       |> result.map_error(map_store_err),
     )
+    let existing_run =
+      existing_runs
+      |> list.reverse
+      |> list.find(fn(r) {
+        r.cycle == building_loop.cycle
+        && r.solution_id == approved_sol.id
+        && r.status == "running"
+      })
+    use saved_run <- result.try(case existing_run {
+      Ok(r) -> Ok(r)
+      Error(_) -> {
+        let run_id = "run_" <> int.to_string(now) <> "_" <> random_hex(4)
+        let branch =
+          "open-loop/" <> loop.id <> "-c" <> int.to_string(loop.cycle)
+        let running_run =
+          BuildRun(
+            id: run_id,
+            loop_id: state.loop_id,
+            solution_id: approved_sol.id,
+            cycle: building_loop.cycle,
+            monoid_chat: Some(chat_ref),
+            branch:,
+            head_sha: None,
+            pr_url: None,
+            pr_number: None,
+            metric_before: building_loop.current_value,
+            test_summary: "dispatched to Monoid chat " <> chat_ref,
+            status: "running",
+            started_at_ms: now,
+            finished_at_ms: None,
+            log_excerpt: "dispatching",
+          )
+        store.put_run(state.deps.store, running_run)
+        |> result.map_error(map_store_err)
+      }
+    })
     use saved_loop <- result.try(save_loop(state, building_loop))
     Ok(#(saved_loop, saved_run, approved_sol, chat_ref))
   }
@@ -1313,7 +1372,6 @@ fn do_approve_solution(
           approved_sol,
           saved_run,
           chat_ref,
-          True,
         )
       publish_loop(state, "run.started", saved_loop, saved_run.started_at_ms)
       #(next_state, Ok(#(saved_loop, saved_run)))
@@ -1355,6 +1413,7 @@ fn do_report_pr(
   run_id: String,
   pr_url: String,
   pr_number: Option(Int),
+  head_sha_opt: Option(String),
   test_summary: String,
   log_excerpt: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
@@ -1366,16 +1425,16 @@ fn do_report_pr(
         "cannot report PR in stage " <> model.stage_to_string(other),
       ))
   })
-  use #(canonical_url, canonical_num, is_dry_run) <- result.try(
+  use #(canonical_url, canonical_num, is_dry_run, url_host) <- result.try(
     model.parse_pr_ref(loop.repo, pr_url, pr_number)
     |> result.map_error(WorkerInvalid),
   )
-  use _ <- result.try(case is_dry_run, state.deps.vcs.name {
-    True, "github" ->
-      Error(WorkerInvalid(
-        "dry-run:// PR URLs are not allowed when OPEN_LOOP_GITHUB_TOKEN is configured",
-      ))
-    _, _ -> Ok(Nil)
+  use validated_head_sha <- result.try(case head_sha_opt {
+    None -> Ok(None)
+    Some(raw_sha) ->
+      model.validate_commit_sha(raw_sha)
+      |> result.map(Some)
+      |> result.map_error(WorkerInvalid)
   })
   use runs <- result.try(
     store.list_runs(state.deps.store, state.loop_id)
@@ -1394,6 +1453,106 @@ fn do_report_pr(
         <> ")",
       ))
   })
+  // When live GitHub VCS is configured, bind provider host, PR number, head branch, base branch,
+  // and verified head_sha immediately at report time so a different PR or updated commit cannot slip in.
+  use bound_head_sha <- result.try(case state.deps.vcs.name, is_dry_run {
+    "github", True ->
+      Error(WorkerInvalid(
+        "dry-run:// PR URLs are not allowed when OPEN_LOOP_GITHUB_TOKEN is configured",
+      ))
+    "github", False -> {
+      use _ <- result.try(case url_host == state.deps.vcs.web_host {
+        True -> Ok(Nil)
+        False ->
+          Error(WorkerInvalid(
+            "pr_url host '"
+            <> url_host
+            <> "' does not match configured GitHub host '"
+            <> state.deps.vcs.web_host
+            <> "'",
+          ))
+      })
+      use pr_num <- result.try(case canonical_num {
+        Some(n) -> Ok(n)
+        None -> Error(WorkerInvalid("missing pull request number"))
+      })
+      use reported_sha <- result.try(case validated_head_sha {
+        Some(s) -> Ok(s)
+        None ->
+          Error(WorkerInvalid(
+            "head_sha is required when reporting a GitHub pull request",
+          ))
+      })
+      use status <- result.try(
+        state.deps.vcs.get_pr_status(loop.repo, pr_num)
+        |> result.map_error(WorkerInternal),
+      )
+      case status {
+        PrOpen(head_sha: live_sha, head_ref:, base_ref:, ..) -> {
+          use _ <- result.try(case head_ref {
+            Some(hr) if hr == run.branch -> Ok(Nil)
+            Some(hr) ->
+              Error(WorkerConflict(
+                "GitHub PR #"
+                <> int.to_string(pr_num)
+                <> " head branch '"
+                <> hr
+                <> "' does not match build branch '"
+                <> run.branch
+                <> "'",
+              ))
+            None ->
+              Error(WorkerConflict(
+                "GitHub PR #" <> int.to_string(pr_num) <> " is missing head.ref",
+              ))
+          })
+          use _ <- result.try(case base_ref {
+            Some(br) if br == loop.base_branch -> Ok(Nil)
+            Some(br) ->
+              Error(WorkerConflict(
+                "GitHub PR #"
+                <> int.to_string(pr_num)
+                <> " base branch '"
+                <> br
+                <> "' does not match '"
+                <> loop.base_branch
+                <> "'",
+              ))
+            None ->
+              Error(WorkerConflict(
+                "GitHub PR #" <> int.to_string(pr_num) <> " is missing base.ref",
+              ))
+          })
+          case live_sha {
+            Some(s) if s == reported_sha -> Ok(Some(reported_sha))
+            Some(s) ->
+              Error(WorkerConflict(
+                "GitHub PR #"
+                <> int.to_string(pr_num)
+                <> " head SHA '"
+                <> s
+                <> "' does not match reported verified head_sha '"
+                <> reported_sha
+                <> "'",
+              ))
+            None ->
+              Error(WorkerConflict(
+                "GitHub PR #" <> int.to_string(pr_num) <> " is missing head.sha",
+              ))
+          }
+        }
+        PrMerged(_) ->
+          Error(WorkerConflict(
+            "GitHub PR #" <> int.to_string(pr_num) <> " is already merged",
+          ))
+        PrClosed ->
+          Error(WorkerConflict(
+            "GitHub PR #" <> int.to_string(pr_num) <> " is already closed",
+          ))
+      }
+    }
+    _, _ -> Ok(validated_head_sha)
+  })
   let finished = now_ms()
   let run_status = case is_dry_run {
     True -> "dry_run_ready"
@@ -1402,6 +1561,7 @@ fn do_report_pr(
   let done_run =
     BuildRun(
       ..run,
+      head_sha: bound_head_sha,
       pr_url: Some(canonical_url),
       pr_number: canonical_num,
       test_summary: case string.trim(test_summary) {
@@ -1439,9 +1599,21 @@ fn on_build_dispatch_failed(
   reason: String,
 ) -> State {
   let finished = now_ms()
+  let key = "building:" <> run_id
+  let cleared_in_flight = case state.prompt_in_flight {
+    Some(k) if k == key -> None
+    other -> other
+  }
   case load_loop(state), store.list_runs(state.deps.store, state.loop_id) {
     Ok(Loop(stage: Building, ..) as fresh_loop), Ok(runs) ->
-      case list.find(runs, fn(r) { r.id == run_id && r.status == "running" }) {
+      // Only fail the run if it is still `"dispatching"` (ignore stale errors after another attempt succeeded).
+      case
+        list.find(runs, fn(r) {
+          r.id == run_id
+          && r.status == "running"
+          && r.log_excerpt == "dispatching"
+        })
+      {
         Ok(run) -> {
           let failed_run =
             BuildRun(
@@ -1473,9 +1645,9 @@ fn on_build_dispatch_failed(
           }
           State(..state, last_prompt_key: None, prompt_in_flight: None)
         }
-        Error(_) -> state
+        Error(_) -> State(..state, prompt_in_flight: cleared_in_flight)
       }
-    _, _ -> state
+    _, _ -> State(..state, prompt_in_flight: cleared_in_flight)
   }
 }
 
@@ -1550,6 +1722,150 @@ fn is_dry_run_pr(loop: Loop) -> Bool {
   }
 }
 
+type GitHubPrCheckResult {
+  GhReadyToMerge(verified_sha: String)
+  GhAlreadyMerged(commit_sha: String)
+  GhClosed
+  GhPending(reason: String)
+}
+
+/// Shared strict PR verification used by BOTH autonomous auto-merge and one-click merge.
+/// Verifies: provider web host, active build run, verified head_sha binding, non-draft,
+/// matching head.ref == run.branch, matching base.ref == loop.base_branch, and green checks.
+fn verify_github_pr_for_merge(
+  state: State,
+  loop: Loop,
+  run: BuildRun,
+  pr_num: Int,
+) -> Result(GitHubPrCheckResult, WorkerError) {
+  use raw_url <- result.try(case loop.active_pr_url {
+    Some(u) -> Ok(u)
+    None -> Error(WorkerConflict("active pull request URL is missing"))
+  })
+  use #(_, parsed_num, is_dry, url_host) <- result.try(
+    model.parse_pr_ref(loop.repo, raw_url, Some(pr_num))
+    |> result.map_error(WorkerConflict),
+  )
+  use _ <- result.try(
+    case
+      !is_dry
+      && parsed_num == Some(pr_num)
+      && url_host == state.deps.vcs.web_host
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(WorkerConflict(
+          "active pull request URL does not match configured GitHub host/PR",
+        ))
+    },
+  )
+  use verified_sha <- result.try(case run.head_sha {
+    Some(sha) if sha != "" -> Ok(sha)
+    _ ->
+      Error(WorkerConflict(
+        "build run is missing verified head_sha; refuse to merge unverified code",
+      ))
+  })
+  use status <- result.try(
+    state.deps.vcs.get_pr_status(loop.repo, pr_num)
+    |> result.map_error(WorkerInternal),
+  )
+  case status {
+    PrMerged(real_sha) -> Ok(GhAlreadyMerged(string.lowercase(real_sha)))
+    PrClosed -> Ok(GhClosed)
+    PrOpen(head_sha: live_sha, head_ref:, base_ref:, draft:) ->
+      case draft {
+        True ->
+          Ok(GhPending(
+            "GitHub PR #" <> int.to_string(pr_num) <> " is still draft",
+          ))
+        False -> {
+          use _ <- result.try(case base_ref {
+            Some(b) if b == loop.base_branch -> Ok(Nil)
+            Some(b) ->
+              Error(WorkerConflict(
+                "PR #"
+                <> int.to_string(pr_num)
+                <> " targets base branch '"
+                <> b
+                <> "', expected '"
+                <> loop.base_branch
+                <> "'",
+              ))
+            None ->
+              Error(WorkerConflict(
+                "PR #" <> int.to_string(pr_num) <> " is missing base.ref",
+              ))
+          })
+          use _ <- result.try(case head_ref {
+            Some(h) if h == run.branch -> Ok(Nil)
+            Some(h) ->
+              Error(WorkerConflict(
+                "PR #"
+                <> int.to_string(pr_num)
+                <> " head branch '"
+                <> h
+                <> "' does not match build branch '"
+                <> run.branch
+                <> "'",
+              ))
+            None ->
+              Error(WorkerConflict(
+                "PR #" <> int.to_string(pr_num) <> " is missing head.ref",
+              ))
+          })
+          use _ <- result.try(case live_sha {
+            Some(s) if s == verified_sha -> Ok(Nil)
+            Some(s) ->
+              Error(WorkerConflict(
+                "PR #"
+                <> int.to_string(pr_num)
+                <> " head SHA changed from verified '"
+                <> verified_sha
+                <> "' to '"
+                <> s
+                <> "'",
+              ))
+            None ->
+              Error(WorkerConflict(
+                "PR #" <> int.to_string(pr_num) <> " is missing head.sha",
+              ))
+          })
+          use checks <- result.try(
+            state.deps.vcs.get_checks_status(loop.repo, verified_sha)
+            |> result.map_error(WorkerInternal),
+          )
+          case checks {
+            ChecksPassed -> Ok(GhReadyToMerge(verified_sha))
+            ChecksPending(reason) -> Ok(GhPending(reason))
+            ChecksFailed(reason) ->
+              Error(WorkerConflict("PR checks failed: " <> reason))
+          }
+        }
+      }
+  }
+}
+
+fn find_active_pr_run(
+  state: State,
+  loop: Loop,
+) -> Result(BuildRun, WorkerError) {
+  use runs <- result.try(
+    store.list_runs(state.deps.store, state.loop_id)
+    |> result.map_error(map_store_err),
+  )
+  runs
+  |> list.reverse
+  |> list.find(fn(r) {
+    r.cycle == loop.cycle
+    && { r.status == "pr_opened" || r.status == "dry_run_ready" }
+    && r.pr_number == loop.active_pr_number
+  })
+  |> result.replace_error(WorkerConflict(
+    "no active build run matches current open pull request",
+  ))
+}
+
 fn step_poll_pr(
   state: State,
   loop: Loop,
@@ -1616,12 +1932,15 @@ fn step_poll_pr(
     }
   }
   case state.deps.vcs.name, loop.active_pr_number, is_dry_run_pr(loop) {
-    // Real GitHub VCS + real PR number: verify open, non-draft, matching base_branch, and pin head SHA.
+    // Real GitHub VCS + real PR number: strictly verify host, branch, verified head_sha, and green checks.
     "github", Some(pr_num), False ->
-      case state.deps.vcs.get_pr_status(loop.repo, pr_num) {
-        Ok(PrOpen(head_sha:, base_ref:, draft:)) ->
-          case draft, base_ref {
-            True, _ -> #(
+      case find_active_pr_run(state, loop) {
+        Error(e) -> #(state, Error(e))
+        Ok(run) ->
+          case verify_github_pr_for_merge(state, loop, run, pr_num) {
+            Ok(GhReadyToMerge(verified_sha)) ->
+              try_merge_with_sha(Some(verified_sha))
+            Ok(GhPending(_)) -> #(
               state,
               Ok(AdvanceOutcome(
                 loop:,
@@ -1632,56 +1951,44 @@ fn step_poll_pr(
                 reflection: None,
               )),
             )
-            False, Some(b) if b != loop.base_branch -> #(
-              state,
-              Error(WorkerConflict(
-                "PR #"
-                <> int.to_string(pr_num)
-                <> " targets base branch '"
-                <> b
-                <> "', expected '"
-                <> loop.base_branch
-                <> "'",
-              )),
-            )
-            False, _ -> try_merge_with_sha(head_sha)
-          }
-        Ok(PrMerged(sha)) -> {
-          let #(next_state, merged_res) = finish_pr_merge(state, loop, sha, now)
-          #(
-            next_state,
-            result.map(merged_res, fn(pair) {
-              AdvanceOutcome(
-                loop: pair.0,
-                action: "pr_merge_detected",
-                suggestion: None,
-                solution: None,
-                run: pair.1,
-                reflection: None,
+            Ok(GhAlreadyMerged(sha)) -> {
+              let #(next_state, merged_res) =
+                finish_pr_merge(state, loop, sha, now)
+              #(
+                next_state,
+                result.map(merged_res, fn(pair) {
+                  AdvanceOutcome(
+                    loop: pair.0,
+                    action: "pr_merge_detected",
+                    suggestion: None,
+                    solution: None,
+                    run: pair.1,
+                    reflection: None,
+                  )
+                }),
               )
-            }),
-          )
-        }
-        Ok(PrClosed) -> {
-          let res = {
-            use next <- result.try(
-              model.transition(loop, PrClosedWithoutMerge, now)
-              |> result.map_error(WorkerConflict),
-            )
-            use saved <- result.try(save_loop(state, next))
-            publish_loop(state, "loop.pr_closed", saved, now)
-            Ok(AdvanceOutcome(
-              loop: saved,
-              action: "pr_closed_without_merge",
-              suggestion: None,
-              solution: None,
-              run: None,
-              reflection: None,
-            ))
+            }
+            Ok(GhClosed) -> {
+              let res = {
+                use next <- result.try(
+                  model.transition(loop, PrClosedWithoutMerge, now)
+                  |> result.map_error(WorkerConflict),
+                )
+                use saved <- result.try(save_loop(state, next))
+                publish_loop(state, "loop.pr_closed", saved, now)
+                Ok(AdvanceOutcome(
+                  loop: saved,
+                  action: "pr_closed_without_merge",
+                  suggestion: None,
+                  solution: None,
+                  run: None,
+                  reflection: None,
+                ))
+              }
+              #(state, res)
+            }
+            Error(e) -> #(state, Error(e))
           }
-          #(state, res)
-        }
-        Error(reason) -> #(state, Error(WorkerInternal(reason)))
       }
     // Never fabricate a dry-run merge for a real https:// PR when OPEN_LOOP_GITHUB_TOKEN is unset!
     "dry_run", _, False -> #(
@@ -1765,45 +2072,34 @@ fn do_record_merge(
               <> " (cycle "
               <> int.to_string(loop.cycle)
               <> ")"
-            case state.deps.vcs.get_pr_status(loop.repo, pr_num) {
-              Ok(PrMerged(real_sha)) -> Ok(string.lowercase(real_sha))
-              Ok(PrClosed) ->
+            use check <- result.try(verify_github_pr_for_merge(
+              state,
+              loop,
+              run,
+              pr_num,
+            ))
+            case check {
+              GhAlreadyMerged(real_sha) -> Ok(real_sha)
+              GhClosed ->
                 Error(WorkerConflict(
                   "GitHub PR #"
                   <> int.to_string(pr_num)
                   <> " was closed without merge",
                 ))
-              Ok(PrOpen(head_sha:, base_ref:, draft:)) ->
-                case draft, base_ref {
-                  True, _ ->
-                    Error(WorkerConflict(
-                      "GitHub PR #"
-                      <> int.to_string(pr_num)
-                      <> " is still draft",
-                    ))
-                  False, Some(b) if b != loop.base_branch ->
-                    Error(WorkerConflict(
-                      "PR base branch '"
-                      <> b
-                      <> "' does not match '"
-                      <> loop.base_branch
-                      <> "'",
-                    ))
-                  False, _ ->
-                    case
-                      state.deps.vcs.merge_pr(
-                        loop.repo,
-                        Some(pr_num),
-                        pr_title,
-                        head_sha,
-                      )
-                    {
-                      Ok(MergeSucceeded(sha)) -> Ok(sha)
-                      Ok(MergePending(reason)) -> Error(WorkerConflict(reason))
-                      Error(reason) -> Error(WorkerInternal(reason))
-                    }
+              GhPending(reason) -> Error(WorkerConflict(reason))
+              GhReadyToMerge(verified_head_sha) ->
+                case
+                  state.deps.vcs.merge_pr(
+                    loop.repo,
+                    Some(pr_num),
+                    pr_title,
+                    Some(verified_head_sha),
+                  )
+                {
+                  Ok(MergeSucceeded(sha)) -> Ok(sha)
+                  Ok(MergePending(reason)) -> Error(WorkerConflict(reason))
+                  Error(reason) -> Error(WorkerInternal(reason))
                 }
-              Error(reason) -> Error(WorkerInternal(reason))
             }
           }
           "dry_run", _, True -> {

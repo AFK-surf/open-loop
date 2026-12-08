@@ -6,6 +6,7 @@
 //// the loop's persistent Monoid Agent Chat and reports back via Open Loop's MCP tools.
 
 import gleam/dynamic/decode
+import gleam/erlang/process.{type Subject}
 import gleam/http
 import gleam/http/request
 import gleam/httpc
@@ -13,6 +14,7 @@ import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
 import gleam/result
 import gleam/string
 import logging
@@ -38,24 +40,83 @@ pub fn local_client() -> MonoidClient {
   )
 }
 
-/// Real Monoid Streamable HTTP MCP client (`POST <mcp_url>`, JSON-RPC 2.0 `tools/call`).
-/// Calls `chat_create` (idempotent per `open-loop-<loop_id>`), `session_send`, and `chat_archive`.
+type SessionMsg {
+  GetSession(reply: Subject(#(Bool, Option(String), Int)))
+  SetSession(initialized: Bool, session_id: Option(String))
+  ResetSession
+}
+
+type SessionState {
+  SessionState(initialized: Bool, session_id: Option(String), next_id: Int)
+}
+
+fn start_session_actor() -> Subject(SessionMsg) {
+  let assert Ok(started) =
+    actor.new(SessionState(initialized: False, session_id: None, next_id: 1))
+    |> actor.on_message(fn(state: SessionState, msg: SessionMsg) {
+      case msg {
+        GetSession(reply) -> {
+          process.send(reply, #(
+            state.initialized,
+            state.session_id,
+            state.next_id,
+          ))
+          actor.continue(SessionState(..state, next_id: state.next_id + 1))
+        }
+        SetSession(initialized, session_id) ->
+          actor.continue(SessionState(..state, initialized:, session_id:))
+        ResetSession ->
+          actor.continue(
+            SessionState(..state, initialized: False, session_id: None),
+          )
+      }
+    })
+    |> actor.start
+  started.data
+}
+
+/// Real Monoid Streamable HTTP MCP client (`POST <mcp_url>`, JSON-RPC 2.0).
+/// Completes MCP `initialize` + `notifications/initialized` handshake first, reuses
+/// negotiated `Mcp-Session-Id`, matches JSON-RPC request IDs across JSON or multi-event SSE,
+/// and calls `chat_create` (idempotent per `open-loop-<loop_id>`), `session_send`, and `chat_archive`.
 pub fn mcp_client(mcp_url: String, token: Option(String)) -> MonoidClient {
+  let session = start_session_actor()
   MonoidClient(
     name: "monoid_mcp",
     ensure_chat: fn(loop, initial_prompt) {
-      let body = build_chat_create_rpc(loop, initial_prompt)
-      use resp_body <- result.try(post_mcp_rpc(mcp_url, token, body))
+      let args = chat_create_args(loop, initial_prompt)
+      use resp_body <- result.try(call_mcp_tool(
+        session,
+        mcp_url,
+        token,
+        "chat_create",
+        args,
+      ))
       parse_chat_ref(resp_body)
     },
     send_turn: fn(chat_ref, prompt) {
-      let body = build_session_send_rpc(chat_ref, prompt)
-      use _ <- result.try(post_mcp_rpc(mcp_url, token, body))
+      let args = [
+        #("to", json.string(chat_ref)),
+        #("text", json.string(prompt)),
+      ]
+      use _ <- result.try(call_mcp_tool(
+        session,
+        mcp_url,
+        token,
+        "session_send",
+        args,
+      ))
       Ok(Nil)
     },
     archive_chat: fn(chat_ref) {
-      let body = build_chat_archive_rpc(chat_ref)
-      use _ <- result.try(post_mcp_rpc(mcp_url, token, body))
+      let args = [#("chat", json.string(chat_ref))]
+      use _ <- result.try(call_mcp_tool(
+        session,
+        mcp_url,
+        token,
+        "chat_archive",
+        args,
+      ))
       Ok(Nil)
     },
   )
@@ -66,12 +127,19 @@ pub fn chat_key(loop_id: String) -> String {
   "open-loop-" <> loop_id
 }
 
-/// Build the JSON-RPC 2.0 `tools/call` payload for Monoid `chat_create`.
-pub fn build_chat_create_rpc(loop: Loop, initial_prompt: String) -> String {
+/// Derived Monoid chat title, truncated to Monoid's 120-character limit.
+pub fn chat_title(loop_name: String) -> String {
+  string.slice("Open Loop: " <> loop_name, 0, 120)
+}
+
+fn chat_create_args(
+  loop: Loop,
+  initial_prompt: String,
+) -> List(#(String, Json)) {
   let base_args = [
     #("key", json.string(chat_key(loop.id))),
     #("for", json.string("me")),
-    #("title", json.string("Open Loop: " <> loop.name)),
+    #("title", json.string(chat_title(loop.name))),
     #("text", json.string(initial_prompt)),
   ]
   let with_station =
@@ -79,13 +147,17 @@ pub fn build_chat_create_rpc(loop: Loop, initial_prompt: String) -> String {
   let with_runtime =
     append_opt_string(with_station, "runtime", loop.monoid.runtime)
   let with_model = append_opt_string(with_runtime, "model", loop.monoid.model)
-  let args = append_opt_string(with_model, "preset", loop.monoid.preset)
-  mcp_tool_call_json("chat_create", args)
+  append_opt_string(with_model, "preset", loop.monoid.preset)
+}
+
+/// Build the JSON-RPC 2.0 `tools/call` payload for Monoid `chat_create`.
+pub fn build_chat_create_rpc(loop: Loop, initial_prompt: String) -> String {
+  mcp_tool_call_json(1, "chat_create", chat_create_args(loop, initial_prompt))
 }
 
 /// Build the JSON-RPC 2.0 `tools/call` payload for Monoid `session_send`.
 pub fn build_session_send_rpc(chat_ref: String, prompt: String) -> String {
-  mcp_tool_call_json("session_send", [
+  mcp_tool_call_json(1, "session_send", [
     #("to", json.string(chat_ref)),
     #("text", json.string(prompt)),
   ])
@@ -93,7 +165,7 @@ pub fn build_session_send_rpc(chat_ref: String, prompt: String) -> String {
 
 /// Build the JSON-RPC 2.0 `tools/call` payload for Monoid `chat_archive`.
 pub fn build_chat_archive_rpc(chat_ref: String) -> String {
-  mcp_tool_call_json("chat_archive", [#("chat", json.string(chat_ref))])
+  mcp_tool_call_json(1, "chat_archive", [#("chat", json.string(chat_ref))])
 }
 
 /// Prompt instructing the loop's Monoid Chat Agent to measure metrics and submit a suggestion.
@@ -168,7 +240,11 @@ pub fn build_prompt(loop: Loop, sol: Solution, run: BuildRun) -> String {
   <> scope
   <> "\nVerification Plan: "
   <> sol.verification_plan
-  <> "\n\nImplement the change, run verification tests, open a PR, and report it via Open Loop MCP tool `run_report_pr`."
+  <> "\n\nImplement the change on branch `"
+  <> run.branch
+  <> "`, run verification tests, open a PR against `"
+  <> loop.base_branch
+  <> "`, and report `pr_url`, `pr_number`, and verified `head_sha` via Open Loop MCP tool `run_report_pr`."
 }
 
 /// Prompt instructing the loop's Monoid Chat Agent to measure post-merge impact and submit a reflection.
@@ -213,13 +289,14 @@ fn append_opt_string(
 }
 
 fn mcp_tool_call_json(
+  req_id: Int,
   tool_name: String,
   arguments: List(#(String, Json)),
 ) -> String {
   json.to_string(
     json.object([
       #("jsonrpc", json.string("2.0")),
-      #("id", json.int(1)),
+      #("id", json.int(req_id)),
       #("method", json.string("tools/call")),
       #(
         "params",
@@ -250,36 +327,91 @@ fn format_mcp_http_err(err: McpHttpError) -> String {
   }
 }
 
-fn post_mcp_rpc(
+fn call_mcp_tool(
+  session: Subject(SessionMsg),
   mcp_url: String,
   token: Option(String),
-  body: String,
+  tool_name: String,
+  arguments: List(#(String, Json)),
 ) -> Result(String, String) {
-  case send_mcp_http(mcp_url, token, None, body) {
-    Ok(payload) -> validate_rpc_result(payload)
-    // Support stateful Streamable HTTP MCP servers that require initialize + Mcp-Session-Id.
+  use #(sid, req_id) <- result.try(ensure_initialized_session(
+    session,
+    mcp_url,
+    token,
+  ))
+  let body = mcp_tool_call_json(req_id, tool_name, arguments)
+  case send_mcp_http(mcp_url, token, sid, body, Some(req_id)) {
+    Ok(#(payload, _)) ->
+      case validate_rpc_result(payload, req_id) {
+        Ok(valid) -> Ok(valid)
+        Error(err_msg) ->
+          case is_session_reset_error(err_msg) {
+            True ->
+              retry_after_reinit(session, mcp_url, token, tool_name, arguments)
+            False -> Error(err_msg)
+          }
+      }
     Error(HttpRejected(status, _))
       if status == 400 || status == 404 || status == 406
-    -> {
-      use sid <- result.try(initialize_mcp_session(mcp_url, token))
-      case send_mcp_http(mcp_url, token, sid, body) {
-        Ok(payload) -> validate_rpc_result(payload)
-        Error(err) -> Error(format_mcp_http_err(err))
-      }
-    }
+    -> retry_after_reinit(session, mcp_url, token, tool_name, arguments)
     Error(err) -> Error(format_mcp_http_err(err))
+  }
+}
+
+fn retry_after_reinit(
+  session: Subject(SessionMsg),
+  mcp_url: String,
+  token: Option(String),
+  tool_name: String,
+  arguments: List(#(String, Json)),
+) -> Result(String, String) {
+  process.send(session, ResetSession)
+  use #(sid, req_id) <- result.try(ensure_initialized_session(
+    session,
+    mcp_url,
+    token,
+  ))
+  let body = mcp_tool_call_json(req_id, tool_name, arguments)
+  case send_mcp_http(mcp_url, token, sid, body, Some(req_id)) {
+    Ok(#(payload, _)) -> validate_rpc_result(payload, req_id)
+    Error(err) -> Error(format_mcp_http_err(err))
+  }
+}
+
+fn is_session_reset_error(msg: String) -> Bool {
+  let lc = string.lowercase(msg)
+  string.contains(lc, "not initialized")
+  || string.contains(lc, "uninitialized")
+  || string.contains(lc, "session")
+}
+
+fn ensure_initialized_session(
+  session: Subject(SessionMsg),
+  mcp_url: String,
+  token: Option(String),
+) -> Result(#(Option(String), Int), String) {
+  let #(initialized, sid, req_id) = process.call(session, 5000, GetSession)
+  case initialized {
+    True -> Ok(#(sid, req_id))
+    False -> {
+      use new_sid <- result.try(initialize_mcp_session(mcp_url, token, req_id))
+      process.send(session, SetSession(True, new_sid))
+      let #(_, _, next_req_id) = process.call(session, 5000, GetSession)
+      Ok(#(new_sid, next_req_id))
+    }
   }
 }
 
 fn initialize_mcp_session(
   mcp_url: String,
   token: Option(String),
+  init_id: Int,
 ) -> Result(Option(String), String) {
   let init_body =
     json.to_string(
       json.object([
         #("jsonrpc", json.string("2.0")),
-        #("id", json.int(0)),
+        #("id", json.int(init_id)),
         #("method", json.string("initialize")),
         #(
           "params",
@@ -297,45 +429,33 @@ fn initialize_mcp_session(
         ),
       ]),
     )
-  use req0 <- result.try(
-    request.to(mcp_url) |> result.replace_error("invalid Monoid MCP URL"),
+  use #(init_payload, headers) <- result.try(
+    send_mcp_http(mcp_url, token, None, init_body, Some(init_id))
+    |> result.map_error(format_mcp_http_err),
   )
-  let req1 =
-    req0
-    |> request.set_method(http.Post)
-    |> request.set_header("content-type", "application/json")
-    |> request.set_header("accept", "application/json, text/event-stream")
-    |> request.set_body(init_body)
-  let req = case token {
-    Some(tok) -> request.set_header(req1, "authorization", "Bearer " <> tok)
-    None -> req1
-  }
-  use resp <- result.try(
-    httpc.configure()
-    |> httpc.timeout(15_000)
-    |> httpc.dispatch(req)
-    |> result.replace_error("Monoid MCP initialize failed"),
-  )
-  case resp.status >= 200 && resp.status < 300 {
-    False ->
-      Error(
-        "Monoid MCP initialize returned HTTP " <> int.to_string(resp.status),
-      )
-    True -> {
-      let sid =
-        list.find_map(resp.headers, fn(h) {
-          case string.lowercase(h.0) == "mcp-session-id" {
-            True -> Ok(h.1)
-            False -> Error(Nil)
+  use _ <- result.try(validate_rpc_result(init_payload, init_id))
+  let sid =
+    list.find_map(headers, fn(h) {
+      case string.lowercase(h.0) == "mcp-session-id" {
+        True ->
+          case string.trim(h.1) {
+            "" -> Error(Nil)
+            trimmed -> Ok(trimmed)
           }
-        })
-        |> option.from_result
-      let notif_body =
-        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
-      let _ = send_mcp_http(mcp_url, token, sid, notif_body)
-      Ok(sid)
-    }
-  }
+        False -> Error(Nil)
+      }
+    })
+    |> option.from_result
+  let notif_body =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+  use _ <- result.try(
+    send_mcp_http(mcp_url, token, sid, notif_body, None)
+    |> result.map_error(fn(err) {
+      "Monoid MCP notifications/initialized failed: "
+      <> format_mcp_http_err(err)
+    }),
+  )
+  Ok(sid)
 }
 
 fn send_mcp_http(
@@ -343,7 +463,8 @@ fn send_mcp_http(
   token: Option(String),
   session_id: Option(String),
   body: String,
-) -> Result(String, McpHttpError) {
+  expected_id: Option(Int),
+) -> Result(#(String, List(#(String, String))), McpHttpError) {
   use req0 <- result.try(
     request.to(mcp_url) |> result.replace_error(InvalidUrl),
   )
@@ -381,65 +502,97 @@ fn send_mcp_http(
           string.lowercase(h.0) == "content-type"
           && string.contains(string.lowercase(h.1), "text/event-stream")
         })
-      case is_sse {
-        True -> Ok(extract_sse_json(resp.body))
-        False -> Ok(resp.body)
+      let payload = case is_sse {
+        True -> extract_sse_json(resp.body, expected_id)
+        False -> resp.body
       }
+      Ok(#(payload, resp.headers))
     }
   }
 }
 
-fn extract_sse_json(raw: String) -> String {
-  raw
-  |> string.split("\n")
-  |> list.filter_map(fn(line) {
-    let trimmed = string.trim(line)
-    case string.starts_with(trimmed, "data:") {
-      True -> {
-        let data = string.trim(string.drop_start(trimmed, 5))
-        case string.starts_with(data, "{") {
-          True -> Ok(data)
-          False -> Error(Nil)
+fn extract_sse_json(raw: String, expected_id: Option(Int)) -> String {
+  let events =
+    raw
+    |> string.replace("\r\n", "\n")
+    |> string.split("\n\n")
+    |> list.filter_map(fn(block) {
+      let data_lines =
+        block
+        |> string.split("\n")
+        |> list.filter_map(fn(line) {
+          case string.starts_with(line, "data:") {
+            True -> Ok(string.trim(string.drop_start(line, 5)))
+            False -> Error(Nil)
+          }
+        })
+      case data_lines {
+        [] -> Error(Nil)
+        lines -> {
+          let joined = string.join(lines, "\n")
+          case string.starts_with(joined, "{") {
+            True -> Ok(joined)
+            False -> Error(Nil)
+          }
         }
       }
-      False -> Error(Nil)
-    }
-  })
-  |> list.last
-  |> result.unwrap("")
+    })
+  case expected_id {
+    Some(want_id) ->
+      events
+      |> list.find(fn(ev) {
+        json.parse(ev, decode.at(["id"], decode.int)) == Ok(want_id)
+      })
+      |> result.unwrap("")
+    None -> list.last(events) |> result.unwrap("")
+  }
 }
 
-fn validate_rpc_result(resp_body: String) -> Result(String, String) {
-  let err_msg_dec = decode.at(["error", "message"], decode.string)
-  case json.parse(resp_body, err_msg_dec) {
-    Ok(msg) -> Error("Monoid MCP error: " <> msg)
-    Error(_) ->
-      case json.parse(resp_body, decode.at(["error"], decode.dynamic)) {
-        Ok(_) -> Error("Monoid MCP returned JSON-RPC error")
-        Error(_) -> {
-          let envelope_dec = {
-            use rpc_v <- decode.field("jsonrpc", decode.string)
-            use _ <- decode.field("result", decode.dynamic)
-            decode.success(rpc_v)
-          }
-          case json.parse(resp_body, envelope_dec) {
-            Ok("2.0") -> {
-              let is_err =
-                json.parse(
-                  resp_body,
-                  decode.at(["result", "isError"], decode.bool),
-                )
-                |> result.unwrap(False)
-              case is_err {
-                True ->
-                  Error("Monoid MCP tool error: " <> extract_text(resp_body))
-                False -> Ok(resp_body)
+fn validate_rpc_result(
+  resp_body: String,
+  expected_id: Int,
+) -> Result(String, String) {
+  let id_ok = case json.parse(resp_body, decode.at(["id"], decode.int)) {
+    Ok(got_id) -> got_id == expected_id
+    Error(_) -> False
+  }
+  case id_ok {
+    False -> Error("Monoid MCP response missing matching JSON-RPC request id")
+    True -> {
+      let err_msg_dec = decode.at(["error", "message"], decode.string)
+      case json.parse(resp_body, err_msg_dec) {
+        Ok(msg) -> Error("Monoid MCP error: " <> msg)
+        Error(_) ->
+          case json.parse(resp_body, decode.at(["error"], decode.dynamic)) {
+            Ok(_) -> Error("Monoid MCP returned JSON-RPC error")
+            Error(_) -> {
+              let envelope_dec = {
+                use rpc_v <- decode.field("jsonrpc", decode.string)
+                use _ <- decode.field("result", decode.dynamic)
+                decode.success(rpc_v)
+              }
+              case json.parse(resp_body, envelope_dec) {
+                Ok("2.0") -> {
+                  let is_err =
+                    json.parse(
+                      resp_body,
+                      decode.at(["result", "isError"], decode.bool),
+                    )
+                    |> result.unwrap(False)
+                  case is_err {
+                    True ->
+                      Error(
+                        "Monoid MCP tool error: " <> extract_text(resp_body),
+                      )
+                    False -> Ok(resp_body)
+                  }
+                }
+                _ -> Error("Monoid MCP returned invalid JSON-RPC 2.0 response")
               }
             }
-            _ -> Error("Monoid MCP returned invalid JSON-RPC 2.0 response")
           }
-        }
       }
+    }
   }
 }
 

@@ -115,6 +115,27 @@ class MonoidMcpHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         rpc = json.loads(raw.decode())
+        method = rpc.get("method")
+        if method == "initialize":
+            body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": rpc.get("id", 1),
+                "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}},
+            }).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("mcp-session-id", "e2e-session-1")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if method == "notifications/initialized":
+            assert self.headers.get("mcp-session-id") == "e2e-session-1"
+            self.send_response(202)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        assert self.headers.get("mcp-session-id") == "e2e-session-1", f"missing session id: {dict(self.headers)}"
         name = rpc["params"]["name"]
         args = rpc["params"]["arguments"]
         if name == "chat_create":

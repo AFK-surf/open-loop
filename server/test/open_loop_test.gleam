@@ -224,31 +224,50 @@ pub fn metric_verdict_and_validators_test() {
   assert model.validate_commit_sha("A1B2c3d") == Ok("a1b2c3d")
   assert model.validate_commit_sha("not-hex!") != Ok("not-hex!")
 
-  // PR URL / repo / number binding (P1-1)
+  // PR URL / host / repo / number binding (P1-1)
   assert model.parse_pr_ref(
       "acme/storefront",
       "https://github.com/acme/storefront/pull/42",
       None,
     )
-    == Ok(#("https://github.com/acme/storefront/pull/42", Some(42), False))
+    == Ok(#(
+      "https://github.com/acme/storefront/pull/42",
+      Some(42),
+      False,
+      "github.com",
+    ))
   assert model.parse_pr_ref(
       "acme/storefront",
       "https://github.com/other/repo/pull/42",
       Some(42),
     )
-    != Ok(#("https://github.com/other/repo/pull/42", Some(42), False))
+    != Ok(#(
+      "https://github.com/other/repo/pull/42",
+      Some(42),
+      False,
+      "github.com",
+    ))
   assert model.parse_pr_ref(
       "acme/storefront",
       "https://github.com/acme/storefront/pull/42",
       Some(99),
     )
-    != Ok(#("https://github.com/acme/storefront/pull/42", Some(99), False))
+    != Ok(#(
+      "https://github.com/acme/storefront/pull/42",
+      Some(99),
+      False,
+      "github.com",
+    ))
   assert model.parse_pr_ref(
       "acme/storefront",
       "dry-run://acme/storefront/pull/42",
       Some(42),
     )
-    == Ok(#("dry-run://acme/storefront/pull/42", Some(42), True))
+    == Ok(#("dry-run://acme/storefront/pull/42", Some(42), True, "dry-run"))
+
+  // Monoid chat title stays within Monoid's 120-character cap (P2-3)
+  let long_name = string.repeat("a", 120)
+  assert string.length(monoid.chat_title(long_name)) == 120
 }
 
 // --- 2. Monoid MCP client (1 Loop = 1 Chat, zero sandbox, zero LLM) ----------
@@ -257,26 +276,57 @@ pub fn monoid_mcp_client_live_http_roundtrip_test() {
   let recorder = process.new_subject()
   let handler = fn(req: request.Request(mist.Connection)) {
     let body = case mist.read_body(req, 65_536) {
-      Ok(r) ->
-        case string.inspect(r.body) {
-          _ -> {
-            let assert Ok(s) = bit_array_to_string(r.body)
-            s
-          }
-        }
+      Ok(r) -> {
+        let assert Ok(s) = bit_array_to_string(r.body)
+        s
+      }
       Error(_) -> ""
     }
     let auth = request.get_header(req, "authorization")
-    process.send(recorder, #(auth, body))
-    let reply = case string.contains(body, "\"chat_create\"") {
+    let sid = request.get_header(req, "mcp-session-id")
+    let req_id =
+      json.parse(body, decode.at(["id"], decode.int))
+      |> fn(res) {
+        case res {
+          Ok(n) -> n
+          Error(_) -> 1
+        }
+      }
+    case string.contains(body, "\"initialize\"") {
       True ->
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"chat\\\":\\\"https://monoid.example.com/chat/ol-42\\\"}\"}],\"isError\":false}}"
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_header("mcp-session-id", "sess-live-1")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"jsonrpc\":\"2.0\",\"id\":"
+            <> int.to_string(req_id)
+            <> ",\"result\":{\"protocolVersion\":\"2025-03-26\"}}",
+          )),
+        )
       False ->
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}}"
+        case string.contains(body, "notifications/initialized") {
+          True ->
+            response.new(202)
+            |> response.set_body(mist.Bytes(bytes_tree.new()))
+          False -> {
+            process.send(recorder, #(auth, sid, body))
+            let reply = case string.contains(body, "\"chat_create\"") {
+              True ->
+                "{\"jsonrpc\":\"2.0\",\"id\":"
+                <> int.to_string(req_id)
+                <> ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"chat\\\":\\\"https://monoid.example.com/chat/ol-42\\\"}\"}],\"isError\":false}}"
+              False ->
+                "{\"jsonrpc\":\"2.0\",\"id\":"
+                <> int.to_string(req_id)
+                <> ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}}"
+            }
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(mist.Bytes(bytes_tree.from_string(reply)))
+          }
+        }
     }
-    response.new(200)
-    |> response.set_header("content-type", "application/json")
-    |> response.set_body(mist.Bytes(bytes_tree.from_string(reply)))
   }
 
   let port = free_port()
@@ -306,20 +356,24 @@ pub fn monoid_mcp_client_live_http_roundtrip_test() {
     client.ensure_chat(loop, monoid.observe_prompt(loop))
   assert chat_ref == "https://monoid.example.com/chat/ol-42"
 
-  let assert Ok(#(auth1, body1)) = process.receive(recorder, 2000)
+  let assert Ok(#(auth1, sid1, body1)) = process.receive(recorder, 2000)
   assert auth1 == Ok("Bearer monoid-secret")
+  assert sid1 == Ok("sess-live-1")
   assert string.contains(body1, "\"chat_create\"")
   assert string.contains(body1, "\"open-loop-loop_test_1\"")
   assert string.contains(body1, "\"station\":\"station-1\"")
   assert string.contains(body1, "\"runtime\":\"claude\"")
 
+  // Reuses negotiated Mcp-Session-Id without re-initializing
   let assert Ok(Nil) = client.send_turn(chat_ref, "implement PR")
-  let assert Ok(#(_, body2)) = process.receive(recorder, 2000)
+  let assert Ok(#(_, sid2, body2)) = process.receive(recorder, 2000)
+  assert sid2 == Ok("sess-live-1")
   assert string.contains(body2, "\"session_send\"")
   assert string.contains(body2, "https://monoid.example.com/chat/ol-42")
 
   let assert Ok(Nil) = client.archive_chat(chat_ref)
-  let assert Ok(#(_, body3)) = process.receive(recorder, 2000)
+  let assert Ok(#(_, sid3, body3)) = process.receive(recorder, 2000)
+  assert sid3 == Ok("sess-live-1")
   assert string.contains(body3, "\"chat_archive\"")
 
   // Strict chat_ref parsing: empty/non-addressable responses must fail (P1-4)
@@ -334,6 +388,9 @@ pub fn monoid_mcp_client_live_http_roundtrip_test() {
 }
 
 pub fn monoid_mcp_stateful_session_and_sse_test() {
+  // Verify: initialize-first, multi-event SSE matching request id (ignoring notifications & other ids),
+  // AND automatic re-init recovery on HTTP 200 JSON-RPC "session not initialized" error (P1-4).
+  let init_count_sub = process.new_subject()
   let handler = fn(req: request.Request(mist.Connection)) {
     let body = case mist.read_body(req, 65_536) {
       Ok(r) -> {
@@ -343,24 +400,58 @@ pub fn monoid_mcp_stateful_session_and_sse_test() {
       Error(_) -> ""
     }
     let sid = request.get_header(req, "mcp-session-id")
+    let req_id = case json.parse(body, decode.at(["id"], decode.int)) {
+      Ok(n) -> n
+      Error(_) -> 1
+    }
     case string.contains(body, "\"initialize\""), sid {
-      True, _ ->
+      True, _ -> {
+        process.send(init_count_sub, req_id)
+        let new_sid = case req_id == 1 {
+          True -> "sess-old"
+          False -> "sess-fresh"
+        }
         response.new(200)
         |> response.set_header("content-type", "application/json")
-        |> response.set_header("mcp-session-id", "sess-99")
+        |> response.set_header("mcp-session-id", new_sid)
         |> response.set_body(
           mist.Bytes(bytes_tree.from_string(
-            "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-03-26\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":"
+            <> int.to_string(req_id)
+            <> ",\"result\":{\"protocolVersion\":\"2025-03-26\"}}",
           )),
         )
-      False, Ok("sess-99") ->
+      }
+      False, Ok("sess-old") ->
+        case string.contains(body, "notifications/initialized") {
+          True ->
+            response.new(202)
+            |> response.set_body(mist.Bytes(bytes_tree.new()))
+          False ->
+            // Simulate server returning HTTP 200 JSON-RPC error when session expired/not initialized
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"jsonrpc\":\"2.0\",\"id\":"
+                <> int.to_string(req_id)
+                <> ",\"error\":{\"code\":-32000,\"message\":\"Session not initialized\"}}",
+              )),
+            )
+        }
+      False, Ok("sess-fresh") ->
         case string.contains(body, "notifications/initialized") {
           True ->
             response.new(202)
             |> response.set_body(mist.Bytes(bytes_tree.new()))
           False -> {
+            // Multi-event SSE: notification + unrelated id + matching req_id
             let sse =
-              "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"chat\\\":\\\"https://monoid.example.com/chat/sse-1\\\"}\"}]}}\n\n"
+              "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n"
+              <> "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"
+              <> int.to_string(req_id)
+              <> ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"chat\\\":\\\"https://monoid.example.com/chat/sse-1\\\"}\"}]}}\n\n"
+              <> "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"wrong\"}]}}\n\n"
             response.new(200)
             |> response.set_header("content-type", "text/event-stream")
             |> response.set_body(mist.Bytes(bytes_tree.from_string(sse)))
@@ -389,6 +480,8 @@ pub fn monoid_mcp_stateful_session_and_sse_test() {
   let loop = sample_loop()
   let assert Ok(chat_ref) = client.ensure_chat(loop, "hello")
   assert chat_ref == "https://monoid.example.com/chat/sse-1"
+  let assert Ok(1) = process.receive(init_count_sub, 1000)
+  let assert Ok(_) = process.receive(init_count_sub, 1000)
 }
 
 // --- 3. Full autonomous 1 Loop = 1 Monoid Chat pipeline + Auto-Merge ---------
@@ -698,19 +791,20 @@ pub fn http_ergonomics_security_and_mcp_parity_test() {
   assert !string.contains(tools_body, "sandbox_driver")
   assert !string.contains(tools_body, "probe_url")
 
-  // Strict optional parameter typing (P1-6): wrong types return 400 instead of silently becoming None
+  // Strict optional parameter typing (P1-6 & P2-2): include all required fields so merge_policy is actually tested
   let bad_opt =
     http_req(
       ctx,
       ghttp.Post,
       "/api/v1/loops",
-      "{\"name\":\"Bad Opts\",\"repo\":\"acme/web\",\"merge_policy\":true}",
+      "{\"name\":\"Bad Opts\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100,\"merge_policy\":true}",
       [
         #("authorization", "Bearer secret-tok"),
         #("content-type", "application/json"),
       ],
     )
   assert bad_opt.status == 400
+  assert string.contains(simulate.read_body(bad_opt), "merge_policy")
 
   // Exact 0-byte empty body exemption (P2-2): whitespace-only POST without JSON Content-Type returns 415
   let ws_csrf =
@@ -819,7 +913,7 @@ pub fn dry_run_vcs_refuses_fake_merge_on_real_pr_test() {
     )
   assert no_sha_merge.status == 409
 
-  // Wrong-type commit_sha returns 400 (P1-6)
+  // Wrong-type AND explicit null commit_sha both return 400 (P1-6 & P2-2)
   let bad_sha_type =
     http_req(
       ctx,
@@ -829,6 +923,182 @@ pub fn dry_run_vcs_refuses_fake_merge_on_real_pr_test() {
       json_headers(),
     )
   assert bad_sha_type.status == 400
+
+  let null_sha =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+      "{\"commit_sha\":null}",
+      json_headers(),
+    )
+  assert null_sha.status == 400
+}
+
+pub fn github_pr_binding_checks_and_reentrant_approval_test() {
+  let verified_sha = "abc1234deadbeef0000000000000000000000000"
+  let drifted_sha = "fffffffffffffff1111111111111111111111111"
+  let state_actor_res = process.new_subject()
+  let _ = state_actor_res
+  // Start a mock GitHub VCS that enforces head_ref, base_ref, head_sha, check-runs, and pinned sha on merge.
+  let gh_handler = fn(req: request.Request(mist.Connection)) {
+    case req.method, request.path_segments(req) {
+      ghttp.Get, ["repos", "acme", "storefront", "pulls", "42"] ->
+        // Head branch matches open-loop/<loop_id>-c1; check header/query not needed — read loop branch from PR 42 vs 43
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
+            <> verified_sha
+            <> "\",\"ref\":\"wrong-branch\"},\"base\":{\"ref\":\"main\"}}",
+          )),
+        )
+      ghttp.Get, ["repos", "acme", "storefront", "commits", sha, "check-runs"]
+      ->
+        case sha == verified_sha {
+          True ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}",
+              )),
+            )
+          False ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"in_progress\",\"conclusion\":null}]}",
+              )),
+            )
+        }
+      ghttp.Get, ["repos", "acme", "storefront", "commits", _, "status"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"success\",\"total_count\":1}",
+          )),
+        )
+      _, _ ->
+        response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    }
+  }
+  let gh_port = free_port()
+  let assert Ok(_) =
+    mist.new(gh_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(gh_port)
+    |> mist.start
+  let gh_prov =
+    vcs.github_provider(
+      "ghp_test",
+      "http://127.0.0.1:" <> int.to_string(gh_port),
+    )
+
+  // Verify GitHub check-runs parser handles passed, pending, and failed checks (P1-1)
+  assert gh_prov.get_checks_status("acme/storefront", verified_sha)
+    == Ok(vcs.ChecksPassed)
+  assert case gh_prov.get_checks_status("acme/storefront", drifted_sha) {
+    Ok(vcs.ChecksPending(_)) -> True
+    _ -> False
+  }
+  assert case
+    vcs.parse_github_check_runs(
+      "{\"check_runs\":[{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}",
+    )
+  {
+    Ok(vcs.ChecksFailed(_)) -> True
+    _ -> False
+  }
+
+  let #(ctx, _tmp) = start_test_ctx_custom(None, monoid.local_client(), gh_prov)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"GH Guard\",\"repo\":\"acme/storefront\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Opt\",\"rationale\":\"slow\",\"expected_impact\":\"-100ms\"}",
+      json_headers(),
+    )
+  let sol_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Cache\",\"summary\":\"add cache\",\"verification_plan\":\"bench\"}",
+      json_headers(),
+    )
+  assert sol_resp.status == 201
+  let assert Ok(sol_id) =
+    json.parse(
+      simulate.read_body(sol_resp),
+      decode.at(["solution", "id"], decode.string),
+    )
+
+  // Simulate crash right after marking solution "approved" while loop is still in Planning (P1-3)
+  let assert Ok(sols) = store.list_solutions(ctx.store, loop_id)
+  let assert Ok(sol0) = list.find(sols, fn(s) { s.id == sol_id })
+  let assert Ok(_) =
+    store.put_solution(ctx.store, model.Solution(..sol0, status: "approved"))
+
+  // Autonomous advance MUST recover re-entrantly instead of deadlocking in Planning!
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv.status == 200
+  let assert Ok(run_id) =
+    json.parse(simulate.read_body(adv), decode.at(["run", "id"], decode.string))
+
+  // Live GitHub mode rejects: (1) missing head_sha (400), (2) wrong host (400), (3) wrong head branch (409)
+  let missing_sha =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/storefront/pull/42\"}",
+      json_headers(),
+    )
+  assert missing_sha.status == 400
+
+  let wrong_host =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://evil.example.com/acme/storefront/pull/42\",\"head_sha\":\""
+        <> verified_sha
+        <> "\"}",
+      json_headers(),
+    )
+  assert wrong_host.status == 400
+
+  let wrong_branch =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/storefront/pull/42\",\"head_sha\":\""
+        <> verified_sha
+        <> "\"}",
+      json_headers(),
+    )
+  assert wrong_branch.status == 409
 }
 
 // --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------

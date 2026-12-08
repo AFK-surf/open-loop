@@ -8,6 +8,7 @@ import gleam/http/request
 import gleam/httpc
 import gleam/int
 import gleam/json
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -28,9 +29,20 @@ pub type OpenedPr {
 }
 
 pub type PrStatus {
-  PrOpen(head_sha: Option(String), base_ref: Option(String), draft: Bool)
+  PrOpen(
+    head_sha: Option(String),
+    head_ref: Option(String),
+    base_ref: Option(String),
+    draft: Bool,
+  )
   PrMerged(commit_sha: String)
   PrClosed
+}
+
+pub type ChecksState {
+  ChecksPassed
+  ChecksPending(reason: String)
+  ChecksFailed(reason: String)
 }
 
 pub type MergeOutcome {
@@ -41,11 +53,37 @@ pub type MergeOutcome {
 pub type VcsProvider {
   VcsProvider(
     name: String,
+    web_host: String,
     open_pr: fn(OpenPrSpec) -> Result(OpenedPr, String),
     get_pr_status: fn(String, Int) -> Result(PrStatus, String),
+    get_checks_status: fn(String, String) -> Result(ChecksState, String),
     merge_pr: fn(String, Option(Int), String, Option(String)) ->
       Result(MergeOutcome, String),
   )
+}
+
+pub fn web_host_for_api_base(api_base: String) -> String {
+  let trimmed = string.lowercase(strip_trailing_slash(api_base))
+  let after_scheme = case string.split_once(trimmed, "://") {
+    Ok(#(_, rest)) -> rest
+    Error(_) -> trimmed
+  }
+  let host_port = case string.split_once(after_scheme, "/") {
+    Ok(#(h, _)) -> h
+    Error(_) -> after_scheme
+  }
+  let host = case string.split_once(host_port, ":") {
+    Ok(#(h, _)) -> h
+    Error(_) -> host_port
+  }
+  case host {
+    "api.github.com" | "127.0.0.1" | "localhost" | "" -> "github.com"
+    _ ->
+      case string.starts_with(host, "api.") {
+        True -> string.drop_start(host, 4)
+        False -> host
+      }
+  }
 }
 
 fn strip_trailing_slash(url: String) -> String {
@@ -59,6 +97,55 @@ fn strip_trailing_slash(url: String) -> String {
 /// Real GitHub REST API v3 provider (open PR, poll status, and automated squash merge).
 pub fn github_provider(token: String, api_base: String) -> VcsProvider {
   let base = strip_trailing_slash(api_base)
+  let web_host = web_host_for_api_base(base)
+  let gh_get = fn(url: String, label: String) {
+    use req0 <- result.try(
+      request.to(url) |> result.replace_error("invalid GitHub URL"),
+    )
+    let req =
+      req0
+      |> request.set_method(http.Get)
+      |> request.set_header("accept", "application/vnd.github+json")
+      |> request.set_header("authorization", "Bearer " <> token)
+      |> request.set_header("user-agent", "open-loop")
+    use resp <- result.try(
+      httpc.configure()
+      |> httpc.timeout(15_000)
+      |> httpc.dispatch(req)
+      |> result.map_error(fn(e) {
+        logging.log(
+          logging.Warning,
+          "github " <> label <> " transport error: " <> string.inspect(e),
+        )
+        "GitHub " <> label <> " request failed"
+      }),
+    )
+    case resp.status == 200 {
+      True -> Ok(resp.body)
+      False -> {
+        logging.log(
+          logging.Warning,
+          "github " <> label <> " HTTP " <> int.to_string(resp.status),
+        )
+        Error("GitHub " <> label <> " HTTP " <> int.to_string(resp.status))
+      }
+    }
+  }
+  let get_checks = fn(repo: String, sha: String) {
+    let runs_url =
+      base <> "/repos/" <> repo <> "/commits/" <> sha <> "/check-runs"
+    use runs_body <- result.try(gh_get(runs_url, "check_runs"))
+    use runs_state <- result.try(parse_github_check_runs(runs_body))
+    case runs_state {
+      ChecksPassed -> {
+        let status_url =
+          base <> "/repos/" <> repo <> "/commits/" <> sha <> "/status"
+        use status_body <- result.try(gh_get(status_url, "commit_status"))
+        parse_github_commit_status(status_body)
+      }
+      other -> Ok(other)
+    }
+  }
   let get_status = fn(repo: String, pr_number: Int) {
     let url = base <> "/repos/" <> repo <> "/pulls/" <> int.to_string(pr_number)
     use req0 <- result.try(
@@ -100,6 +187,7 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
 
   VcsProvider(
     name: "github",
+    web_host:,
     open_pr: fn(spec) {
       let url = base <> "/repos/" <> spec.repo <> "/pulls"
       use req0 <- result.try(
@@ -166,6 +254,7 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
       }
     },
     get_pr_status: get_status,
+    get_checks_status: get_checks,
     merge_pr: fn(repo, pr_number, commit_title, expected_head_sha) {
       use pr_num <- result.try(case pr_number {
         Some(n) -> Ok(n)
@@ -271,17 +360,94 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
       decode.optional(decode.string),
     )
     use head_sha <- decode.optional_field("head", None, opt_nested_str("sha"))
+    use head_ref <- decode.optional_field("head", None, opt_nested_str("ref"))
     use base_ref <- decode.optional_field("base", None, opt_nested_str("ref"))
-    decode.success(#(state, merged, draft, sha, head_sha, base_ref))
+    decode.success(#(state, merged, draft, sha, head_sha, head_ref, base_ref))
   }
-  use #(state, merged, draft, sha, head_sha, base_ref) <- result.try(
+  use #(state, merged, draft, sha, head_sha, head_ref, base_ref) <- result.try(
     json.parse(body, dec)
     |> result.map_error(fn(_) { "unexpected GitHub PR status JSON" }),
   )
   case merged, sha, string.lowercase(state) {
     True, Some(s), _ if s != "" -> Ok(PrMerged(s))
     False, _, "closed" -> Ok(PrClosed)
-    _, _, _ -> Ok(PrOpen(head_sha:, base_ref:, draft:))
+    _, _, _ ->
+      Ok(PrOpen(
+        head_sha: option.map(head_sha, string.lowercase),
+        head_ref:,
+        base_ref:,
+        draft:,
+      ))
+  }
+}
+
+pub fn parse_github_check_runs(body: String) -> Result(ChecksState, String) {
+  let run_dec = {
+    use name <- decode.field("name", decode.string)
+    use status <- decode.field("status", decode.string)
+    use conclusion <- decode.optional_field(
+      "conclusion",
+      None,
+      decode.optional(decode.string),
+    )
+    decode.success(#(
+      name,
+      string.lowercase(status),
+      option.map(conclusion, string.lowercase),
+    ))
+  }
+  let dec =
+    decode.optional_field(
+      "check_runs",
+      [],
+      decode.list(run_dec),
+      decode.success,
+    )
+  use runs <- result.try(
+    json.parse(body, dec)
+    |> result.map_error(fn(_) { "unexpected GitHub check-runs JSON" }),
+  )
+  let failed =
+    list.find(runs, fn(r) {
+      let #(_, st, conc) = r
+      st == "completed"
+      && case conc {
+        Some("success") | Some("neutral") | Some("skipped") -> False
+        _ -> True
+      }
+    })
+  case failed {
+    Ok(#(name, _, conc)) ->
+      Ok(ChecksFailed(
+        "check '"
+        <> name
+        <> "' concluded with "
+        <> option.unwrap(conc, "unknown"),
+      ))
+    Error(_) ->
+      case list.find(runs, fn(r) { r.1 != "completed" }) {
+        Ok(#(name, st, _)) ->
+          Ok(ChecksPending("check '" <> name <> "' is " <> st))
+        Error(_) -> Ok(ChecksPassed)
+      }
+  }
+}
+
+pub fn parse_github_commit_status(body: String) -> Result(ChecksState, String) {
+  let dec = {
+    use state <- decode.field("state", decode.string)
+    use total_count <- decode.optional_field("total_count", 0, decode.int)
+    decode.success(#(string.lowercase(state), total_count))
+  }
+  use #(state, total_count) <- result.try(
+    json.parse(body, dec)
+    |> result.map_error(fn(_) { "unexpected GitHub commit status JSON" }),
+  )
+  case total_count <= 0, state {
+    True, _ -> Ok(ChecksPassed)
+    False, "success" -> Ok(ChecksPassed)
+    False, "pending" -> Ok(ChecksPending("commit status checks are pending"))
+    False, other -> Ok(ChecksFailed("commit status is " <> other))
   }
 }
 
@@ -290,6 +456,7 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
 pub fn dry_run_vcs_provider() -> VcsProvider {
   VcsProvider(
     name: "dry_run",
+    web_host: "dry-run",
     open_pr: fn(spec) {
       Ok(OpenedPr(
         url: "dry-run://" <> spec.repo <> "/" <> spec.head_branch,
@@ -298,8 +465,9 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
       ))
     },
     get_pr_status: fn(_repo, _pr_number) {
-      Ok(PrOpen(head_sha: None, base_ref: None, draft: False))
+      Ok(PrOpen(head_sha: None, head_ref: None, base_ref: None, draft: False))
     },
+    get_checks_status: fn(_repo, _sha) { Ok(ChecksPassed) },
     merge_pr: fn(repo, _pr_number, commit_title, _expected_sha) {
       let digest =
         crypto.hash(crypto.Sha256, <<{ repo <> ":" <> commit_title }:utf8>>)
