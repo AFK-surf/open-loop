@@ -137,7 +137,18 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           list.fold(loops, state, fn(acc, loop) {
             case model.is_autonomous_active(loop) {
               True -> {
-                let #(st1, _) = ensure_worker(acc, loop.id)
+                let #(st1, res) = ensure_worker(acc, loop.id)
+                case res {
+                  Ok(_) -> Nil
+                  Error(err) ->
+                    logging.log(
+                      logging.Warning,
+                      "boot_autonomous failed for "
+                        <> loop.id
+                        <> ": "
+                        <> string.inspect(err),
+                    )
+                }
                 st1
               }
               False -> acc
@@ -158,7 +169,18 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         Ok(loop) ->
           case model.is_autonomous_active(loop) {
             True -> {
-              let #(st1, _) = ensure_worker(state, loop_id)
+              let #(st1, res) = ensure_worker(state, loop_id)
+              case res {
+                Ok(_) -> Nil
+                Error(err) ->
+                  logging.log(
+                    logging.Warning,
+                    "respawn_loop failed for "
+                      <> loop_id
+                      <> ": "
+                      <> string.inspect(err),
+                  )
+              }
               st1
             }
             False -> state

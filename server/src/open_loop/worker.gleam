@@ -350,16 +350,11 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         Some(ab) -> {
           // Cooperative cancellation: signal runner to terminate OS process and
           // run sequential sandbox teardown before replying to Pause waiters.
+          // tick_epoch is bumped in on_build_finished only once Pause persists.
           send_cancel(ab.runner_pid)
           let updated =
             ActiveBuild(..ab, pause_waiters: [reply, ..ab.pause_waiters])
-          actor.continue(
-            State(
-              ..state,
-              active_build: Some(updated),
-              tick_epoch: state.tick_epoch + 1,
-            ),
-          )
+          actor.continue(State(..state, active_build: Some(updated)))
         }
       }
     Resume(reply) -> {
@@ -403,20 +398,24 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   }
 }
 
+fn rearm(state: State) -> Nil {
+  case state.cadence_ms > 0 {
+    True -> {
+      let _ =
+        process.send_after(state.self, state.cadence_ms, Tick(state.tick_epoch))
+      Nil
+    }
+    False -> Nil
+  }
+}
+
 fn on_tick(state: State, epoch: Int) -> State {
   case epoch == state.tick_epoch {
     False -> state
     True ->
       case state.active_build {
         Some(_) -> {
-          case state.cadence_ms > 0 {
-            True -> {
-              let _ =
-                process.send_after(state.self, state.cadence_ms, Tick(epoch))
-              Nil
-            }
-            False -> Nil
-          }
+          rearm(state)
           state
         }
         None -> {
@@ -439,19 +438,7 @@ fn on_tick(state: State, epoch: Int) -> State {
                     loop,
                     next_state.tick_epoch,
                   )
-                Error(_) ->
-                  case next_state.cadence_ms > 0 {
-                    True -> {
-                      let _ =
-                        process.send_after(
-                          next_state.self,
-                          next_state.cadence_ms,
-                          Tick(next_state.tick_epoch),
-                        )
-                      Nil
-                    }
-                    False -> Nil
-                  }
+                Error(_) -> rearm(next_state)
               }
               next_state
             }
@@ -465,18 +452,7 @@ fn on_tick(state: State, epoch: Int) -> State {
                   <> ": "
                   <> string.inspect(err),
               )
-              case next_state.cadence_ms > 0 {
-                True -> {
-                  let _ =
-                    process.send_after(
-                      next_state.self,
-                      next_state.cadence_ms,
-                      Tick(next_state.tick_epoch),
-                    )
-                  Nil
-                }
-                False -> Nil
-              }
+              rearm(next_state)
               next_state
             }
           }
@@ -508,16 +484,18 @@ fn do_ingest_signal(
     store.put_signal(state.deps.store, signal)
     |> result.map_error(map_store_err),
   )
-  let updated = case metric_value, loop.stage, severity != "critical" {
-    Some(v), Reflecting, True ->
+  // Any signal carrying a numeric metric_value (including critical regression alerts)
+  // is a valid observation; invalid probe responses (e.g. HTTP 4xx/5xx) omit metric_value.
+  let updated = case metric_value, loop.stage {
+    Some(v), Reflecting ->
       Loop(
         ..loop,
         current_value: v,
         post_merge_metric: Some(v),
         updated_at_ms: now,
       )
-    Some(v), _, True -> Loop(..loop, current_value: v, updated_at_ms: now)
-    _, _, _ -> Loop(..loop, updated_at_ms: now)
+    Some(v), _ -> Loop(..loop, current_value: v, updated_at_ms: now)
+    None, _ -> Loop(..loop, updated_at_ms: now)
   }
   use saved_loop <- result.try(save_loop(state, updated))
   events.publish(
@@ -997,7 +975,7 @@ fn on_build_finished(
       let cleared = State(..state, active_build: None)
       let finished = now_ms()
       case ab.pause_waiters, load_loop(state) {
-        [], Ok(Loop(stage: Building, ..) as fresh_loop) ->
+        [], Ok(Loop(stage: Building, ..) as fresh_loop) -> {
           case outcome {
             Ok(comp) -> {
               let _ =
@@ -1007,6 +985,8 @@ fn on_build_finished(
             Error(reason) ->
               record_build_failure(state, fresh_loop, ab.run, reason, finished)
           }
+          cleared
+        }
         waiters, Ok(Loop(stage: Building, ..) as fresh_loop) -> {
           let pause_res = case outcome {
             // If open_pr already completed before cancel took effect, keep tracking the PR
@@ -1058,6 +1038,10 @@ fn on_build_finished(
             }
           }
           list.each(waiters, fn(w) { process.send(w, pause_res) })
+          case pause_res {
+            Ok(_) -> State(..cleared, tick_epoch: cleared.tick_epoch + 1)
+            Error(_) -> cleared
+          }
         }
         waiters, other -> {
           let err = case other {
@@ -1069,9 +1053,9 @@ fn on_build_finished(
               ))
           }
           list.each(waiters, fn(w) { process.send(w, err) })
+          cleared
         }
       }
-      cleared
     }
     _ -> state
   }

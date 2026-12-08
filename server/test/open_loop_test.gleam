@@ -1151,39 +1151,39 @@ pub fn autonomous_cadence_and_post_merge_fresh_sample_gate_test() {
     )
   assert mrg_resp.status == 200
 
-  // A critical-severity signal MUST NOT satisfy the healthy post-merge metric gate
+  // A signal WITHOUT a metric_value (e.g. HTTP 500 error spike) MUST NOT satisfy the post-merge gate
   let _ =
     app_http.handle_wisp(
       sim_post(
         "/api/v1/loops/loop_auto_1/signals",
         [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"500 error spike\",\"metric_value\":5,\"severity\":\"critical\"}",
+        "{\"source\":\"probe\",\"summary\":\"500 error spike\",\"severity\":\"critical\"}",
       ),
       ctx,
     )
 
-  // Wait 120ms (3 ticks) WITHOUT a healthy post-merge signal: MUST hold in Reflecting with 0 reflections
+  // Wait 120ms (3 ticks) WITHOUT a numeric post-merge signal: MUST hold in Reflecting with 0 reflections
   process.sleep(120)
   let assert Ok(held) = store.get_loop(st, "loop_auto_1")
   assert held.stage == Reflecting
   let assert Ok([]) = store.list_reflections(st, "loop_auto_1")
 
-  // Ingest a fresh healthy post-merge signal that does NOT reach target (350 > 200) on max_cycles=1
-  // -> worker autonomously reflects and transitions to terminal Exhausted!
+  // Ingest a fresh critical regression signal WITH metric_value (620 > 460 baseline toward 200 target)
+  // on max_cycles=1 -> MUST satisfy Reflect, record Regressed verdict, and transition to terminal Exhausted!
   let _ =
     app_http.handle_wisp(
       sim_post(
         "/api/v1/loops/loop_auto_1/signals",
         [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"post-merge latency 350ms\",\"metric_value\":350,\"severity\":\"info\"}",
+        "{\"source\":\"probe\",\"summary\":\"post-merge latency regression 620ms\",\"metric_value\":620,\"severity\":\"critical\"}",
       ),
       ctx,
     )
   let final_loop = wait_for_stage(st, "loop_auto_1", Exhausted, 80)
   assert final_loop.stage == Exhausted
   let assert Ok([ref]) = store.list_reflections(st, "loop_auto_1")
-  assert ref.metric_after == 350
-  assert ref.verdict == Improved
+  assert ref.metric_after == 620
+  assert ref.verdict == Regressed
 
   // Terminal Exhausted blocks both Resume and Pause (cannot bypass max_cycles!)
   assert app_http.handle_wisp(
