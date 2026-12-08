@@ -1,0 +1,37 @@
+# Open Loop
+
+*Find what moves the needle. Loop until it does — self-hosted and open source.*
+
+[Architecture](DESIGN.md) · [License: MIT](LICENSE)
+
+Open Loop is an open-source, self-hosted continuous product improvement agent. Connect it to your repository and live signals; it continuously runs the four-stage optimization loop:
+
+1. **Signals → Suggestions** — Ingests production metrics, probes, webhooks, GitHub issues/PRs, and CLI/MCP signals to surface the highest-leverage improvement.
+2. **Solutions** — Explores the codebase and proposes concrete solutions with tradeoffs, file scope, expected metric lift, and verification steps.
+3. **Build** — Runs a pluggable coding agent inside an isolated sandbox/worktree and opens a **GitHub Pull Request** with verification evidence. **Never auto-merges** — human review is always required.
+4. **Reflect** — Watches the live metric after merge and deployment, compares before/after results, records learnings into Loop Memory, and iterates until your target is met.
+
+## Architecture
+
+- **One native executable, zero external database**: Gleam + OTP 29 supervision tree compiled AOT by [`beamc`](https://github.com/AFK-surf/beamc) (`v2026.12.10`) with the web control plane embedded inside.
+- **Native GPU Web UI**: Written in pure [`Pion`](https://github.com/AFK-surf/pion) on [`Invar`](https://github.com/AFK-surf/invar) (`wasm32` + WebGL2) with Apple dual-layer solid paper surfaces and floating Liquid Glass controls.
+- **Agent-First by construction**: Every capability is declared once in [`server/src/open_loop/ops.gleam`](server/src/open_loop/ops.gleam) and projected to REST (`/api/v1/*`), OpenAPI 3.1 (`/openapi.json`), and MCP (`/mcp`).
+
+## Quick Start
+
+```sh
+# Build the self-contained single-file executable (requires Gleam, OTP 29, cc, OpenSSL static libcrypto)
+bash scripts/build-server-beamc.sh
+
+# Run self-contained smoke check
+./server/build/native/open-loop smoke
+
+# Start the server + embedded Web UI + MCP endpoint
+./server/build/native/open-loop serve
+```
+
+Then open <http://127.0.0.1:8080>.
+
+## Development
+
+See [AGENTS.md](AGENTS.md) for toolchain pins, invariants, and fast verification commands.

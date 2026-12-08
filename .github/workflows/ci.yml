@@ -1,0 +1,177 @@
+name: ci
+
+# Single-job <= 3m CI (AGENTS.md §1.5). Never split this job or add a matrix.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OTP_VERSION: "29.1.2"
+  GLEAM_VERSION: "1.19.2"
+  REBAR3_VERSION: "3.27.3"
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: CI policy and version pins
+        run: |
+          sh scripts/check-ci-policy.sh
+          sh scripts/check-ci-policy.sh --self-test
+          bash scripts/ci-lanes.sh --self-test
+
+      - name: Restore OTP, Gleam and rebar3
+        id: beam
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/.setup-beam
+          key: beam-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
+
+      - name: Install OTP, Gleam and rebar3 (cache miss only)
+        if: steps.beam.outputs.cache-hit != 'true'
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          version-type: strict
+          otp-version: ${{ env.OTP_VERSION }}
+          gleam-version: ${{ env.GLEAM_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      - name: Put OTP, Gleam and rebar3 on PATH
+        run: |
+          for tool in otp gleam rebar3; do
+            echo "$RUNNER_TEMP/.setup-beam/$tool/bin" >> "$GITHUB_PATH"
+          done
+
+      - name: Restore beamc
+        id: beamc
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/beamc-*
+          key: beamc-v1-${{ runner.os }}-${{ hashFiles('scripts/fetch-beamc.sh') }}
+
+      - name: Restore OTP source (static crypto/asn1 NIFs)
+        id: otp-src
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/otp-src-*
+          key: otp-src-v1-${{ hashFiles('scripts/fetch-otp-src.sh') }}
+
+      - name: Restore pionc and invar
+        id: pion
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/open-loop/pion-*
+            ~/.cache/open-loop/invar-*
+          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
+
+      - name: Restore Gleam packages, build and beamc objects
+        id: server-build
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            server/build/packages
+            server/build/dev
+            server/build/beamc-cache
+            ~/.cache/gleam
+            ~/.cache/rebar3
+          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml', 'scripts/build-static-nifs.sh') }}
+          restore-keys: |
+            server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
+
+      - name: Restore Pion object cache
+        id: pion-cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/cas
+          key: pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-${{ hashFiles('ui/**/pion.toml', 'ui/**/pion.lock', 'ui/**/*.pion') }}
+          restore-keys: |
+            pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-
+
+      - name: Server ∥ UI
+        id: lanes
+        run: bash scripts/ci-lanes.sh
+
+      - name: Save OTP, Gleam and rebar3
+        if: always() && steps.beam.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/.setup-beam
+          key: ${{ steps.beam.outputs.cache-primary-key }}
+
+      - name: Save beamc
+        if: always() && steps.beamc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/beamc-*
+          key: ${{ steps.beamc.outputs.cache-primary-key }}
+
+      - name: Save OTP source
+        if: always() && steps.otp-src.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/otp-src-*
+          key: ${{ steps.otp-src.outputs.cache-primary-key }}
+
+      - name: Check pionc and invar completeness before saving
+        id: pion-ready
+        if: always() && steps.pion.outputs.cache-hit != 'true'
+        run: |
+          source scripts/pion-env.sh
+          if [ -x "$PIONC" ] && [ -f "$INVAR_ROOT/scripts/invar" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save pionc and invar
+        if: always() && steps.pion-ready.outputs.ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/open-loop/pion-*
+            ~/.cache/open-loop/invar-*
+          key: ${{ steps.pion.outputs.cache-primary-key }}
+
+      - name: Save Gleam packages, build and beamc objects
+        if: steps.server-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            server/build/packages
+            server/build/dev
+            server/build/beamc-cache
+            ~/.cache/gleam
+            ~/.cache/rebar3
+          key: ${{ steps.server-build.outputs.cache-primary-key }}
+
+      - name: Save Pion object cache
+        if: steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job ci duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ci took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

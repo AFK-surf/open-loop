@@ -1,0 +1,21 @@
+[package]
+name = "loop_ui"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+loop_core = { path = "../loop_core" }
+glass = { workspace = true }
+headless = { workspace = true }
+hostapi = { workspace = true }
+icons = { workspace = true }
+json = { workspace = true }
+lg = { workspace = true }
+motion = { workspace = true }
+signals = { workspace = true }
+text = { workspace = true }
+ui = { workspace = true }
+view = { workspace = true }
+
+[render_thread]
+enabled = true
