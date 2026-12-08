@@ -35,15 +35,15 @@ pub enum ApiCmd {
 pub enum ApiEvent {
   LoopsLoaded(Array[loop_core::LoopItem])
   DetailLoaded(loop_core::LoopDetail)
-  CommandSucceeded(String, Bool)
-  RequestFailed(String)
+  CommandSucceeded(String, Bool, Bool)
+  RequestFailed(String, Bool)
   SseRefresh
 }
 
 enum PendingKind {
   ExpectLoops
   ExpectDetail
-  ExpectMutation(String, Bool)
+  ExpectMutation(String, Bool, Bool)
 }
 
 struct PendingReq {
@@ -139,20 +139,20 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{loop_id}", "", PendingKind::ExpectDetail)
     ApiCmd::CreateLoop(inp) => {
       let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"template\":\{json_quote(inp.template)},\"metric_name\":\{json_quote(inp.metric_name)},\"baseline_value\":\{inp.baseline_value},\"target_value\":\{inp.target_value},\"cadence_seconds\":\{inp.cadence_seconds},\"sandbox_driver\":\{json_quote(inp.sandbox_driver)}}"
-      ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", false))
+      ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", false, true))
     }
     ApiCmd::AdvanceLoop(loop_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/advance", "{}", PendingKind::ExpectMutation("Loop advanced", false))
+    ("POST", "/api/v1/loops/\{loop_id}/advance", "{}", PendingKind::ExpectMutation("Loop advanced", false, false))
     ApiCmd::PauseLoop(loop_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/pause", "{}", PendingKind::ExpectMutation("Loop paused", false))
+    ("POST", "/api/v1/loops/\{loop_id}/pause", "{}", PendingKind::ExpectMutation("Loop paused", false, false))
     ApiCmd::ResumeLoop(loop_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/resume", "{}", PendingKind::ExpectMutation("Loop resumed", false))
+    ("POST", "/api/v1/loops/\{loop_id}/resume", "{}", PendingKind::ExpectMutation("Loop resumed", false, false))
     ApiCmd::SelectSuggestion(loop_id, sid) =>
-    ("POST", "/api/v1/loops/\{loop_id}/suggestions/\{sid}/select", "{}", PendingKind::ExpectMutation("Suggestion selected", false))
+    ("POST", "/api/v1/loops/\{loop_id}/suggestions/\{sid}/select", "{}", PendingKind::ExpectMutation("Suggestion selected", false, false))
     ApiCmd::ApproveSolution(loop_id, sol_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/solutions/\{sol_id}/approve", "{}", PendingKind::ExpectMutation("Sandbox build started", false))
+    ("POST", "/api/v1/loops/\{loop_id}/solutions/\{sol_id}/approve", "{}", PendingKind::ExpectMutation("Sandbox build started", false, false))
     ApiCmd::RecordMerge(loop_id, run_id, sha) =>
-    ("POST", "/api/v1/loops/\{loop_id}/runs/\{run_id}/merged", "{\"commit_sha\":\{json_quote(sha)}}", PendingKind::ExpectMutation("Human PR merge verified", true))
+    ("POST", "/api/v1/loops/\{loop_id}/runs/\{run_id}/merged", "{\"commit_sha\":\{json_quote(sha)}}", PendingKind::ExpectMutation("Human PR merge verified", true, false))
   }
   self.pending.set(id, PendingReq::{ kind: kind, emit: emit })
   let payload = if body == "" {
@@ -189,19 +189,23 @@ pub fn Transport::poll(self : Transport) -> Unit {
                         PendingKind::ExpectLoops =>
                         match loop_core::decode_loops_response(body) {
                           Ok(loops) => (req.emit)(ApiEvent::LoopsLoaded(loops))
-                          Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}"))
+                          Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
                         }
                         PendingKind::ExpectDetail =>
                         match loop_core::decode_loop_detail(body) {
                           Ok(detail) => (req.emit)(ApiEvent::DetailLoaded(detail))
-                          Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}"))
+                          Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
                         }
-                        PendingKind::ExpectMutation(ok_msg, clear_sha) =>
-                        (req.emit)(ApiEvent::CommandSucceeded(ok_msg, clear_sha))
+                        PendingKind::ExpectMutation(ok_msg, clear_sha, close_create) =>
+                        (req.emit)(ApiEvent::CommandSucceeded(ok_msg, clear_sha, close_create))
                       }
                     } else {
+                      let is_mut = match req.kind {
+                        PendingKind::ExpectMutation(_, _, _) => true
+                        _ => false
+                      }
                       let msg = loop_core::decode_error_message(body, status)
-                      (req.emit)(ApiEvent::RequestFailed(msg))
+                      (req.emit)(ApiEvent::RequestFailed(msg, is_mut))
                     }
                   }
                   None => ()
@@ -489,9 +493,6 @@ pub fn App::submit_create(self : App) -> Unit {
     sandbox_driver: driver,
   }
   self.sheet_error.set("")
-  self.create_open.set(false)
-  self.field_name.set("")
-  self.field_repo.set("")
   self.send_mutation(ApiCmd::CreateLoop(inp))
 }
 
@@ -574,18 +575,30 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         self.detail_rev.set(self.detail_rev.untracked() + 1)
       }
     }
-    ApiEvent::CommandSucceeded(msg, clear_sha) => {
+    ApiEvent::CommandSucceeded(msg, clear_sha, close_create) => {
       self.dec_in_flight()
       self.error_banner.set("")
+      self.sheet_error.set("")
       self.status_line.set(msg)
       if clear_sha {
         self.field_merge_sha.set("")
       }
+      if close_create {
+        self.create_open.set(false)
+        self.field_name.set("")
+        self.field_repo.set("")
+      }
       self.silent_refresh()
     }
-    ApiEvent::RequestFailed(msg) => {
-      self.dec_in_flight()
-      self.error_banner.set(msg)
+    ApiEvent::RequestFailed(msg, is_mut) => {
+      if is_mut {
+        self.dec_in_flight()
+      }
+      if is_mut && self.create_open.untracked() {
+        self.sheet_error.set(msg)
+      } else {
+        self.error_banner.set(msg)
+      }
     }
     ApiEvent::SseRefresh => self.silent_refresh()
   }
@@ -601,13 +614,13 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
     match cmd {
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
       ApiCmd::FetchDetail(id) => emit(ApiEvent::DetailLoaded(loop_core::showcase_detail(id)))
-      ApiCmd::CreateLoop(_) => emit(ApiEvent::CommandSucceeded("Loop created", false))
-      ApiCmd::AdvanceLoop(_) => emit(ApiEvent::CommandSucceeded("Loop advanced", false))
-      ApiCmd::PauseLoop(_) => emit(ApiEvent::CommandSucceeded("Loop paused", false))
-      ApiCmd::ResumeLoop(_) => emit(ApiEvent::CommandSucceeded("Loop resumed", false))
-      ApiCmd::SelectSuggestion(_, _) => emit(ApiEvent::CommandSucceeded("Suggestion selected", false))
-      ApiCmd::ApproveSolution(_, _) => emit(ApiEvent::CommandSucceeded("Sandbox build started", false))
-      ApiCmd::RecordMerge(_, _, _) => emit(ApiEvent::CommandSucceeded("Human PR merge verified", true))
+      ApiCmd::CreateLoop(_) => emit(ApiEvent::CommandSucceeded("Loop created", false, true))
+      ApiCmd::AdvanceLoop(_) => emit(ApiEvent::CommandSucceeded("Loop advanced", false, false))
+      ApiCmd::PauseLoop(_) => emit(ApiEvent::CommandSucceeded("Loop paused", false, false))
+      ApiCmd::ResumeLoop(_) => emit(ApiEvent::CommandSucceeded("Loop resumed", false, false))
+      ApiCmd::SelectSuggestion(_, _) => emit(ApiEvent::CommandSucceeded("Suggestion selected", false, false))
+      ApiCmd::ApproveSolution(_, _) => emit(ApiEvent::CommandSucceeded("Sandbox build started", false, false))
+      ApiCmd::RecordMerge(_, _, _) => emit(ApiEvent::CommandSucceeded("Human PR merge verified", true, false))
     }
   })
   App::new(worker, live_mode=false, initial_loops=seed, initial_detail=init_detail)

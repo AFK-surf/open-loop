@@ -14,14 +14,14 @@ fn has_text(t : ui::Tester, needle : String) -> Bool {
   t.agent_query(text=needle).length() > 0
 }
 
-test "redesigned SplitShell passes Apple UI gate in light and dark mode on desktop and mobile" {
+test "3-pane desktop and mobile workspace passes UI craft audit in light and dark modes" {
   let sizes : Array[(Double, Double)] = [(1280.0, 820.0), (390.0, 844.0)]
   for size in sizes {
     let (t, app) = tester(size.0, size.1)
     lg::assert_apple_ui(t, label="open_loop_light")
-    debug_assert(has_text(t, "Checkout API p95 Latency"), "expected loop row rendered in sidebar")
-    if size.0 >= 760.0 {
-      debug_assert(has_text(t, "Metric Progress"), "expected telemetry hero card on desktop")
+    debug_assert(has_text(t, "Checkout API p95 Latency"), "expected loop row rendered")
+    if size.0 >= 820.0 {
+      debug_assert(has_text(t, "Metric Progress"), "expected telemetry strip on desktop")
       debug_assert(has_text(t, "Record Human Merge"), "expected human merge control rendered in Builds tab")
     }
     app.toggle_dark()
@@ -31,7 +31,7 @@ test "redesigned SplitShell passes Apple UI gate in light and dark mode on deskt
   }
 }
 
-test "error banner survives unrelated refresh responses and never overlaps empty state" {
+test "error banner renders on desktop, empty state, and narrow mobile detail view without clobbering refresh or in_flight" {
   let live_worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
   let live_app = App::new(live_worker, live_mode=true)
   debug_assert(!live_app.has_loops(), "live mode must start empty, never with demo data")
@@ -41,21 +41,35 @@ test "error banner survives unrelated refresh responses and never overlaps empty
   debug_assert(has_text(t, "Empty State"), "expected empty state rendered")
   lg::assert_apple_ui(t, label="open_loop_empty")
 
-  app.on_event(ApiEvent::RequestFailed("missing or invalid bearer token"))
-  t.frames(8)
+  app.on_event(ApiEvent::RequestFailed("missing or invalid bearer token", false))
+  t.frames(24)
   debug_assert(has_text(t, "Error Notice"), "expected error notice rendered")
   debug_assert(!has_text(t, "Empty State"), "error state must NOT render Empty State simultaneously")
 
-  // Unrelated LoopsLoaded / DetailLoaded MUST NOT wipe active error_banner (Fable P1-2)
+  // Unrelated LoopsLoaded MUST NOT wipe active error_banner (Fable P1-2)
   app.on_event(ApiEvent::LoopsLoaded([]))
-  t.frames(4)
+  t.frames(8)
   debug_assert(app.error_banner.get() == "missing or invalid bearer token", "LoopsLoaded must preserve active error banner")
   lg::assert_apple_ui(t, label="open_loop_error")
   t.dispose()
+
+  // Narrow mobile detail view MUST surface Error Notice when a command or fetch fails (Fable R2 P1)
+  let (mt, mapp) = tester(390.0, 844.0)
+  mapp.show_detail.set(true)
+  mt.frames(12)
+  mapp.on_event(ApiEvent::RequestFailed("merge commit SHA not found on GitHub", true))
+  mt.frames(24)
+  debug_assert(has_text(mt, "Error Notice"), "narrow mobile detail view must render Error Notice on failure")
+  lg::assert_apple_ui(mt, label="open_loop_mobile_detail_error")
+  mt.dispose()
+
+  // Non-mutation fetch failure must NOT decrement in_flight below an active mutation
+  live_app.in_flight.set(1)
+  live_app.on_event(ApiEvent::RequestFailed("transient poll failure", false))
+  debug_assert(live_app.in_flight.untracked() == 1, "non-mutation RequestFailed must not clear active mutation in_flight")
 }
 
-test "loop switching clears stale detail immediately, tabs render cleanly, and strict numeric validation rejects typos" {
-  // Async-style manual worker that holds FetchDetail to verify stale detail is cleared before response (Fable P1-3)
+test "loop switching clears stale detail immediately, tabs render cleanly, and create form preserves inputs on failure" {
   let manual_worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
   let async_app = App::new(
     manual_worker,
@@ -66,26 +80,33 @@ test "loop switching clears stale detail immediately, tabs render cleanly, and s
   async_app.select_loop("loop_demo_security")
   debug_assert(async_app.current_detail_untracked() is None, "switching loops must clear stale detail immediately")
 
-  // Strict numeric validation inside Create Loop sheet rejects typos instead of silent fallback
+  // Strict numeric validation rejects typos and preserves inputs inside Create Loop dialog
   async_app.open_create()
-  async_app.field_name.set("API")
+  async_app.field_name.set("API Latency")
   async_app.field_repo.set("acme/api")
   async_app.field_target.set("20O")
   async_app.submit_create()
-  debug_assert(async_app.create_open.get(), "invalid input keeps Create Loop sheet open")
+  debug_assert(async_app.create_open.get(), "invalid input keeps Create Loop dialog open")
   debug_assert(async_app.sheet_error.get() != "", "invalid target produces inline sheet error")
 
+  // Valid submit keeps dialog open until server confirms, and surfaces server 400 inline without wiping inputs
+  async_app.field_target.set("200")
+  async_app.submit_create()
+  debug_assert(async_app.create_open.get(), "create dialog stays open until server confirms")
+  async_app.on_event(ApiEvent::RequestFailed("400 invalid repo", true))
+  debug_assert(async_app.create_open.get(), "server error keeps create dialog open")
+  debug_assert(async_app.field_name.text() == "API Latency", "server error preserves user input")
+  debug_assert(async_app.sheet_error.get() == "400 invalid repo", "server error surfaces inside create dialog")
+
   let (t, app) = tester(1280.0, 820.0)
-  debug_assert(lg::count_liquid_glass(t) >= 1, "expected floating detail bar glass")
-  debug_assert(lg::count_liquid_glass(t) <= 4, "glass strictly confined to floating top bar, zero on content cards")
   app.select_loop("loop_demo_security")
   app.stage_tab.set(3)
   t.frames(10)
-  debug_assert(has_text(t, "Reflections"), "expected reflections card rendered")
+  debug_assert(has_text(t, "Reflections"), "expected reflections rendered")
   lg::assert_apple_ui(t, label="open_loop_reflections_tab")
   app.stage_tab.set(4)
   t.frames(10)
-  debug_assert(has_text(t, "Signals"), "expected signals card rendered")
+  debug_assert(has_text(t, "Signals"), "expected signals rendered")
   lg::assert_apple_ui(t, label="open_loop_signals_tab")
   t.dispose()
 }
