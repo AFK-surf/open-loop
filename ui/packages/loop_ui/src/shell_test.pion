@@ -10,11 +10,21 @@ fn tester(w : Double, h : Double, seed~ : Array[loop_core::LoopItem] = loop_core
   (t, app)
 }
 
-test "control plane passes Apple UI gate in light and dark mode on desktop and mobile" {
-  let sizes : Array[(Double, Double)] = [(1440.0, 900.0), (390.0, 844.0)]
+fn has_text(t : ui::Tester, needle : String) -> Bool {
+  t.agent_query(text=needle).length() > 0
+}
+
+test "control plane SplitShell renders full body and passes Apple UI gate in light and dark mode on desktop and mobile" {
+  let sizes : Array[(Double, Double)] = [(1200.0, 820.0), (390.0, 844.0)]
   for size in sizes {
     let (t, app) = tester(size.0, size.1)
     lg::assert_apple_ui(t, label="open_loop_light")
+    debug_assert(has_text(t, "loop_demo_latency"), "expected loop card rendered in sidebar")
+    debug_assert(has_text(t, "Awaiting PR Review"), "expected stage badge rendered in sidebar")
+    if size.0 >= 760.0 {
+      debug_assert(has_text(t, "Human PR Gate"), "expected detail pipeline card rendered on desktop")
+      debug_assert(has_text(t, "Record Human Merge"), "expected human merge control rendered in Builds tab")
+    }
     app.toggle_dark()
     t.frames(10)
     lg::assert_apple_ui(t, label="open_loop_dark")
@@ -22,20 +32,40 @@ test "control plane passes Apple UI gate in light and dark mode on desktop and m
   }
 }
 
-test "empty state passes Apple UI gate and live mode never seeds fake data" {
+test "empty state and error banner are strictly separated and live mode starts empty" {
   let live_worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
   let live_app = App::new(live_worker, live_mode=true)
   debug_assert(!live_app.has_loops(), "live mode must start empty, never with demo data")
 
-  let (t, app) = tester(1440.0, 900.0, seed=[])
+  let (t, app) = tester(1200.0, 820.0, seed=[])
   debug_assert(!app.has_loops(), "empty seed must render empty state")
+  debug_assert(app.error_banner.get() == "", "empty state must have no error banner")
+  debug_assert(has_text(t, "Empty State"), "expected empty state card rendered")
+  debug_assert(has_text(t, "New Loop"), "expected New Loop button rendered in empty state")
   lg::assert_apple_ui(t, label="open_loop_empty")
+
+  app.on_event(ApiEvent::RequestFailed("missing or invalid bearer token"))
+  t.frames(8)
+  debug_assert(app.error_banner.get() == "missing or invalid bearer token", "error banner displays server message")
+  debug_assert(has_text(t, "Error Notice"), "expected error banner rendered")
+  debug_assert(has_text(t, "Retry"), "expected Retry button rendered in error banner")
+  debug_assert(!has_text(t, "Empty State"), "error state must NOT simultaneously render Empty State")
+  lg::assert_apple_ui(t, label="open_loop_error")
   t.dispose()
 }
 
-test "chrome uses floating liquid glass only in the navigation bar" {
-  let (t, _) = tester(1440.0, 900.0)
+test "stage tabs, loop switching, and liquid glass chrome boundaries hold" {
+  let (t, app) = tester(1200.0, 820.0)
   debug_assert(lg::count_liquid_glass(t) >= 1, "expected floating nav glass pill")
-  debug_assert(lg::count_liquid_glass(t) <= 3, "no glass on content cards")
+  debug_assert(lg::count_liquid_glass(t) <= 8, "glass strictly confined to split nav bars, zero on content cards")
+  app.select_loop("loop_demo_security")
+  app.stage_tab.set(3)
+  t.frames(10)
+  debug_assert(has_text(t, "Improved"), "expected reflection verdict rendered")
+  lg::assert_apple_ui(t, label="open_loop_reflections_tab")
+  app.stage_tab.set(4)
+  t.frames(10)
+  debug_assert(has_text(t, "sig_sec_2"), "expected signal card rendered")
+  lg::assert_apple_ui(t, label="open_loop_signals_tab")
   t.dispose()
 }

@@ -1,5 +1,5 @@
-// Open Loop control plane shell: Apple dual-layer UI (solid paper surfaces + floating Liquid Glass top bar).
-// Uses packages/lg components exclusively; no hand-rolled glass primitives.
+// Open Loop control plane shell: Apple dual-layer UI (solid paper surfaces + floating Liquid Glass chrome).
+// Uses packages/lg components exclusively; no hand-rolled glass primitives, no middot concatenation.
 
 import "lg"
 import "loop_core"
@@ -7,23 +7,72 @@ import "signals"
 import "ui"
 import "view"
 
+fn stage_tone(stage : loop_core::LoopStage) -> lg::LiquidTone {
+  match stage {
+    loop_core::LoopStage::Converged => .Success
+    loop_core::LoopStage::AwaitingPrReview | loop_core::LoopStage::Paused => .Warning
+    loop_core::LoopStage::Exhausted => .Danger
+    _ => .Accent
+  }
+}
+
+fn verdict_tone(v : loop_core::MetricVerdict) -> lg::LiquidTone {
+  match v {
+    loop_core::MetricVerdict::Improved => .Success
+    loop_core::MetricVerdict::Regressed => .Danger
+    loop_core::MetricVerdict::Neutral => .Neutral
+  }
+}
+
+fn severity_tone(sev : String) -> lg::LiquidTone {
+  if sev == "critical" {
+    .Danger
+  } else if sev == "warn" {
+    .Warning
+  } else {
+    .Neutral
+  }
+}
+
 pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(app.dark.get()) })
   root.ground(fn() { lg::surface_in(root).grouped_bg })
 
-  <lg::PageShell
+  <lg::SplitShell
     in={root}
+    sidebar_width={316.0}
+    breakpoint={760.0}
+    show_detail_by=>{app.show_detail.get()}
+    sidebar={fn(sb : view::View) -> Unit { build_sidebar(sb, root, app) }}
+    detail={fn(dt : view::View) -> Unit { build_detail(dt, root, app) }}
+  />
+
+  build_create_sheet(root, app)
+  build_token_sheet(root, app)
+}
+
+fn build_sidebar(sb : view::View, root : view::View, app : App) -> Unit {
+  <lg::PageShell
+    in={sb}
     title="Open Loop"
     subtitle_by=>{app.status_line.get()}
     grouped
     trailing={fn(tr : view::View) -> Unit {
-      <ui::Row in={tr} gap={8.0} align={.Middle} rigid>
+      <ui::Row in={tr} gap={6.0} align={.Middle} rigid>
         <lg::IconButton
           icon={fn(iv : view::View, ink : () -> Int64) -> Unit {
-            <lg::Icon in={iv} kind={.Refresh} color_by={ink} />
+            <lg::Icon in={iv} kind={.Plus} color_by={ink} />
           }}
-          label="Refresh loops"
-          on_press=>{app.refresh()}
+          label="New loop"
+          on_press=>{app.open_create()}
+        />
+        <lg::IconButton
+          icon={fn(iv : view::View, ink : () -> Int64) -> Unit {
+            <lg::Icon in={iv} kind={.Lock} color_by={ink} />
+          }}
+          label="API token"
+          active_by=>{app.has_token.get()}
+          on_press=>{app.open_token()}
         />
         <lg::IconButton
           icon={fn(iv : view::View, ink : () -> Int64) -> Unit {
@@ -34,73 +83,90 @@ pub fn build_app(root : view::View, app : App) -> Unit {
         />
       </ui::Row>
     }}
-  >
-    <ui::Col pad={16.0} gap={16.0}>
-      <lg::SurfaceCard pad={16.0} gap={8.0} label="Pipeline Overview">
-        <ui::Text
-          size={12.0}
-          weight={600}
-          color=>{lg::surface_in(root).ink_secondary}
-          text="CONTINUOUS IMPROVEMENT PIPELINE"
-        />
-        <ui::Text
-          size={15.0}
-          weight={600}
-          color=>{lg::surface_in(root).ink}
-          text="Signals → Suggestions → Solutions → Build (L4ES PR) → Reflect"
-        />
-        <ui::Text
-          size={13.0}
-          color=>{lg::surface_in(root).ink_secondary}
-          text="Every build runs in an isolated L4ES microVM and opens a GitHub pull request for human review. Pull requests are never auto-merged."
-        />
-      </lg::SurfaceCard>
+    children={fn(feed : view::View) -> Unit {
+      <ui::Col
+        in={feed}
+        pad={12.0}
+        gap={12.0}
+        children={fn(col : view::View) -> Unit {
+          let _ = col.box(fn(err_slot : view::View) -> Unit {
+            err_slot.pick(
+              fn() { app.error_banner.get() != "" },
+              fn(v : view::View, has_err : Bool) -> Unit {
+                if has_err {
+                  <lg::SurfaceCard in={v} pad={18.0} gap={8.0} label="Error Notice">
+                    <ui::Row align={.Start} gap={8.0} rigid>
+                      <lg::Badge label="Error" tone={.Danger} dot />
+                      <ui::Spacer />
+                      <lg::Button label="Retry" on_press=>{app.refresh()} />
+                    </ui::Row>
+                    <ui::Text
+                      size={13.0}
+                      wrap
+                      color=>{lg::surface_in(root).ink}
+                      text_by=>{app.error_banner.get()}
+                    />
+                  </lg::SurfaceCard>
+                }
+              },
+              at_once=true,
+            )
+          })
 
-      <ui::Col gap={10.0}>
-        <ui::Text
-          size={13.0}
-          weight={600}
-          color=>{lg::surface_in(root).ink_secondary}
-          text="ACTIVE LOOPS"
-        />
-        {fn(area : view::View) -> Unit {
-          area.pick(
-            fn() { app.has_loops() },
-            fn(v : view::View, populated : Bool) -> Unit {
-              if populated {
-                <ui::Col in={v} gap={12.0}>
-                  {fn(list_box : view::View) -> Unit {
-                    list_box.each(
-                      fn() { app.loop_ids() },
-                      fn(id : String) { id },
-                      fn(slot : view::View, id_sig : signals::Signal[String]) -> Unit {
-                        build_loop_card(slot, root, app, id_sig)
-                      },
-                    )
-                  }}
-                </ui::Col>
-              } else {
-                <lg::SurfaceCard in={v} pad={16.0} gap={6.0} label="Empty State">
-                  <ui::Text
-                    size={15.0}
-                    weight={600}
-                    color=>{lg::surface_in(root).ink}
-                    text="No loops configured yet"
+          let _ = col.box(fn(area : view::View) -> Unit {
+            area.pick(
+              fn() {
+                if app.has_loops() {
+                  0
+                } else if app.error_banner.get() == "" {
+                  1
+                } else {
+                  2
+                }
+              },
+              fn(v : view::View, mode : Int) -> Unit {
+                if mode == 0 {
+                  <ui::Col
+                    in={v}
+                    gap={10.0}
+                    children={fn(list_box : view::View) -> Unit {
+                      list_box.each(
+                        fn() { app.loop_ids() },
+                        fn(id : String) { id },
+                        fn(slot : view::View, id_sig : signals::Signal[String]) -> Unit {
+                          build_loop_card(slot, root, app, id_sig)
+                        },
+                      )
+                    }}
                   />
-                  <ui::Text
-                    size={13.0}
-                    color=>{lg::surface_in(root).ink_secondary}
-                    text="Create your first loop via POST /api/v1/loops or the MCP tool loop_create at /mcp."
-                  />
-                </lg::SurfaceCard>
-              }
-            },
-            at_once=true,
-          )
+                } else if mode == 1 {
+                  <lg::SurfaceCard in={v} pad={16.0} gap={10.0} label="Empty State">
+                    <ui::Text
+                      size={15.0}
+                      weight={600}
+                      color=>{lg::surface_in(root).ink}
+                      text="No loops configured"
+                    />
+                    <ui::Text
+                      size={13.0}
+                      wrap
+                      color=>{lg::surface_in(root).ink_secondary}
+                      text="Create a continuous optimization loop here or via POST /api/v1/loops and MCP /mcp."
+                    />
+                    <ui::Row gap={8.0} align={.Middle} rigid>
+                      <lg::Button label="New Loop" prominent on_press=>{app.open_create()} />
+                      <lg::Button label="Refresh" on_press=>{app.refresh()} />
+                    </ui::Row>
+                  </lg::SurfaceCard>
+                }
+              },
+              at_once=true,
+            )
+          })
         }}
-      </ui::Col>
-    </ui::Col>
-  </lg::PageShell>
+      />
+    }}
+  />
 }
 
 fn build_loop_card(
@@ -110,49 +176,767 @@ fn build_loop_card(
   id_sig : signals::Signal[String],
 ) -> Unit {
   let id = id_sig.untracked()
-  match app.find_loop(id) {
-    None => ()
-    Some(item) => {
-      let pct = loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)
-      let stage_text = loop_core::stage_label(item.stage)
-      let ratio = pct.to_double() / 100.0
-      <lg::SurfaceCard in={slot} pad={16.0} gap={10.0} label={item.name}>
-        <ui::Row align={.Middle} gap={12.0} rigid>
+  let _ = <lg::SurfaceCard in={slot} pad={14.0} gap={10.0} label={id}>
+    <ui::Row align={.Start} gap={8.0} rigid>
+      <ui::Col gap={2.0}>
+        <ui::Text
+          size={14.0}
+          weight={600}
+          color=>{lg::surface_in(root).ink}
+          text_by=>{
+            match app.find_loop(id) {
+              Some(item) => item.name
+              None => ""
+            }
+          }
+        />
+        <ui::Text
+          size={12.0}
+          color=>{lg::surface_in(root).ink_secondary}
+          text_by=>{
+            match app.find_loop(id) {
+              Some(item) => item.repo
+              None => ""
+            }
+          }
+        />
+      </ui::Col>
+    </ui::Row>
+    <ui::Row align={.Middle} gap={6.0} rigid>
+      <lg::Badge
+        label_by=>{
+          match app.find_loop(id) {
+            Some(item) => loop_core::stage_label(item.stage)
+            None => ""
+          }
+        }
+        tone={
+          match app.find_loop_untracked(id) {
+            Some(item) => stage_tone(item.stage)
+            None => .Neutral
+          }
+        }
+        dot
+      />
+      <lg::Badge
+        label_by=>{
+          match app.find_loop(id) {
+            Some(item) => "Cycle \{item.cycle}/\{item.max_cycles}"
+            None => ""
+          }
+        }
+        tone={.Neutral}
+      />
+    </ui::Row>
+    <ui::Row align={.Middle} gap={8.0} rigid>
+      <ui::Text
+        size={12.5}
+        color=>{lg::surface_in(root).ink}
+        text_by=>{
+          match app.find_loop(id) {
+            Some(item) => "\{item.metric_name}: \{item.current_value} / \{item.target_value}"
+            None => ""
+          }
+        }
+      />
+      <ui::Spacer />
+      <ui::Text
+        size={12.5}
+        weight={600}
+        color=>{lg::surface_in(root).accent}
+        text_by=>{
+          match app.find_loop(id) {
+            Some(item) => "\{loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)}%"
+            None => "0%"
+          }
+        }
+      />
+    </ui::Row>
+    <lg::ProgressBar
+      value_by=>{
+        match app.find_loop(id) {
+          Some(item) =>
+          Some(loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value).to_double() / 100.0)
+          None => Some(0.0)
+        }
+      }
+    />
+    <ui::Row align={.Middle} gap={8.0} rigid>
+      <lg::Badge
+        label_by=>{
+          match app.find_loop(id) {
+            Some(item) => "Sandbox \{item.sandbox_driver}"
+            None => ""
+          }
+        }
+        tone={.Neutral}
+      />
+      <ui::Spacer />
+      <lg::Button
+        label_by=>{if app.selected_id.get() == id { "Viewing" } else { "Inspect" }}
+        active_by=>{app.selected_id.get() == id}
+        on_press=>{app.select_loop(id)}
+      />
+    </ui::Row>
+  </lg::SurfaceCard>
+}
+
+fn build_detail(dt : view::View, root : view::View, app : App) -> Unit {
+  let is_narrow = fn() -> Bool {
+    let w = dt.window_w()
+    w > 0.0 && w < 760.0
+  }
+  <lg::PageShell
+    in={dt}
+    title_by=>{
+      match app.selected_loop() {
+        Some(item) => item.name
+        None => "Control Plane"
+      }
+    }
+    subtitle_by=>{
+      match app.selected_loop() {
+        Some(item) => item.repo
+        None => "Select or create a continuous optimization loop"
+      }
+    }
+    grouped
+    leading={fn(ld : view::View) -> Unit {
+      ld.pick(
+        is_narrow,
+        fn(v : view::View, narrow : Bool) -> Unit {
+          if narrow {
+            <lg::BackButton in={v} label="Loops" on_press=>{app.back_to_list()} />
+          }
+        },
+        at_once=true,
+      )
+    }}
+    trailing={fn(tr : view::View) -> Unit {
+      tr.pick(
+        is_narrow,
+        fn(v : view::View, narrow : Bool) -> Unit {
+          if narrow {
+            <lg::Button
+              in={v}
+              label="Advance"
+              prominent
+              disabled_by=>{
+                match app.selected_loop() {
+                  Some(item) =>
+                  match item.stage {
+                    loop_core::LoopStage::Paused | loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted | loop_core::LoopStage::Building => true
+                    _ => app.busy.get()
+                  }
+                  None => true
+                }
+              }
+              on_press=>{app.advance_selected()}
+            />
+          } else {
+            <ui::Row in={v} gap={8.0} align={.Middle} rigid>
+              <lg::IconButton
+                icon={fn(iv : view::View, ink : () -> Int64) -> Unit {
+                  <lg::Icon in={iv} kind={.Refresh} color_by={ink} />
+                }}
+                label="Refresh detail"
+                on_press=>{app.refresh()}
+              />
+              <lg::Button
+                label_by=>{
+                  match app.selected_loop() {
+                    Some(item) =>
+                    match item.stage {
+                      loop_core::LoopStage::Paused => "Resume"
+                      _ => "Pause"
+                    }
+                    None => "Pause"
+                  }
+                }
+                disabled_by=>{
+                  match app.selected_loop() {
+                    Some(item) =>
+                    match item.stage {
+                      loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted => true
+                      _ => app.busy.get()
+                    }
+                    None => true
+                  }
+                }
+                on_press=>{app.pause_or_resume_selected()}
+              />
+              <lg::Button
+                label="Advance"
+                prominent
+                disabled_by=>{
+                  match app.selected_loop() {
+                    Some(item) =>
+                    match item.stage {
+                      loop_core::LoopStage::Paused | loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted | loop_core::LoopStage::Building => true
+                      _ => app.busy.get()
+                    }
+                    None => true
+                  }
+                }
+                on_press=>{app.advance_selected()}
+              />
+            </ui::Row>
+          }
+        },
+        at_once=true,
+      )
+    }}
+    children={fn(feed : view::View) -> Unit {
+      <ui::Col
+        in={feed}
+        pad={16.0}
+        gap={14.0}
+        children={fn(col : view::View) -> Unit {
+          let _ = col.box(fn(body : view::View) -> Unit {
+            body.pick(
+              fn() {
+                let rev = app.detail_rev.get()
+                match app.current_detail_untracked() {
+                  Some(d) => "\{d.loop_item.id}:\{rev}"
+                  None => ""
+                }
+              },
+              fn(v : view::View, active_key : String) -> Unit {
+                if active_key == "" {
+                  <lg::SurfaceCard in={v} pad={18.0} gap={10.0} label="Pipeline Guide">
+                    <ui::Text
+                      size={16.0}
+                      weight={600}
+                      color=>{lg::surface_in(root).ink}
+                      text="Continuous Product Optimization"
+                    />
+                    <ui::Text
+                      size={13.5}
+                      wrap
+                      color=>{lg::surface_in(root).ink_secondary}
+                      text="Signals flow into Suggestions, Solutions, isolated L4ES sandbox PR builds, and post-merge Reflections. Pull requests are never auto-merged."
+                    />
+                    <ui::Row gap={8.0} align={.Middle} rigid>
+                      <lg::Badge label="Human PR Gate" tone={.Warning} dot />
+                      <lg::Badge label="Isolated L4ES Sandbox" tone={.Accent} />
+                    </ui::Row>
+                  </lg::SurfaceCard>
+                } else {
+                  match app.current_detail_untracked() {
+                    Some(detail) => build_detail_content(v, root, app, detail, is_narrow)
+                    None => ()
+                  }
+                }
+              },
+              at_once=true,
+            )
+          })
+        }}
+      />
+    }}
+  />
+}
+
+fn build_detail_content(
+  parent : view::View,
+  root : view::View,
+  app : App,
+  detail : loop_core::LoopDetail,
+  is_narrow : () -> Bool,
+) -> Unit {
+  let item = detail.loop_item
+  let step = loop_core::pipeline_step(item.stage)
+  let pct = loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)
+  let bars = loop_core::sparkline_bars(detail)
+  let pause_lbl = match item.stage {
+    loop_core::LoopStage::Paused => "Resume"
+    _ => "Pause"
+  }
+
+  <ui::Col
+    in={parent}
+    gap={14.0}
+    children={fn(col : view::View) -> Unit {
+      // 1. Four-Stage Stitch Loop Pipeline Header Card
+      let _ = <lg::SurfaceCard in={col} pad={18.0} gap={12.0} label="Pipeline Stage">
+        <ui::Row align={.Start} gap={8.0} rigid>
           <ui::Col gap={2.0}>
-            <ui::Text size={16.0} weight={600} color=>{lg::surface_in(root).ink} text={item.name} />
             <ui::Text
-              size={12.5}
+              size={11.5}
+              weight={600}
               color=>{lg::surface_in(root).ink_secondary}
-              text="\{item.repo} · \{item.template} · sandbox: \{item.sandbox_driver} · cycle \{item.cycle}/\{item.max_cycles}"
+              text="FOUR-STAGE LOOP PIPELINE"
+            />
+            <ui::Text
+              size={16.0}
+              weight={600}
+              color=>{lg::surface_in(root).ink}
+              text={loop_core::stage_label(item.stage)}
             />
           </ui::Col>
           <ui::Spacer />
-          <lg::Badge label={stage_text} tone={.Accent} dot />
+          <lg::Badge label="Human PR Gate" tone={.Warning} dot />
         </ui::Row>
-        <ui::Row align={.Middle} gap={12.0} rigid>
-          <ui::Text
-            size={13.0}
-            color=>{lg::surface_in(root).ink}
-            text="\{item.metric_name}: \{item.baseline_value} → \{item.current_value} (target \{item.target_value})"
-          />
-          <ui::Spacer />
-          <ui::Text size={13.0} weight={600} color=>{lg::surface_in(root).accent} text="\{pct}%" />
+        <ui::Row align={.Middle} gap={6.0} rigid>
+          <lg::Badge label="1 Signals" tone={if step == 0 { .Accent } else { .Neutral }} dot={step == 0} />
+          <lg::Badge label="2 Plan" tone={if step == 1 { .Accent } else { .Neutral }} dot={step == 1} />
+          <lg::Badge label="3 Build" tone={if step == 2 { .Accent } else { .Neutral }} dot={step == 2} />
+          <lg::Badge label="4 Reflect" tone={if step == 3 { .Accent } else { .Neutral }} dot={step == 3} />
         </ui::Row>
-        <lg::ProgressBar value={ratio} />
-        {fn(pr_slot : view::View) -> Unit {
-          match item.active_pr_url {
-            Some(pr_url) => {
-              <ui::Text
-                in={pr_slot}
-                size={12.5}
-                color=>{lg::surface_in(root).ink_secondary}
-                text="Awaiting human review: \{pr_url}"
-              />
-            }
-            None => ()
-          }
-        }}
+        <ui::Row
+          align={.Middle}
+          gap={8.0}
+          rigid
+          children={fn(meta_row : view::View) -> Unit {
+            <lg::Badge in={meta_row} label="Cadence \{loop_core::cadence_label(item.cadence_ms)}" tone={.Neutral} />
+            <lg::Badge in={meta_row} label="Sandbox \{item.sandbox_driver}" tone={.Neutral} />
+            <ui::Spacer in={meta_row} />
+            let _ = meta_row.box(fn(p_slot : view::View) -> Unit {
+              p_slot.pick(
+                is_narrow,
+                fn(v : view::View, narrow : Bool) -> Unit {
+                  if narrow {
+                    <lg::Button
+                      in={v}
+                      label={pause_lbl}
+                      disabled_by=>{
+                        match item.stage {
+                          loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted => true
+                          _ => app.busy.get()
+                        }
+                      }
+                      on_press=>{app.pause_or_resume_selected()}
+                    />
+                  }
+                },
+                at_once=true,
+              )
+            })
+          }}
+        />
       </lg::SurfaceCard>
-    }
+
+      // 2. Metric Progress & Sparkline Card
+      let _ = <lg::SurfaceCard
+        in={col}
+        pad={18.0}
+        gap={12.0}
+        label="Metric Progress"
+        children={fn(mc : view::View) -> Unit {
+          <ui::Row in={mc} align={.Start} gap={12.0} rigid>
+            <ui::Col gap={2.0}>
+              <ui::Text
+                size={11.5}
+                weight={600}
+                color=>{lg::surface_in(root).ink_secondary}
+                text="PRIMARY METRIC"
+              />
+              <ui::Text
+                size={15.0}
+                weight={600}
+                color=>{lg::surface_in(root).ink}
+                text={item.metric_name}
+              />
+            </ui::Col>
+            <ui::Spacer />
+            <ui::Text
+              size={18.0}
+              weight={600}
+              color=>{lg::surface_in(root).accent}
+              text="\{pct}%"
+            />
+          </ui::Row>
+          <ui::Row in={mc} align={.Middle} gap={16.0} rigid>
+            <ui::Col gap={2.0}>
+              <ui::Text size={11.5} color=>{lg::surface_in(root).ink_secondary} text="Baseline" />
+              <ui::Text size={15.0} weight={600} color=>{lg::surface_in(root).ink} text="\{item.baseline_value}" />
+            </ui::Col>
+            <ui::Col gap={2.0}>
+              <ui::Text size={11.5} color=>{lg::surface_in(root).ink_secondary} text="Current" />
+              <ui::Text size={15.0} weight={600} color=>{lg::surface_in(root).accent} text="\{item.current_value}" />
+            </ui::Col>
+            <ui::Col gap={2.0}>
+              <ui::Text size={11.5} color=>{lg::surface_in(root).ink_secondary} text="Target" />
+              <ui::Text size={15.0} weight={600} color=>{lg::surface_in(root).ink} text="\{item.target_value}" />
+            </ui::Col>
+            <ui::Spacer />
+            <ui::Col gap={2.0}>
+              <ui::Text size={11.5} color=>{lg::surface_in(root).ink_secondary} text="Cycle" />
+              <ui::Text size={15.0} weight={600} color=>{lg::surface_in(root).ink} text="\{item.cycle} / \{item.max_cycles}" />
+            </ui::Col>
+          </ui::Row>
+          <ui::Row
+            in={mc}
+            align={.End}
+            gap={6.0}
+            rigid
+            children={fn(spark : view::View) -> Unit {
+              let _ = spark.height(44.0)
+              for h in bars {
+                let bar_h = 8.0 + h * 34.0
+                let _ = spark.box(fn(b : view::View) -> Unit {
+                  let _ = b.width(16.0).height(bar_h).radius(4.0).ground(fn() { lg::surface_in(root).accent })
+                })
+              }
+            }}
+          />
+          <lg::ProgressBar in={mc} value={pct.to_double() / 100.0} />
+        }}
+      />
+
+      // 3. Stage Records Switcher
+      let _ = col.box(fn(seg_box : view::View) -> Unit {
+        let _ = is_narrow
+        <lg::Segmented
+          in={seg_box}
+          labels={["Builds", "Suggest", "Plans", "Reflect", "Signals"]}
+          selected_by=>{app.stage_tab.get()}
+          on_select={fn(idx : Int) -> Unit { app.stage_tab.set(idx) }}
+        />
+      })
+
+      let _ = col.box(fn(tab_host : view::View) -> Unit {
+        tab_host.pick(
+          fn() { app.stage_tab.get() },
+          fn(v : view::View, tab : Int) -> Unit {
+            if tab == 0 {
+              build_runs_tab(v, root, app, detail)
+            } else if tab == 1 {
+              build_suggestions_tab(v, root, app, detail)
+            } else if tab == 2 {
+              build_solutions_tab(v, root, app, detail)
+            } else if tab == 3 {
+              build_reflections_tab(v, root, detail)
+            } else {
+              build_signals_tab(v, root, detail)
+            }
+          },
+          at_once=true,
+        )
+      })
+    }}
+  />
+}
+
+fn build_runs_tab(
+  parent : view::View,
+  root : view::View,
+  app : App,
+  detail : loop_core::LoopDetail,
+) -> Unit {
+  if detail.runs.length() == 0 {
+    <lg::SurfaceCard in={parent} pad={16.0} gap={6.0} label="No Build Runs">
+      <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text="No sandbox builds yet" />
+      <ui::Text
+        size={13.0}
+        color=>{lg::surface_in(root).ink_secondary}
+        text="Approve a solution to launch an isolated L4ES or local build run and open a review pull request."
+      />
+    </lg::SurfaceCard>
+    return
   }
+  let awaiting = detail.loop_item.stage == loop_core::LoopStage::AwaitingPrReview
+  <ui::Col
+    in={parent}
+    gap={10.0}
+    children={fn(col : view::View) -> Unit {
+      for run in detail.runs {
+        let run_id = run.id
+        let _ = <lg::SurfaceCard
+          in={col}
+          pad={18.0}
+          gap={10.0}
+          label={run.id}
+          children={fn(card : view::View) -> Unit {
+            <ui::Row in={card} align={.Start} gap={8.0} rigid>
+              <ui::Col gap={2.0}>
+                <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text={run.branch} />
+                <ui::Text
+                  size={12.5}
+                  color=>{lg::surface_in(root).ink_secondary}
+                  text="Sandbox \{run.sandbox_driver} (\{run.sandbox_name})"
+                />
+              </ui::Col>
+              <ui::Spacer />
+              <lg::Badge
+                label={loop_core::run_status_label(run.status)}
+                tone={if run.status == "merged" { .Success } else if run.status == "failed" { .Danger } else { .Warning }}
+                dot
+              />
+            </ui::Row>
+            <ui::Text in={card} size={13.0} wrap color=>{lg::surface_in(root).ink} text={run.test_summary} />
+            match run.pr_url {
+              Some(url) => {
+                let _ = <ui::Text
+                  in={card}
+                  size={12.5}
+                  weight={500}
+                  wrap
+                  color=>{lg::surface_in(root).accent}
+                  text="Pull Request: \{url}"
+                />
+              }
+              None => ()
+            }
+            if awaiting && (run.status == "pr_opened" || run.status == "dry_run_ready") {
+              <ui::Col in={card} gap={14.0}>
+                <lg::TextField
+                  field={app.field_merge_sha}
+                  label="Verified Merge Commit SHA"
+                  placeholder="Enter 7-40 hex commit SHA after human merge"
+                />
+                <ui::Row gap={8.0} align={.Middle} rigid>
+                  <lg::Button
+                    label="Record Human Merge"
+                    prominent
+                    on_press=>{app.record_merge(run_id)}
+                  />
+                  <lg::Badge label="Never Auto-Merged" tone={.Warning} />
+                </ui::Row>
+              </ui::Col>
+            }
+          }}
+        />
+      }
+    }}
+  />
+}
+
+fn build_suggestions_tab(
+  parent : view::View,
+  root : view::View,
+  app : App,
+  detail : loop_core::LoopDetail,
+) -> Unit {
+  if detail.suggestions.length() == 0 {
+    <lg::SurfaceCard in={parent} pad={16.0} gap={6.0} label="No Suggestions">
+      <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text="No suggestions generated yet" />
+      <ui::Text
+        size={13.0}
+        wrap
+        color=>{lg::surface_in(root).ink_secondary}
+        text="Ingest live signals and advance from Observing to synthesize prioritized suggestions."
+      />
+    </lg::SurfaceCard>
+    return
+  }
+  let can_select = detail.loop_item.stage == loop_core::LoopStage::Suggesting
+  <ui::Col
+    in={parent}
+    gap={10.0}
+    children={fn(col : view::View) -> Unit {
+      for s in detail.suggestions {
+        let sid = s.id
+        let _ = <lg::SurfaceCard
+          in={col}
+          pad={18.0}
+          gap={8.0}
+          label={s.title}
+          children={fn(card : view::View) -> Unit {
+            <ui::Row in={card} align={.Start} gap={8.0} rigid>
+              <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text={s.title} />
+              <ui::Spacer />
+              <lg::Badge label="\{s.confidence_pct}% conf" tone={.Accent} />
+            </ui::Row>
+            <ui::Text in={card} size={13.0} wrap color=>{lg::surface_in(root).ink_secondary} text={s.rationale} />
+            <ui::Text in={card} size={13.0} wrap color=>{lg::surface_in(root).ink} text="Expected impact: \{s.expected_impact}" />
+            if can_select {
+              <ui::Row in={card} gap={8.0} align={.Middle} rigid>
+                <lg::Button label="Select Suggestion" prominent on_press=>{app.select_suggestion(sid)} />
+              </ui::Row>
+            }
+          }}
+        />
+      }
+    }}
+  />
+}
+
+fn build_solutions_tab(
+  parent : view::View,
+  root : view::View,
+  app : App,
+  detail : loop_core::LoopDetail,
+) -> Unit {
+  if detail.solutions.length() == 0 {
+    <lg::SurfaceCard in={parent} pad={16.0} gap={6.0} label="No Solutions">
+      <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text="No solution proposals yet" />
+      <ui::Text
+        size={13.0}
+        wrap
+        color=>{lg::surface_in(root).ink_secondary}
+        text="Select a suggestion to draft architectural tradeoffs and a verification plan."
+      />
+    </lg::SurfaceCard>
+    return
+  }
+  let can_approve = detail.loop_item.stage == loop_core::LoopStage::Planning
+  <ui::Col
+    in={parent}
+    gap={10.0}
+    children={fn(col : view::View) -> Unit {
+      for sol in detail.solutions {
+        let sol_id = sol.id
+        let _ = <lg::SurfaceCard
+          in={col}
+          pad={18.0}
+          gap={8.0}
+          label={sol.title}
+          children={fn(card : view::View) -> Unit {
+            <ui::Row in={card} align={.Start} gap={8.0} rigid>
+              <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text={sol.title} />
+              <ui::Spacer />
+              <lg::Badge label={sol.status} tone={.Accent} />
+            </ui::Row>
+            <ui::Text in={card} size={13.0} wrap color=>{lg::surface_in(root).ink} text={sol.summary} />
+            <ui::Text in={card} size={12.5} wrap color=>{lg::surface_in(root).ink_secondary} text="Tradeoffs: \{sol.tradeoffs}" />
+            <ui::Text in={card} size={12.5} wrap color=>{lg::surface_in(root).ink_secondary} text="Verification: \{sol.verification_plan}" />
+            if can_approve {
+              <ui::Row in={card} gap={8.0} align={.Middle} rigid>
+                <lg::Button label="Approve & Build PR" prominent on_press=>{app.approve_solution(sol_id)} />
+              </ui::Row>
+            }
+          }}
+        />
+      }
+    }}
+  />
+}
+
+fn build_reflections_tab(
+  parent : view::View,
+  root : view::View,
+  detail : loop_core::LoopDetail,
+) -> Unit {
+  if detail.reflections.length() == 0 {
+    <lg::SurfaceCard in={parent} pad={16.0} gap={6.0} label="No Reflections">
+      <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text="No reflections recorded yet" />
+      <ui::Text
+        size={13.0}
+        wrap
+        color=>{lg::surface_in(root).ink_secondary}
+        text="After a human merges a PR and a fresh post-merge metric arrives, Loop Memory records the delta and learning here."
+      />
+    </lg::SurfaceCard>
+    return
+  }
+  <ui::Col
+    in={parent}
+    gap={10.0}
+    children={fn(col : view::View) -> Unit {
+      for rf in detail.reflections {
+        let _ = <lg::SurfaceCard in={col} pad={18.0} gap={8.0} label={rf.id}>
+          <ui::Row align={.Start} gap={8.0} rigid>
+            <ui::Text
+              size={14.5}
+              weight={600}
+              color=>{lg::surface_in(root).ink}
+              text="Cycle \{rf.cycle}: \{rf.metric_before} → \{rf.metric_after}"
+            />
+            <ui::Spacer />
+            <lg::Badge label={loop_core::verdict_label(rf.verdict)} tone={verdict_tone(rf.verdict)} dot />
+          </ui::Row>
+          <ui::Text size={13.0} wrap color=>{lg::surface_in(root).ink} text={rf.learning} />
+          <ui::Text size={12.5} wrap color=>{lg::surface_in(root).ink_secondary} text="Next action: \{rf.next_action}" />
+        </lg::SurfaceCard>
+      }
+    }}
+  />
+}
+
+fn build_signals_tab(
+  parent : view::View,
+  root : view::View,
+  detail : loop_core::LoopDetail,
+) -> Unit {
+  if detail.signals.length() == 0 {
+    <lg::SurfaceCard in={parent} pad={16.0} gap={6.0} label="No Signals">
+      <ui::Text size={14.5} weight={600} color=>{lg::surface_in(root).ink} text="No signals ingested yet" />
+      <ui::Text
+        size={13.0}
+        wrap
+        color=>{lg::surface_in(root).ink_secondary}
+        text="Push live signals via POST /api/v1/loops/{id}/signals or configure an HTTP probe URL."
+      />
+    </lg::SurfaceCard>
+    return
+  }
+  <ui::Col
+    in={parent}
+    gap={10.0}
+    children={fn(col : view::View) -> Unit {
+      for sig in detail.signals {
+        let metric_txt = match sig.metric_value {
+          Some(v) => "\{v}"
+          None => "no numeric sample"
+        }
+        let _ = <lg::SurfaceCard in={col} pad={18.0} gap={6.0} label={sig.id}>
+          <ui::Row align={.Start} gap={8.0} rigid>
+            <lg::Badge label={sig.source} tone={.Neutral} />
+            <lg::Badge label={sig.severity} tone={severity_tone(sig.severity)} dot />
+            <ui::Spacer />
+            <ui::Text size={13.0} weight={600} color=>{lg::surface_in(root).accent} text={metric_txt} />
+          </ui::Row>
+          <ui::Text size={13.0} wrap color=>{lg::surface_in(root).ink} text={sig.summary} />
+        </lg::SurfaceCard>
+      }
+    }}
+  />
+}
+
+fn build_create_sheet(root : view::View, app : App) -> Unit {
+  <lg::Sheet
+    in={root}
+    open_by=>{app.create_open.get()}
+    on_close=>{app.close_create()}
+    title="New Optimization Loop"
+    subtitle="Isolated sandbox builds with human PR review"
+    footer={fn(ft : view::View) -> Unit {
+      <ui::Row in={ft} gap={8.0} align={.Middle} rigid>
+        <ui::Spacer />
+        <lg::Button label="Cancel" on_press=>{app.close_create()} />
+        <lg::Button label="Create Loop" prominent on_press=>{app.submit_create()} />
+      </ui::Row>
+    }}
+  >
+    <ui::Col pad={16.0} gap={14.0}>
+      <lg::TextField field={app.field_name} label="Loop Name" placeholder="Checkout API p95 Latency" />
+      <lg::TextField field={app.field_repo} label="Repository" placeholder="owner/repo" />
+      <lg::TextField field={app.field_metric} label="Metric Name" placeholder="p95_latency_ms" />
+      <ui::Row gap={10.0} align={.Start} rigid>
+        <lg::TextField field={app.field_baseline} label="Baseline" placeholder="450" />
+        <lg::TextField field={app.field_target} label="Target" placeholder="200" />
+      </ui::Row>
+      <ui::Row gap={10.0} align={.Start} rigid>
+        <lg::TextField field={app.field_cadence} label="Cadence (sec)" placeholder="300" />
+        <lg::TextField field={app.field_driver} label="Sandbox Driver" placeholder="l4es or local" />
+      </ui::Row>
+    </ui::Col>
+  </lg::Sheet>
+}
+
+fn build_token_sheet(root : view::View, app : App) -> Unit {
+  <lg::Sheet
+    in={root}
+    open_by=>{app.token_open.get()}
+    on_close=>{app.close_token()}
+    title="API Access Token"
+    subtitle="Stored only in browser sessionStorage for Bearer auth"
+    footer={fn(ft : view::View) -> Unit {
+      <ui::Row in={ft} gap={8.0} align={.Middle} rigid>
+        <ui::Spacer />
+        <lg::Button label="Cancel" on_press=>{app.close_token()} />
+        <lg::Button label="Save Token" prominent on_press=>{app.save_token()} />
+      </ui::Row>
+    }}
+  >
+    <ui::Col pad={16.0} gap={12.0}>
+      <lg::TextField
+        field={app.field_token}
+        label="OPEN_LOOP_TOKEN"
+        placeholder="Paste optional server bearer token"
+        clearable
+      />
+    </ui::Col>
+  </lg::Sheet>
 }

@@ -4,15 +4,19 @@ test "metric verdict and progress handle lower-is-better and higher-is-better" {
   debug_assert(evaluate_verdict(12L, 18L, 25L) == MetricVerdict::Improved, "conversion lift improves")
   debug_assert(progress_percent(500L, 350L, 200L) == 50, "halfway progress")
   debug_assert(progress_percent(500L, 180L, 200L) == 100, "capped at 100")
+  debug_assert(cadence_label(0L) == "Manual", "zero cadence is manual")
+  debug_assert(cadence_label(30000L) == "30s", "seconds cadence")
+  debug_assert(cadence_label(300000L) == "5m", "minutes cadence")
 }
 
 test "decode_loops_response parses server JSON and rejects unknown stage" {
-  let raw = "{\"loops\":[{\"id\":\"loop_a\",\"name\":\"API p95\",\"repo\":\"acme/api\",\"template\":\"latency\",\"stage\":\"awaiting_pr_review\",\"paused_from\":null,\"metric_name\":\"p95_ms\",\"target_value\":150,\"baseline_value\":400,\"current_value\":220,\"cycle\":2,\"max_cycles\":8,\"active_pr_url\":\"https://github.com/acme/api/pull/9\",\"sandbox\":{\"driver\":\"l4es\"},\"updated_at_ms\":1234}]}"
+  let raw = "{\"loops\":[{\"id\":\"loop_a\",\"name\":\"API p95\",\"repo\":\"acme/api\",\"template\":\"latency\",\"stage\":\"awaiting_pr_review\",\"paused_from\":null,\"metric_name\":\"p95_ms\",\"target_value\":150,\"baseline_value\":400,\"current_value\":220,\"cycle\":2,\"max_cycles\":8,\"cadence_ms\":60000,\"active_pr_url\":\"https://github.com/acme/api/pull/9\",\"active_pr_number\":9,\"post_merge_metric\":null,\"sandbox\":{\"driver\":\"l4es\"},\"updated_at_ms\":1234}]}"
   match decode_loops_response(raw) {
     Ok(items) => {
       debug_assert(items.length() == 1, "expected 1 loop")
       debug_assert(items[0].stage == LoopStage::AwaitingPrReview, "expected awaiting_pr_review")
       debug_assert(items[0].sandbox_driver == "l4es", "expected l4es driver")
+      debug_assert(items[0].cadence_ms == 60000L, "expected cadence_ms 60000")
     }
     Err(e) => debug_assert(false, e)
   }
@@ -26,4 +30,30 @@ test "decode_loops_response parses server JSON and rejects unknown stage" {
     Err(_) => ()
     Ok(_) => debug_assert(false, "unknown stage must fail decoding")
   }
+}
+
+test "decode_loop_detail, sparkline_bars, and decode_error_message work end-to-end" {
+  let raw = "{\"loop\":{\"id\":\"loop_x\",\"name\":\"Latency\",\"repo\":\"acme/web\",\"template\":\"latency\",\"stage\":\"reflecting\",\"metric_name\":\"p95_ms\",\"target_value\":200,\"baseline_value\":500,\"current_value\":260,\"cycle\":2,\"max_cycles\":5,\"cadence_ms\":300000,\"post_merge_metric\":260,\"sandbox\":{\"driver\":\"l4es\"},\"updated_at_ms\":10},\"signals\":[{\"id\":\"s1\",\"source\":\"probe\",\"summary\":\"ok\",\"metric_value\":420,\"severity\":\"info\",\"created_at_ms\":1},{\"id\":\"s2\",\"source\":\"probe\",\"summary\":\"ok\",\"metric_value\":260,\"severity\":\"info\",\"created_at_ms\":2}],\"suggestions\":[{\"id\":\"sg1\",\"cycle\":2,\"title\":\"Cache\",\"rationale\":\"Fast\",\"expected_impact\":\"-100ms\",\"confidence_pct\":88,\"status\":\"selected\"}],\"solutions\":[{\"id\":\"so1\",\"suggestion_id\":\"sg1\",\"cycle\":2,\"title\":\"Plan\",\"summary\":\"Add cache\",\"tradeoffs\":\"RAM\",\"verification_plan\":\"Tests\",\"status\":\"approved\"}],\"runs\":[{\"id\":\"r1\",\"solution_id\":\"so1\",\"cycle\":2,\"sandbox_driver\":\"l4es\",\"sandbox_name\":\"ol-1\",\"branch\":\"open-loop/c2\",\"pr_url\":\"https://github.com/acme/web/pull/1\",\"test_summary\":\"pass\",\"status\":\"merged\"}],\"reflections\":[{\"id\":\"rf1\",\"build_run_id\":\"r1\",\"cycle\":1,\"merge_commit_sha\":\"abcdef1\",\"metric_before\":500,\"metric_after\":260,\"target_value\":200,\"verdict\":\"improved\",\"learning\":\"Cache helped\",\"next_action\":\"Continue\"}]}"
+  match decode_loop_detail(raw) {
+    Ok(detail) => {
+      debug_assert(detail.signals.length() == 2, "expected 2 signals")
+      debug_assert(detail.suggestions.length() == 1, "expected 1 suggestion")
+      debug_assert(detail.solutions.length() == 1, "expected 1 solution")
+      debug_assert(detail.runs.length() == 1, "expected 1 run")
+      debug_assert(detail.reflections.length() == 1, "expected 1 reflection")
+      debug_assert(detail.reflections[0].verdict == MetricVerdict::Improved, "expected improved verdict")
+      let bars = sparkline_bars(detail)
+      debug_assert(bars.length() == 3, "baseline + 2 numeric signals")
+      for b in bars {
+        debug_assert(b >= 0.14 && b <= 1.0, "normalized bar height in range")
+      }
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(
+    decode_error_message("{\"code\":\"unauthorized\",\"message\":\"missing bearer token\"}", 401)
+    == "missing bearer token",
+    "extracts structured JSON error message",
+  )
+  debug_assert(decode_error_message("not-json", 502) == "HTTP 502", "falls back to status code")
 }
