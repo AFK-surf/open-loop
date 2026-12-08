@@ -1,5 +1,5 @@
 -module(open_loop_exec_ffi).
--export([exec_argv/5, find_executable/1, monotonic_ms/0, send_cancel/1, is_cancelled/0]).
+-export([exec_argv/5, exec_argv_uncancellable/5, find_executable/1, monotonic_ms/0, send_cancel/1, is_cancelled/0]).
 
 -define(MAX_OUTPUT_BYTES, 1048576).
 
@@ -33,7 +33,15 @@ find_executable(Name) ->
 %% sensitive Open Loop server secrets from child processes), cooperative cancel
 %% handling (open_loop_cancel / owner DOWN), and hard timeout with SIGTERM -> SIGKILL.
 exec_argv(Executable, Args, Cwd, EnvPairs, TimeoutMs) ->
-    case is_cancelled() of
+    exec_argv_impl(Executable, Args, Cwd, EnvPairs, TimeoutMs, true).
+
+%% Uncancellable variant used strictly for guaranteed cleanup (`l4es rm --force`),
+%% so cooperative cancel on the runner process can never skip sandbox teardown.
+exec_argv_uncancellable(Executable, Args, Cwd, EnvPairs, TimeoutMs) ->
+    exec_argv_impl(Executable, Args, Cwd, EnvPairs, TimeoutMs, false).
+
+exec_argv_impl(Executable, Args, Cwd, EnvPairs, TimeoutMs, Cancellable) ->
+    case Cancellable andalso is_cancelled() of
         true ->
             {error, <<"cancelled">>};
         false ->
@@ -64,7 +72,7 @@ exec_argv(Executable, Args, Cwd, EnvPairs, TimeoutMs) ->
                     try open_port({spawn_executable, Path}, Opts) of
                         Port ->
                             Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
-                            collect(Port, Deadline, [], 0)
+                            collect(Port, Deadline, [], 0, Cancellable)
                     catch
                         error:Reason ->
                             {error, iolist_to_binary(io_lib:format("spawn failed: ~p", [Reason]))}
@@ -87,14 +95,14 @@ resolve_exe(Name) ->
             end
     end.
 
-collect(Port, Deadline, Acc, Bytes) ->
+collect(Port, Deadline, Acc, Bytes, Cancellable) ->
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        open_loop_cancel ->
+        open_loop_cancel when Cancellable ->
             self() ! open_loop_cancel,
             terminate_port(Port),
             {error, <<"cancelled">>};
-        {'DOWN', _Ref, process, _Pid, _Reason} ->
+        {'DOWN', _Ref, process, _Pid, _Reason} when Cancellable ->
             self() ! open_loop_cancel,
             terminate_port(Port),
             {error, <<"cancelled">>};
@@ -102,14 +110,14 @@ collect(Port, Deadline, Acc, Bytes) ->
             ChunkSize = byte_size(Chunk),
             case Bytes >= ?MAX_OUTPUT_BYTES of
                 true ->
-                    collect(Port, Deadline, Acc, Bytes);
+                    collect(Port, Deadline, Acc, Bytes, Cancellable);
                 false ->
                     Allowed = min(ChunkSize, ?MAX_OUTPUT_BYTES - Bytes),
                     Part = case Allowed =:= ChunkSize of
                         true -> Chunk;
                         false -> binary:part(Chunk, 0, Allowed)
                     end,
-                    collect(Port, Deadline, [Part | Acc], Bytes + Allowed)
+                    collect(Port, Deadline, [Part | Acc], Bytes + Allowed, Cancellable)
             end;
         {Port, {exit_status, Code}} ->
             Output = iolist_to_binary(lists:reverse(Acc)),

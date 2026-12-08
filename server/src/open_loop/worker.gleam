@@ -146,51 +146,91 @@ pub fn start_supervised(
 
 fn reconcile_loop_if_building(loop_id: String, deps: RuntimeDeps) -> Nil {
   case store.get_loop(deps.store, loop_id) {
-    Ok(Loop(stage: Building, ..) as loop) -> {
-      let now = now_ms()
-      case store.list_runs(deps.store, loop.id) {
-        Ok(runs) ->
-          runs
-          |> list.filter(fn(r) { r.status == "running" })
-          |> list.each(fn(r) {
-            let interrupted =
-              BuildRun(
-                ..r,
-                status: "interrupted",
-                test_summary: "interrupted by worker restart",
-                finished_at_ms: Some(now),
-              )
-            let _ = store.put_run(deps.store, interrupted)
-            case deps.resolve_sandbox(loop) {
-              Ok(provider) -> {
-                let handle = provider.handle_for_name(r.sandbox_name)
-                let _ =
-                  process.spawn_unlinked(fn() {
-                    let _ = provider.teardown(handle)
-                    Nil
-                  })
-                Nil
-              }
-              Error(_) -> Nil
-            }
-          })
-        Error(_) -> Nil
-      }
-      case
-        model.transition(
-          loop,
-          BuildFailed("interrupted by worker restart"),
-          now,
-        )
-      {
-        Ok(recovered) -> {
-          let _ = store.put_loop(deps.store, recovered)
-          Nil
-        }
-        Error(_) -> Nil
-      }
-    }
+    Ok(Loop(stage: Building, ..) as loop) ->
+      reconcile_building_loop(loop, deps, "interrupted by worker restart")
     _ -> Nil
+  }
+}
+
+/// Shared recovery path for any loop left in `Building` on disk after a crash/restart.
+pub fn reconcile_building_loop(
+  loop: Loop,
+  deps: RuntimeDeps,
+  reason: String,
+) -> Nil {
+  let now = now_ms()
+  case store.list_runs(deps.store, loop.id) {
+    Ok(runs) ->
+      runs
+      |> list.filter(fn(r) { r.status == "running" })
+      |> list.each(fn(r) {
+        let interrupted =
+          BuildRun(
+            ..r,
+            status: "interrupted",
+            test_summary: reason,
+            finished_at_ms: Some(now),
+          )
+        case store.put_run(deps.store, interrupted) {
+          Ok(_) -> Nil
+          Error(err) ->
+            logging.log(
+              logging.Warning,
+              "reconcile put_run failed for "
+                <> r.id
+                <> ": "
+                <> string.inspect(err),
+            )
+        }
+        case deps.resolve_sandbox(loop) {
+          Ok(provider) -> {
+            let handle = provider.handle_for_name(r.sandbox_name)
+            let _ =
+              process.spawn_unlinked(fn() {
+                case provider.teardown(handle) {
+                  Ok(_) -> Nil
+                  Error(td_err) ->
+                    logging.log(
+                      logging.Warning,
+                      "reconcile teardown failed for "
+                        <> r.sandbox_name
+                        <> ": "
+                        <> td_err,
+                    )
+                }
+              })
+            Nil
+          }
+          Error(_) -> Nil
+        }
+      })
+    Error(err) ->
+      logging.log(
+        logging.Warning,
+        "reconcile list_runs failed for "
+          <> loop.id
+          <> ": "
+          <> string.inspect(err),
+      )
+  }
+  case model.transition(loop, BuildFailed(reason), now) {
+    Ok(recovered) ->
+      case store.put_loop(deps.store, recovered) {
+        Ok(_) ->
+          logging.log(
+            logging.Info,
+            "reconciled interrupted Building loop " <> loop.id,
+          )
+        Error(err) ->
+          logging.log(
+            logging.Warning,
+            "reconcile put_loop failed for "
+              <> loop.id
+              <> ": "
+              <> string.inspect(err),
+          )
+      }
+    Error(_) -> Nil
   }
 }
 
@@ -835,13 +875,14 @@ fn on_build_finished(
               publish_loop(state, "loop.paused", saved, finished)
               Ok(saved)
             }
-            Error(_) -> {
+            Error(reason) -> {
               let cancelled_run =
                 BuildRun(
                   ..ab.run,
                   status: "cancelled",
                   test_summary: "cancelled by pause",
                   finished_at_ms: Some(finished),
+                  log_excerpt: string.slice(reason, 0, 500),
                 )
               use _ <- result.try(
                 store.put_run(state.deps.store, cancelled_run)
@@ -1250,6 +1291,7 @@ fn maybe_probe(state: State, loop: Loop, now: Int) -> Loop {
     Some(url) ->
       case probe.measure_http(url) {
         Ok(m) -> {
+          let is_healthy = m.status_code >= 200 && m.status_code < 400
           let sig =
             Signal(
               id: "sig_" <> int.to_string(now) <> "_" <> random_hex(4),
@@ -1260,15 +1302,27 @@ fn maybe_probe(state: State, loop: Loop, now: Int) -> Loop {
                 <> " probe latency "
                 <> int.to_string(m.latency_ms)
                 <> "ms",
-              metric_value: Some(m.latency_ms),
+              metric_value: case is_healthy {
+                True -> Some(m.latency_ms)
+                False -> None
+              },
               severity: case m.status_code >= 500 {
                 True -> "critical"
-                False -> "info"
+                False ->
+                  case is_healthy {
+                    True -> "info"
+                    False -> "warn"
+                  }
               },
               created_at_ms: now,
             )
           let _ = store.put_signal(state.deps.store, sig)
-          Loop(..loop, current_value: m.latency_ms, updated_at_ms: now)
+          // Never update current_value with latency from a fast 4xx/5xx error response.
+          case is_healthy {
+            True ->
+              Loop(..loop, current_value: m.latency_ms, updated_at_ms: now)
+            False -> Loop(..loop, updated_at_ms: now)
+          }
         }
         Error(_) -> loop
       }

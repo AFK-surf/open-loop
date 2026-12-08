@@ -14,7 +14,8 @@ UI = "ui/pion.toml"
 WEB = "ui/packages/loop_web/pion.toml"
 AGENTS = "AGENTS.md"
 HTTP_GLEAM = "server/src/open_loop/http.gleam"
-FILES = [CI, LANES, BEAMC, BUILD, OTP_SRC, PION, UI, WEB, AGENTS, HTTP_GLEAM]
+UI_MODEL = "ui/packages/loop_core/src/model.pion"
+FILES = [CI, LANES, BEAMC, BUILD, OTP_SRC, PION, UI, WEB, AGENTS, HTTP_GLEAM, UI_MODEL]
 
 
 def strip_kills(text: str) -> str:
@@ -93,6 +94,12 @@ def check(files: dict[str, str]) -> list[str]:
     extra_routes = [r for r in hand_api_routes if r != "events"]
     need(not extra_routes, f"{HTTP_GLEAM} bypasses ops.gleam with hand-written /api/v1/ routes: {extra_routes}")
 
+    # Single-source state machine guard: UI must not duplicate server state-machine transitions.
+    need(
+        not re.search(r"\bfn\s+transition\s*\(", files[UI_MODEL]),
+        f"{UI_MODEL} must not duplicate server state-machine fn transition()",
+    )
+
     return errors
 
 
@@ -106,6 +113,7 @@ def self_test(root: pathlib.Path) -> int:
         ("pin drift rejected", PION, lambda s: s.replace("export PION_REV=", "export PION_REV=deadbeef")),
         ("cargo rejected", BUILD, lambda s: s + "\ncargo build\n"),
         ("hand-written api route rejected", HTTP_GLEAM, lambda s: s + '\n    Get, ["api", "v1", "secret"] -> todo\n'),
+        ("duplicate ui state machine rejected", UI_MODEL, lambda s: s + "\npub fn transition() -> Unit { () }\n"),
     ]
     for label, target, fn in muts:
         mut = dict(base)

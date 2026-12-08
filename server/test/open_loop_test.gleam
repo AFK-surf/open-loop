@@ -916,6 +916,176 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
   Nil
 }
 
+pub fn l4es_pause_mid_build_tears_down_zero_leaked_instances_test() {
+  let tmp_dir = "/tmp/open-loop-l4es-cancel-" <> random_hex(6)
+  let live_dir = tmp_dir <> "/live_vms"
+  let assert Ok(_) = ensure_dir(live_dir)
+  let fake_ssh = tmp_dir <> "/stateful-ssh.sh"
+  let script =
+    "#!/bin/sh\n"
+    <> "LIVE='"
+    <> live_dir
+    <> "'\n"
+    <> "prev=''\n"
+    <> "for arg in \"$@\"; do\n"
+    <> "  if [ \"$prev\" = 'create' ]; then\n"
+    <> "    touch \"$LIVE/$arg\"\n"
+    <> "    exit 0\n"
+    <> "  fi\n"
+    <> "  if [ \"$prev\" = 'rm' ]; then\n"
+    <> "    if [ -f \"$LIVE/fail_rm\" ]; then exit 9; fi\n"
+    <> "    rm -f \"$LIVE/$arg\"\n"
+    <> "    exit 0\n"
+    <> "  fi\n"
+    <> "  prev=\"$arg\"\n"
+    <> "done\n"
+    <> "case \"$*\" in\n"
+    <> "  *\" true\") exit 0 ;;\n"
+    <> "  *) sleep 5; exit 0 ;;\n"
+    <> "esac\n"
+  let assert Ok(_) = write_atomic(fake_ssh, <<script:utf8>>)
+  let assert Ok(#(0, _)) = exec_argv("chmod", ["755", fake_ssh], "", [], 5000)
+
+  let l4es_prov =
+    sandbox.l4es_provider(L4esConfig(
+      target_template: "{name}.demo@l4es.example.com",
+      identity_file: None,
+      known_hosts_file: None,
+      ssh_executable: fake_ssh,
+      cold_boot_retries: 1,
+      cold_boot_retry_delay_ms: 5,
+    ))
+  let assert Ok(st) = store.open(tmp_dir)
+  let assert Ok(hub_started) = events.start()
+  let sup_name = process.new_name("test_l4es_cancel_" <> random_hex(4))
+  let assert Ok(_) =
+    factory_supervisor.worker_child(worker.start_supervised)
+    |> factory_supervisor.named(sup_name)
+    |> factory_supervisor.restart_strategy(supervision.Temporary)
+    |> factory_supervisor.start
+  let deps =
+    worker.RuntimeDeps(
+      store: st,
+      hub: hub_started.data,
+      resolve_sandbox: fn(_loop) { Ok(l4es_prov) },
+      build_command: Some("sleep 5"),
+      llm: llm.heuristic_provider(),
+      vcs: vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(reg_started) = registry.start(deps, sup_name)
+  let ctx =
+    ops.Context(
+      store: st,
+      hub: hub_started.data,
+      registry: reg_started.data,
+      version: "v2026.12.1",
+      auth_token: None,
+      default_l4es_target: Some("{name}.demo@l4es.example.com"),
+      default_sandbox_driver: "l4es",
+    )
+
+  let create_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops",
+        [#("content-type", "application/json")],
+        "{\"name\":\"L4ES Cancel\",\"repo\":\"acme/api\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":300,\"sandbox_driver\":\"l4es\"}",
+      ),
+      ctx,
+    )
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(create_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/signals",
+        [#("content-type", "application/json")],
+        "{\"source\":\"probe\",\"summary\":\"slow\",\"metric_value\":310}",
+      ),
+      ctx,
+    )
+  let adv1 =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/advance",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  let assert Ok(sug_id) =
+    json.parse(
+      simulate.read_body(adv1),
+      decode.at(["suggestion", "id"], decode.string),
+    )
+  let sel =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/suggestions/" <> sug_id <> "/select",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  let assert Ok(sol_id) =
+    json.parse(
+      simulate.read_body(sel),
+      decode.at(["solution", "id"], decode.string),
+    )
+  let app_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/solutions/" <> sol_id <> "/approve",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  assert app_resp.status == 202
+
+  // Wait until fake-SSH has provisioned the live L4ES microVM and entered exec
+  process.sleep(150)
+
+  // Pause mid-build: cooperative cancel kills SSH exec, then uncancellable rm --force tears down the VM!
+  let pause_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/pause",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  assert pause_resp.status == 200
+  let assert Ok(#(0, remaining_bits)) =
+    exec_argv("ls", ["-A", live_dir], "", [], 5000)
+  let assert Ok(remaining) = bit_array.to_string(remaining_bits)
+  assert string.trim(remaining) == ""
+
+  // Also verify teardown failure is surfaced (never silently swallowed) when work fails
+  let assert Ok(_) = write_atomic(live_dir <> "/fail_rm", <<"1":utf8>>)
+  let spec =
+    SandboxSpec(
+      sandbox_name: "ol-tdfail-c1-aaa",
+      size: Some("standard"),
+      repo: "acme/api",
+      base_branch: "main",
+      branch: "open-loop/tdfail-c1",
+      coding_agent: "claude",
+      solution_title: "Test teardown error",
+      verification_plan: "true",
+    )
+  let assert Error(td_err) =
+    sandbox.with_sandbox(l4es_prov, spec, fn(_h) { Error("work failed") })
+  assert string.contains(td_err, "teardown failed")
+
+  let _ = remove_dir_recursive(tmp_dir)
+  Nil
+}
+
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
 

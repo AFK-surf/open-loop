@@ -11,6 +11,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import logging
 
 pub type SandboxSpec {
   SandboxSpec(
@@ -79,7 +80,8 @@ pub fn shell_quote(arg: String) -> String {
   "'" <> string.replace(arg, "'", "'\\''") <> "'"
 }
 
-/// Guarantee teardown runs whether `work` succeeds or fails.
+/// Guarantee teardown runs whether `work` succeeds, fails, or is cancelled.
+/// Teardown failures are always logged and surfaced when `work` otherwise failed or returned Ok.
 pub fn with_sandbox(
   provider: SandboxProvider,
   spec: SandboxSpec,
@@ -87,8 +89,24 @@ pub fn with_sandbox(
 ) -> Result(a, String) {
   use handle <- result.try(provider.provision(spec))
   let outcome = work(handle)
-  let _ = provider.teardown(handle)
-  outcome
+  case provider.teardown(handle) {
+    Ok(_) -> outcome
+    Error(td_err) -> {
+      logging.log(
+        logging.Error,
+        "sandbox teardown failed for "
+          <> handle.name
+          <> " ("
+          <> handle.driver
+          <> "): "
+          <> td_err,
+      )
+      case outcome {
+        Ok(val) -> Ok(val)
+        Error(work_err) -> Error(work_err <> "; teardown failed: " <> td_err)
+      }
+    }
+  }
 }
 
 /// Build the L4ES SSH front-door destination (`_` replaces `{name}`).
@@ -194,7 +212,7 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
             Ok(ExecResult(0, _)) -> Ok(handle)
             Ok(ExecResult(code, out)) -> {
               let _ =
-                run_exec(
+                run_exec_uncancellable(
                   cfg.ssh_executable,
                   l4es_ssh_args(cfg, front_door, ["rm", handle.name, "--force"]),
                   "",
@@ -210,7 +228,7 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
             }
             Error(reason) -> {
               let _ =
-                run_exec(
+                run_exec_uncancellable(
                   cfg.ssh_executable,
                   l4es_ssh_args(cfg, front_door, ["rm", handle.name, "--force"]),
                   "",
@@ -238,7 +256,7 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
     },
     teardown: fn(handle) {
       let args = l4es_ssh_args(cfg, front_door, ["rm", handle.name, "--force"])
-      case run_exec(cfg.ssh_executable, args, "", [], 30_000) {
+      case run_exec_uncancellable(cfg.ssh_executable, args, "", [], 30_000) {
         Ok(ExecResult(0, _)) -> Ok(Nil)
         Ok(ExecResult(code, out)) ->
           Error(
@@ -426,6 +444,23 @@ fn run_exec(
   }
 }
 
+fn run_exec_uncancellable(
+  exe: String,
+  args: List(String),
+  cwd: String,
+  env: List(#(String, String)),
+  timeout_ms: Int,
+) -> Result(ExecResult, String) {
+  case exec_argv_uncancellable(exe, args, cwd, env, timeout_ms) {
+    Ok(#(code, bits)) ->
+      Ok(ExecResult(
+        exit_code: code,
+        output: bit_array.to_string(bits) |> result.unwrap("<binary output>"),
+      ))
+    Error(reason) -> Error(reason)
+  }
+}
+
 fn truncate(s: String, max_len: Int) -> String {
   case string.length(s) > max_len {
     True -> string.slice(s, 0, max_len) <> "..."
@@ -435,6 +470,15 @@ fn truncate(s: String, max_len: Int) -> String {
 
 @external(erlang, "open_loop_exec_ffi", "exec_argv")
 fn exec_argv(
+  executable: String,
+  args: List(String),
+  cwd: String,
+  env: List(#(String, String)),
+  timeout_ms: Int,
+) -> Result(#(Int, BitArray), String)
+
+@external(erlang, "open_loop_exec_ffi", "exec_argv_uncancellable")
+fn exec_argv_uncancellable(
   executable: String,
   args: List(String),
   cwd: String,
