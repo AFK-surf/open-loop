@@ -1,4 +1,4 @@
-// Open Loop UI component library: Comma-aligned neutral palette, Inter typography
+// Open Loop UI component library: neutral monochrome palette, Inter typography
 // locked to 3 sizes (12 / 14 base / 20) with 400/500 weights only, strict spacing scale
 // (0, 2, 4, 8, 10, 12, 16, 20), restrained brand accent, and zero decorative dot clutter.
 
@@ -27,7 +27,7 @@ pub let s20 : Double = 20.0
 pub let g24 : Double = 24.0
 pub let g32 : Double = 32.0
 
-// ── Comma radius tokens ──
+// ── Radius tokens ──
 pub let r_sm : Double = 6.0
 pub let r_md : Double = 8.0
 pub let r_lg : Double = 10.0
@@ -39,7 +39,7 @@ pub let sidebar_w : Double = 256.0
 pub let inspector_w : Double = 248.0
 pub let header_h : Double = 48.0
 
-// ── Comma-aligned Semantic Palette (monochrome neutral + restrained brand link accent) ──
+// ── Semantic Palette (monochrome neutral + restrained link accent) ──
 pub struct Palette {
   pub dark : Bool
   pub bg_primary : Int64
@@ -191,7 +191,7 @@ pub fn VLine(parent : view::View, app : App) -> Unit {
   })
 }
 
-// ── Comma Button Component (Primary / SecondaryGray / TertiaryGray × Xs 28 / Sm 32) ──
+// ── Button Component (Primary / Secondary / Tertiary × Xs 28 / Sm 32) ──
 pub enum BtnSize {
   Xs
   Sm
@@ -320,7 +320,7 @@ pub fn DsIconButton(
   )
 }
 
-// ── Comma Input Component (32px, r=8, white ground, 0.5px border, Shadow::Xs, hover lift) ──
+// ── Input Component (32px, r=8, white ground, 0.5px border, Shadow::Xs, hover lift) ──
 pub fn DsField(
   parent : view::View,
   app : App,
