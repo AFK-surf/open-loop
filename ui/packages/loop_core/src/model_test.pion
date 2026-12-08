@@ -13,17 +13,18 @@ test "metric verdict and progress handle lower-is-better and higher-is-better" {
 }
 
 test "decode_loops_response parses server JSON and rejects unknown stage" {
-  let raw = "{\"loops\":[{\"id\":\"loop_a\",\"name\":\"API p95\",\"repo\":\"acme/api\",\"template\":\"latency\",\"stage\":\"awaiting_pr_review\",\"paused_from\":null,\"metric_name\":\"p95_ms\",\"target_value\":150,\"baseline_value\":400,\"current_value\":220,\"cycle\":2,\"max_cycles\":8,\"cadence_ms\":60000,\"active_pr_url\":\"https://github.com/acme/api/pull/9\",\"active_pr_number\":9,\"post_merge_metric\":null,\"sandbox\":{\"driver\":\"l4es\"},\"updated_at_ms\":1234}]}"
+  let raw = "{\"loops\":[{\"id\":\"loop_a\",\"name\":\"Checkout Conversion\",\"repo\":\"acme/api\",\"template\":\"custom\",\"stage\":\"awaiting_pr_review\",\"paused_from\":null,\"metric_name\":\"conversion_bps\",\"metric_unit\":\"bps\",\"target_value\":450,\"baseline_value\":320,\"current_value\":418,\"cycle\":2,\"max_cycles\":8,\"cadence_ms\":60000,\"active_pr_url\":\"https://github.com/acme/api/pull/9\",\"active_pr_number\":9,\"post_merge_metric\":null,\"merge_policy\":\"auto\",\"monoid_chat\":\"https://monoid.example.com/c/1\",\"updated_at_ms\":1234}]}"
   match decode_loops_response(raw) {
     Ok(items) => {
       debug_assert(items.length() == 1, "expected 1 loop")
       debug_assert(items[0].stage == LoopStage::AwaitingPrReview, "expected awaiting_pr_review")
-      debug_assert(items[0].sandbox_driver == "l4es", "expected l4es driver")
+      debug_assert(items[0].merge_policy == "auto", "expected auto merge policy")
+      debug_assert(items[0].metric_unit == "bps", "expected bps unit")
       debug_assert(items[0].cadence_ms == 60000L, "expected cadence_ms 60000")
     }
     Err(e) => debug_assert(false, e)
   }
-  let exhausted = "{\"loops\":[{\"id\":\"loop_e\",\"stage\":\"exhausted\",\"sandbox\":{\"driver\":\"l4es\"}}]}"
+  let exhausted = "{\"loops\":[{\"id\":\"loop_e\",\"stage\":\"exhausted\",\"merge_policy\":\"auto\"}]}"
   match decode_loops_response(exhausted) {
     Ok(items) => debug_assert(items.length() == 1 && items[0].stage == LoopStage::Exhausted, "expected exhausted")
     Err(e) => debug_assert(false, e)
@@ -36,7 +37,7 @@ test "decode_loops_response parses server JSON and rejects unknown stage" {
 }
 
 test "decode_loop_detail, sparkline_bars, and decode_error_message work end-to-end" {
-  let raw = "{\"loop\":{\"id\":\"loop_x\",\"name\":\"Latency\",\"repo\":\"acme/web\",\"template\":\"latency\",\"stage\":\"reflecting\",\"metric_name\":\"p95_ms\",\"target_value\":200,\"baseline_value\":500,\"current_value\":260,\"cycle\":2,\"max_cycles\":5,\"cadence_ms\":300000,\"post_merge_metric\":260,\"sandbox\":{\"driver\":\"l4es\"},\"updated_at_ms\":10},\"signals\":[{\"id\":\"s1\",\"source\":\"probe\",\"summary\":\"ok\",\"metric_value\":420,\"severity\":\"info\",\"created_at_ms\":1},{\"id\":\"s2\",\"source\":\"probe\",\"summary\":\"ok\",\"metric_value\":260,\"severity\":\"info\",\"created_at_ms\":2}],\"suggestions\":[{\"id\":\"sg1\",\"cycle\":2,\"title\":\"Cache\",\"rationale\":\"Fast\",\"expected_impact\":\"-100ms\",\"confidence_pct\":88,\"status\":\"selected\"}],\"solutions\":[{\"id\":\"so1\",\"suggestion_id\":\"sg1\",\"cycle\":2,\"title\":\"Plan\",\"summary\":\"Add cache\",\"tradeoffs\":\"RAM\",\"verification_plan\":\"Tests\",\"status\":\"approved\"}],\"runs\":[{\"id\":\"r1\",\"solution_id\":\"so1\",\"cycle\":2,\"sandbox_driver\":\"l4es\",\"sandbox_name\":\"ol-1\",\"branch\":\"open-loop/c2\",\"pr_url\":\"https://github.com/acme/web/pull/1\",\"test_summary\":\"pass\",\"status\":\"merged\"}],\"reflections\":[{\"id\":\"rf1\",\"build_run_id\":\"r1\",\"cycle\":1,\"merge_commit_sha\":\"abcdef1\",\"metric_before\":500,\"metric_after\":260,\"target_value\":200,\"verdict\":\"improved\",\"learning\":\"Cache helped\",\"next_action\":\"Continue\"}]}"
+  let raw = "{\"loop\":{\"id\":\"loop_x\",\"name\":\"Conversion\",\"repo\":\"acme/web\",\"template\":\"custom\",\"stage\":\"reflecting\",\"metric_name\":\"conversion_bps\",\"metric_unit\":\"bps\",\"target_value\":450,\"baseline_value\":320,\"current_value\":418,\"cycle\":2,\"max_cycles\":5,\"cadence_ms\":300000,\"post_merge_metric\":418,\"merge_policy\":\"auto\",\"monoid_chat\":\"https://monoid.example.com/c/x\",\"updated_at_ms\":10},\"signals\":[{\"id\":\"s1\",\"source\":\"agent\",\"summary\":\"ok\",\"metric_value\":360,\"severity\":\"info\",\"created_at_ms\":1},{\"id\":\"s2\",\"source\":\"agent\",\"summary\":\"ok\",\"metric_value\":418,\"severity\":\"info\",\"created_at_ms\":2}],\"suggestions\":[{\"id\":\"sg1\",\"cycle\":2,\"title\":\"Express checkout\",\"rationale\":\"Fast\",\"expected_impact\":\"+90bps\",\"confidence_pct\":88,\"status\":\"selected\"}],\"solutions\":[{\"id\":\"so1\",\"suggestion_id\":\"sg1\",\"cycle\":2,\"title\":\"Plan\",\"summary\":\"Single sheet\",\"tradeoffs\":\"Fallback\",\"verification_plan\":\"Tests\",\"status\":\"approved\"}],\"runs\":[{\"id\":\"r1\",\"solution_id\":\"so1\",\"cycle\":2,\"monoid_chat\":\"https://monoid.example.com/c/x\",\"branch\":\"open-loop/c2\",\"pr_url\":\"https://github.com/acme/web/pull/1\",\"test_summary\":\"pass\",\"status\":\"merged\"}],\"reflections\":[{\"id\":\"rf1\",\"build_run_id\":\"r1\",\"cycle\":1,\"merge_commit_sha\":\"abcdef1\",\"metric_before\":320,\"metric_after\":418,\"target_value\":450,\"verdict\":\"improved\",\"learning\":\"Single sheet helped\",\"next_action\":\"Continue\"}]}"
   match decode_loop_detail(raw) {
     Ok(detail) => {
       debug_assert(detail.signals.length() == 2, "expected 2 signals")

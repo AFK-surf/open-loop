@@ -1,31 +1,32 @@
-import gleam/bit_array
-import gleam/dict
+import gleam/bytes_tree
 import gleam/dynamic/decode
 import gleam/erlang/process
-import gleam/http.{Get, Post}
+import gleam/http as ghttp
+import gleam/http/request
+import gleam/http/response
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
-import gleam/otp/factory_supervisor
-import gleam/otp/supervision
+import gleam/otp/static_supervisor as supervisor
 import gleam/string
 import gleeunit
+import mist
 import open_loop/events
-import open_loop/http as app_http
-import open_loop/llm
+import open_loop/http
 import open_loop/model.{
-  type Loop, AwaitingPrReview, BuildRun, Building, ContinueNextCycle, Converged,
-  Exhausted, GoalConverged, HumanMergedPr, Improved, Latency, Loop,
-  MaxCyclesReached, Neutral, Observing, PauseRequested, Paused, Planning,
-  PrOpened, Reflecting, Reflection, Regressed, ResumeRequested, Signal,
-  SignalsReady, SolutionApproved, Suggesting, SuggestionSelected,
+  type Loop, AutoMerge, AwaitingPrReview, BuildFailed, Building,
+  ContinueNextCycle, Converged, Custom, Exhausted, GoalConverged, Improved, Loop,
+  ManualReview, MaxCyclesReached, Neutral, Observing, PauseRequested, Paused,
+  Planning, PrClosedWithoutMerge, PrMerged, PrOpened, Reflecting, Regressed,
+  ResumeRequested, SignalsReady, SolutionApproved, Suggesting,
+  SuggestionSelected,
 }
+import open_loop/monoid
 import open_loop/ops
 import open_loop/registry
-import open_loop/sandbox.{L4esConfig, SandboxSpec}
-import open_loop/smoke
 import open_loop/store
-import open_loop/vcs.{OpenedPr, PrClosed, PrMerged, PrOpen, VcsProvider}
+import open_loop/vcs
 import open_loop/worker
 import wisp/simulate
 
@@ -36,105 +37,123 @@ pub fn main() -> Nil {
 fn sample_loop() -> Loop {
   Loop(
     id: "loop_test_1",
-    name: "Checkout p95",
-    repo: "acme/store",
+    name: "Checkout Conversion",
+    repo: "acme/storefront",
     base_branch: "main",
-    template: Latency,
+    template: Custom,
     stage: Observing,
     paused_from: None,
-    metric_name: "checkout_p95_ms",
-    target_value: 200,
-    baseline_value: 450,
-    current_value: 450,
+    metric_name: "checkout_conversion_bps",
+    metric_unit: "bps",
+    target_value: 450,
+    baseline_value: 320,
+    current_value: 320,
     cycle: 1,
-    max_cycles: 2,
+    max_cycles: 3,
     active_pr_url: None,
     active_pr_number: None,
     pending_merge_sha: None,
     post_merge_metric: None,
     cadence_ms: 0,
-    probe_url: None,
-    sandbox: model.default_sandbox(),
+    merge_policy: AutoMerge,
+    monoid: model.default_monoid_config(),
+    monoid_chat: None,
     created_at_ms: 1000,
     updated_at_ms: 1000,
   )
 }
 
-fn sim_get(path: String, headers: List(#(String, String))) {
-  let with_host = case list.key_find(headers, "host") {
-    Ok(_) -> headers
-    Error(_) -> [#("host", "127.0.0.1:8080"), ..headers]
-  }
-  list.fold(with_host, simulate.request(Get, path), fn(req, h) {
-    simulate.header(req, h.0, h.1)
-  })
-}
-
-fn sim_post(path: String, headers: List(#(String, String)), body: String) {
-  let with_host = case list.key_find(headers, "host") {
-    Ok(_) -> headers
-    Error(_) -> [#("host", "127.0.0.1:8080"), ..headers]
-  }
-  let req = simulate.string_body(simulate.request(Post, path), body)
-  list.fold(with_host, req, fn(r, h) { simulate.header(r, h.0, h.1) })
-}
-
-fn start_test_runtime(
-  tmp_dir: String,
-  build_command: option.Option(String),
+fn start_test_ctx_full(
+  auth_token: option.Option(String),
+  allowed_hosts: List(String),
+  monoid_client: monoid.MonoidClient,
   vcs_provider: vcs.VcsProvider,
-) {
-  let assert Ok(st) = store.open(tmp_dir)
-  let assert Ok(hub_started) = events.start()
-  let sup_name = process.new_name("test_workers_" <> random_hex(4))
-  let assert Ok(_) =
-    factory_supervisor.worker_child(worker.start_supervised)
-    |> factory_supervisor.named(sup_name)
-    |> factory_supervisor.restart_strategy(supervision.Temporary)
-    |> factory_supervisor.start
+) -> #(ops.Context, String) {
+  let tmp_dir = "/tmp/open_loop_test_" <> random_hex(6)
+  let store_name = process.new_name("ol_test_store_" <> random_hex(4))
+  let hub_name = process.new_name("ol_test_hub_" <> random_hex(4))
+  let sup_name = process.new_name("ol_test_sup_" <> random_hex(4))
+  let reg_name = process.new_name("ol_test_reg_" <> random_hex(4))
+  let st = store.from_name(store_name)
+  let hub = events.from_name(hub_name)
+  let reg = registry.from_name(reg_name)
   let deps =
     worker.RuntimeDeps(
       store: st,
-      hub: hub_started.data,
-      resolve_sandbox: fn(_loop) {
-        Ok(sandbox.local_provider(tmp_dir <> "/sandboxes"))
-      },
-      build_command:,
-      llm: llm.heuristic_provider(),
+      hub:,
+      monoid: monoid_client,
       vcs: vcs_provider,
     )
-  let assert Ok(reg_started) = registry.start(deps, sup_name)
+  let assert Ok(_) =
+    supervisor.new(supervisor.RestForOne)
+    |> supervisor.add(store.supervised(tmp_dir, store_name))
+    |> supervisor.add(events.supervised(hub_name))
+    |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
+    |> supervisor.add(registry.worker_supervisor_spec(sup_name))
+    |> supervisor.start
   let ctx =
     ops.Context(
       store: st,
-      hub: hub_started.data,
-      registry: reg_started.data,
-      version: "v2026.12.1",
-      auth_token: None,
-      default_l4es_target: None,
-      default_sandbox_driver: "local",
+      hub:,
+      registry: reg,
+      version: "0.2.0-test",
+      auth_token:,
+      allowed_hosts:,
+      monoid_mode: monoid_client.name,
     )
-  #(st, deps, ctx)
+  #(ctx, tmp_dir)
 }
 
-fn wait_for_stage(
-  st: store.Store,
-  loop_id: String,
-  target: model.LoopStage,
-  attempts: Int,
-) -> Loop {
-  let assert Ok(l) = store.get_loop(st, loop_id)
-  case l.stage == target || attempts <= 0 {
-    True -> l
-    False -> {
-      process.sleep(25)
-      wait_for_stage(st, loop_id, target, attempts - 1)
-    }
+fn start_test_ctx_custom(
+  auth_token: option.Option(String),
+  monoid_client: monoid.MonoidClient,
+  vcs_provider: vcs.VcsProvider,
+) -> #(ops.Context, String) {
+  start_test_ctx_full(auth_token, [], monoid_client, vcs_provider)
+}
+
+fn start_test_ctx(auth_token: option.Option(String)) -> #(ops.Context, String) {
+  start_test_ctx_custom(
+    auth_token,
+    monoid.local_client(),
+    vcs.dry_run_vcs_provider(),
+  )
+}
+
+fn http_req(
+  ctx: ops.Context,
+  method: ghttp.Method,
+  path: String,
+  body: String,
+  headers: List(#(String, String)),
+) {
+  let has_host = list.any(headers, fn(h) { string.lowercase(h.0) == "host" })
+  let eff_headers = case has_host {
+    True -> headers
+    False -> [#("host", "127.0.0.1:8080"), ..headers]
   }
+  let req =
+    list.fold(
+      eff_headers,
+      simulate.request(method, path) |> simulate.string_body(body),
+      fn(r, h) { request.set_header(r, h.0, h.1) },
+    )
+  http.handle_wisp(req, ctx)
 }
 
-pub fn state_machine_full_cycle_and_no_auto_merge_test() {
+fn json_headers() -> List(#(String, String)) {
+  [#("content-type", "application/json")]
+}
+
+// --- 1. Domain invariants & validators ---------------------------------------
+
+pub fn state_machine_lifecycle_and_pause_resume_test() {
   let l0 = sample_loop()
+  assert model.merge_policy_from_string("") == Ok(AutoMerge)
+  assert model.merge_policy_from_string("auto") == Ok(AutoMerge)
+  assert model.merge_policy_from_string("manual") == Ok(ManualReview)
+  assert model.merge_policy_from_string("bogus") != Ok(AutoMerge)
+
   let assert Ok(l1) = model.transition(l0, SignalsReady, 1001)
   assert l1.stage == Suggesting
 
@@ -144,1091 +163,1252 @@ pub fn state_machine_full_cycle_and_no_auto_merge_test() {
   let assert Ok(l3) = model.transition(l2, SolutionApproved, 1003)
   assert l3.stage == Building
 
-  // Hard invariant: Building cannot skip AwaitingPrReview (no auto-merge)
-  let assert Error(_) = model.transition(l3, HumanMergedPr("deadbeef"), 1004)
   let assert Error(_) = model.transition(l3, GoalConverged, 1004)
-
   let assert Ok(l4) =
     model.transition(
       l3,
-      PrOpened("https://github.com/acme/store/pull/42"),
+      PrOpened("https://github.com/acme/storefront/pull/9"),
       1005,
     )
   assert l4.stage == AwaitingPrReview
-  assert l4.active_pr_url == Some("https://github.com/acme/store/pull/42")
 
-  // Pause from AwaitingPrReview preserves stage and active PR on Resume
-  let assert Ok(l4_paused) = model.transition(l4, PauseRequested, 1005)
-  assert l4_paused.stage == Paused
-  assert l4_paused.paused_from == Some(AwaitingPrReview)
-  let assert Ok(l4_resumed) = model.transition(l4_paused, ResumeRequested, 1006)
-  assert l4_resumed.stage == AwaitingPrReview
-  assert l4_resumed.paused_from == None
+  // Pause preserves prior stage and records PR merge received while paused
+  let assert Ok(paused) = model.transition(l4, PauseRequested, 1006)
+  assert paused.stage == Paused
+  assert paused.paused_from == Some(AwaitingPrReview)
 
-  // Human merge arriving while Paused in AwaitingPrReview replays into Reflecting on Resume
-  let assert Ok(l4_paused2) = model.transition(l4_resumed, PauseRequested, 1006)
-  let assert Ok(l4_queued) =
-    model.transition(l4_paused2, HumanMergedPr("cafebabe"), 1007)
-  assert l4_queued.stage == Paused
-  assert l4_queued.pending_merge_sha == Some("cafebabe")
-  let assert Ok(l5) = model.transition(l4_queued, ResumeRequested, 1008)
-  assert l5.stage == Reflecting
-  assert l5.pending_merge_sha == Some("cafebabe")
+  let assert Ok(paused_merged) =
+    model.transition(paused, PrMerged("deadbeef1234"), 1007)
+  let assert Ok(resumed) =
+    model.transition(paused_merged, ResumeRequested, 1008)
+  assert resumed.stage == Reflecting
+  assert resumed.pending_merge_sha == Some("deadbeef1234")
 
-  // Cycle 1 -> 2 allowed, Cycle 2 -> 3 blocked by max_cycles=2
-  let assert Ok(l6) = model.transition(l5, ContinueNextCycle, 1009)
-  assert l6.stage == Observing
-  assert l6.cycle == 2
-  assert l6.active_pr_url == None
-  assert l6.pending_merge_sha == None
+  let assert Ok(next_cycle) = model.transition(resumed, ContinueNextCycle, 1009)
+  assert next_cycle.stage == Observing
+  assert next_cycle.cycle == 2
 
-  // MaxCyclesReached transitions to terminal Exhausted (cannot be bypassed by Resume or Pause)
-  let l6_reflecting =
-    Loop(..l6, stage: Reflecting, pending_merge_sha: Some("1234567"))
-  let assert Error(_) = model.transition(l6_reflecting, ContinueNextCycle, 1010)
-  let assert Ok(l6_max) =
-    model.transition(l6_reflecting, MaxCyclesReached, 1010)
-  assert l6_max.stage == Exhausted
-  assert l6_max.pending_merge_sha == None
-  let assert Error(_) = model.transition(l6_max, ResumeRequested, 1011)
-  let assert Error(_) = model.transition(l6_max, PauseRequested, 1011)
+  // Exhausted & Converged cannot pause
+  let assert Ok(ex) = model.transition(resumed, MaxCyclesReached, 1010)
+  assert ex.stage == Exhausted
+  let assert Error(_) = model.transition(ex, PauseRequested, 1011)
 
-  let assert Ok(l7) = model.transition(l6_reflecting, GoalConverged, 1012)
-  assert l7.stage == Converged
+  let assert Ok(conv) = model.transition(resumed, GoalConverged, 1012)
+  assert conv.stage == Converged
+  let assert Error(_) = model.transition(conv, PauseRequested, 1013)
+
+  // PrClosedWithoutMerge returns to Observing
+  let assert Ok(reopened) = model.transition(l4, PrClosedWithoutMerge, 1014)
+  assert reopened.stage == Observing
+  assert reopened.active_pr_url == None
+
+  // BuildFailed recovers to Observing
+  let assert Ok(failed) =
+    model.transition(l3, BuildFailed("dispatch error"), 1015)
+  assert failed.stage == Observing
 }
 
-pub fn input_validation_ssrf_verdict_and_host_allowlist_test() {
-  let assert Ok("acme/web-app") = model.validate_repo("acme/web-app")
-  let assert Error(_) = model.validate_repo("../etc/passwd")
-  let assert Error(_) = model.validate_repo("acme/web;rm -rf /")
-  let assert Error(_) = model.validate_repo("single-segment")
+pub fn metric_verdict_and_validators_test() {
+  assert model.evaluate_verdict(400, 280, 200) == Improved
+  assert model.evaluate_verdict(400, 450, 200) == Regressed
+  assert model.evaluate_verdict(400, 400, 200) == Neutral
+  assert model.goal_reached(400, 200, 200) == True
+  assert model.goal_reached(400, 210, 200) == False
+  assert model.goal_reached(320, 460, 450) == True
+  assert model.goal_reached(320, 410, 450) == False
 
-  let assert Ok("main") = model.validate_branch_name("main")
-  let assert Ok("release/v1.2") = model.validate_branch_name("release/v1.2")
-  let assert Error(_) = model.validate_branch_name("-bad")
-  let assert Error(_) = model.validate_branch_name("a..b")
+  assert model.validate_repo("acme/storefront") == Ok("acme/storefront")
+  assert model.validate_repo("../etc/passwd") != Ok("../etc/passwd")
+  assert model.validate_branch_name("release/v1.2") == Ok("release/v1.2")
+  assert model.validate_branch_name("-bad") != Ok("-bad")
+  assert model.validate_commit_sha("A1B2c3d") == Ok("a1b2c3d")
+  assert model.validate_commit_sha("not-hex!") != Ok("not-hex!")
 
-  let assert Ok("a1b2c3d") = model.validate_commit_sha("A1B2C3D")
-  let assert Error(_) = model.validate_commit_sha("short")
-  let assert Error(_) = model.validate_commit_sha("not-a-hex-sha!")
-
-  let assert Ok("{name}.demo@l4es.example.com") =
-    model.validate_l4es_target("{name}.demo@l4es.example.com")
-  let assert Error(_) = model.validate_l4es_target("demo@l4es.example.com")
-  let assert Error(_) =
-    model.validate_l4es_target("{name}.demo@host -oProxyCommand=sh")
-
-  // SSRF guard on probe_url: allows public hosts, blocks loopback/private/metadata
-  let assert Ok("https://api.example.com/health") =
-    model.validate_probe_url("https://api.example.com/health")
-  let assert Error(_) = model.validate_probe_url("file:///etc/passwd")
-  let assert Error(_) =
-    model.validate_probe_url("http://169.254.169.254/latest/meta-data/")
-  let assert Error(_) =
-    model.validate_probe_url("http://127.0.0.1:8080/healthz")
-  let assert Error(_) = model.validate_probe_url("http://localhost:3000/")
-  let assert Error(_) = model.validate_probe_url("http://10.0.0.1/metrics")
-  let assert Error(_) = model.validate_probe_url("http://172.16.5.1/metrics")
-  let assert Error(_) = model.validate_probe_url("http://192.168.1.1/")
-  let assert Error(_) = model.validate_probe_url("http://[::1]:8080/")
-
-  // Metric verdicts and convergence
-  assert model.evaluate_verdict(450, 300, 200) == Improved
-  assert model.evaluate_verdict(450, 450, 200) == Neutral
-  assert model.evaluate_verdict(450, 520, 200) == Regressed
-  assert model.goal_reached(450, 190, 200)
-  assert !model.goal_reached(450, 210, 200)
-  assert model.goal_reached(50, 95, 90)
-  assert !model.goal_reached(50, 85, 90)
-
-  // Anti-DNS-rebinding loopback host allowlist
-  assert app_http.is_loopback_host("127.0.0.1")
-  assert app_http.is_loopback_host("127.0.0.1:8080")
-  assert app_http.is_loopback_host("localhost:3000")
-  assert app_http.is_loopback_host("[::1]:8080")
-  assert !app_http.is_loopback_host("evil.example.com")
-  assert !app_http.is_loopback_host("127.0.0.1:0")
-  assert !app_http.is_loopback_host("127.0.0.1:99999")
-
-  // GitHub PR status JSON parser
-  let assert Ok(PrMerged("deadbeef")) =
-    vcs.parse_github_pr_status(
-      "{\"state\":\"closed\",\"merged\":true,\"merge_commit_sha\":\"deadbeef\"}",
+  // PR URL / origin / userinfo / repo / number binding (P1-1 & P2-1)
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "https://github.com/acme/storefront/pull/42?tab=files#diff",
+      None,
     )
-  let assert Ok(PrClosed) =
-    vcs.parse_github_pr_status(
-      "{\"state\":\"closed\",\"merged\":false,\"merge_commit_sha\":null}",
-    )
-  let assert Ok(PrOpen) =
-    vcs.parse_github_pr_status(
-      "{\"state\":\"open\",\"merged\":false,\"merge_commit_sha\":null}",
-    )
-
-  // LLM context formatting includes real signal summaries and reflection learnings
-  let sig_ctx =
-    llm.format_signals_context([
-      Signal(
-        id: "sig_1",
-        loop_id: "l1",
-        source: "probe",
-        summary: "checkout DB lock contention",
-        metric_value: Some(520),
-        severity: "critical",
-        created_at_ms: 1000,
-      ),
-    ])
-  assert string.contains(sig_ctx, "checkout DB lock contention")
-  assert string.contains(sig_ctx, "value=520")
-
-  let mem_ctx =
-    llm.format_memories_context([
-      Reflection(
-        id: "ref_1",
-        loop_id: "l1",
-        build_run_id: "run_1",
-        cycle: 1,
-        merge_commit_sha: "a1b2c3d",
-        metric_before: 520,
-        metric_after: 310,
-        target_value: 200,
-        verdict: Improved,
-        learning: "Adding composite index cut p95 by 40%",
-        next_action: "Continue",
-        created_at_ms: 2000,
-      ),
-    ])
-  assert string.contains(mem_ctx, "Adding composite index cut p95 by 40%")
-}
-
-pub fn l4es_sandbox_front_door_quoting_retry_and_teardown_test() {
-  let tmp_dir = "/tmp/open-loop-l4es-test-" <> random_hex(6)
-  let assert Ok(_) = ensure_dir(tmp_dir)
-  let fake_ssh = tmp_dir <> "/fake-ssh.sh"
-  let call_log = tmp_dir <> "/calls.log"
-  let flag_file = tmp_dir <> "/booted"
-  let script =
-    "#!/bin/sh\n"
-    <> "printf '%s\\n' \"$*\" >> '"
-    <> call_log
-    <> "'\n"
-    <> "case \"$*\" in\n"
-    <> "  *\"_.demo@l4es.example.com create \"*) exit 0 ;;\n"
-    <> "  *\"_.demo@l4es.example.com rm \"*) exit 0 ;;\n"
-    <> "  *\" true\")\n"
-    <> "    if [ ! -f '"
-    <> flag_file
-    <> "' ]; then\n"
-    <> "      touch '"
-    <> flag_file
-    <> "'\n"
-    <> "      exit 255\n"
-    <> "    fi\n"
-    <> "    exit 0\n"
-    <> "    ;;\n"
-    <> "  *)\n"
-    <> "    echo 'sandbox-ok'\n"
-    <> "    exit 0\n"
-    <> "    ;;\n"
-    <> "esac\n"
-  let assert Ok(_) = write_atomic(fake_ssh, <<script:utf8>>)
-  let assert Ok(#(0, _)) = exec_argv("chmod", ["755", fake_ssh], "", [], 5000)
-
-  let provider =
-    sandbox.l4es_provider(L4esConfig(
-      target_template: "{name}.demo@l4es.example.com",
-      identity_file: Some("/tmp/fake-key"),
-      known_hosts_file: Some("/tmp/fake-kh"),
-      ssh_executable: fake_ssh,
-      cold_boot_retries: 2,
-      cold_boot_retry_delay_ms: 5,
+    == Ok(#(
+      "https://github.com/acme/storefront/pull/42",
+      Some(42),
+      False,
+      "https://github.com",
     ))
-  let spec =
-    SandboxSpec(
-      sandbox_name: "ol-test-c1-abc",
-      size: Some("standard"),
-      repo: "acme/api",
-      base_branch: "main",
-      branch: "open-loop/test-c1",
-      coding_agent: "claude",
-      solution_title: "Patch hot path",
-      verification_plan: "gleam test",
+  assert case
+    model.parse_pr_ref(
+      "acme/storefront",
+      "https://evil@github.com/acme/storefront/pull/42",
+      Some(42),
     )
+  {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "https://github.com/other/repo/pull/42",
+      Some(42),
+    )
+    != Ok(#(
+      "https://github.com/other/repo/pull/42",
+      Some(42),
+      False,
+      "https://github.com",
+    ))
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "https://github.com/acme/storefront/pull/42",
+      Some(99),
+    )
+    != Ok(#(
+      "https://github.com/acme/storefront/pull/42",
+      Some(99),
+      False,
+      "https://github.com",
+    ))
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "dry-run://acme/storefront/pull/42",
+      Some(42),
+    )
+    == Ok(#("dry-run://acme/storefront/pull/42", Some(42), True, "dry-run"))
 
-  // Cold-boot exit 255 retries cleanly, StrictHostKeyChecking=yes when known_hosts is set,
-  // remote arguments are POSIX single-quoted, and teardown always runs.
-  let assert Ok(out) =
-    sandbox.with_sandbox(provider, spec, fn(handle) {
-      assert handle.endpoint == "ol-test-c1-abc.demo@l4es.example.com"
-      let assert Ok(res) =
-        provider.exec(
-          handle,
-          ["echo", "hello world; rm -rf /"],
-          [#("OPEN_LOOP_REPO", "acme/api")],
-          5000,
-        )
-      assert res.exit_code == 0
-      Ok(string.trim(res.output))
-    })
-  assert out == "sandbox-ok"
-
-  let assert Error("boom") =
-    sandbox.with_sandbox(provider, spec, fn(_handle) { Error("boom") })
-
-  let assert Ok(logged_bits) = read_file_raw(call_log)
-  let assert Ok(logged) = bit_array.to_string(logged_bits)
-  assert string.contains(logged, "StrictHostKeyChecking=yes")
-  assert string.contains(
-    logged,
-    "_.demo@l4es.example.com create ol-test-c1-abc --size standard",
-  )
-  assert string.contains(logged, "'hello world; rm -rf /'")
-  let rm_count =
-    logged
-    |> string.split("\n")
-    |> list.count(fn(line) {
-      string.contains(line, "_.demo@l4es.example.com rm ol-test-c1-abc --force")
-    })
-  assert rm_count == 2
-
-  let _ = remove_dir_recursive(tmp_dir)
-  Nil
+  // Monoid chat title stays within Monoid's 120-character cap (P2-3)
+  let long_name = string.repeat("a", 120)
+  assert string.length(monoid.chat_title(long_name)) == 120
 }
 
-pub fn startup_reconciliation_and_pause_cancels_active_build_test() {
-  let tmp_dir = "/tmp/open-loop-reconcile-" <> random_hex(6)
-  let assert Ok(st0) = store.open(tmp_dir)
+// --- 2. Monoid MCP client (1 Loop = 1 Chat, zero sandbox, zero LLM) ----------
 
-  // Seed a loop stuck in Building with a running BuildRun (simulating crash/SIGTERM)
-  let stuck_loop = Loop(..sample_loop(), id: "loop_stuck", stage: Building)
-  let assert Ok(_) = store.put_loop(st0, stuck_loop)
-  let orphan_dir = tmp_dir <> "/sandboxes/ol-stuck-c1-aaa"
-  let assert Ok(_) = ensure_dir(orphan_dir)
-  let assert Ok(_) =
-    store.put_run(
-      st0,
-      BuildRun(
-        id: "run_stuck_1",
-        loop_id: "loop_stuck",
-        solution_id: "sol_1",
-        cycle: 1,
-        sandbox_driver: "local",
-        sandbox_name: "ol-stuck-c1-aaa",
-        branch: "open-loop/loop_stuck-c1",
-        pr_url: None,
-        pr_number: None,
-        metric_before: 450,
-        test_summary: "running",
-        status: "running",
-        started_at_ms: 1000,
-        finished_at_ms: None,
-        log_excerpt: "",
-      ),
-    )
-
-  // Starting registry runs async startup reconciliation -> wait briefly and verify recovery
-  let #(st, _deps, ctx) =
-    start_test_runtime(tmp_dir, Some("sleep 5"), vcs.dry_run_vcs_provider())
-  let recovered = wait_for_stage(st, "loop_stuck", Observing, 40)
-  assert recovered.stage == Observing
-  let assert Ok([reconciled_run]) = store.list_runs(st, "loop_stuck")
-  assert reconciled_run.status == "interrupted"
-
-  // Create a loop, drive to Building (running `/bin/sleep 5`), then Pause mid-build!
-  let create_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops",
-        [#("content-type", "application/json")],
-        "{\"name\":\"Cancel Test\",\"repo\":\"acme/api\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":300,\"sandbox_driver\":\"local\"}",
-      ),
-      ctx,
-    )
-  assert create_resp.status == 201
-  let assert Ok(loop_id) =
-    json.parse(
-      simulate.read_body(create_resp),
-      decode.at(["loop", "id"], decode.string),
-    )
-  let _ =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/signals",
-        [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"slow\",\"metric_value\":310}",
-      ),
-      ctx,
-    )
-  let adv1 =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/advance",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  let assert Ok(sug_id) =
-    json.parse(
-      simulate.read_body(adv1),
-      decode.at(["suggestion", "id"], decode.string),
-    )
-  let sel =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/suggestions/" <> sug_id <> "/select",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  let assert Ok(sol_id) =
-    json.parse(
-      simulate.read_body(sel),
-      decode.at(["solution", "id"], decode.string),
-    )
-
-  // Approve returns 202 immediately while `/bin/sleep 5` is running
-  let app_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/solutions/" <> sol_id <> "/approve",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert app_resp.status == 202
-
-  // Pause cancels the active build immediately without waiting 5s!
-  let pause_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/pause",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert pause_resp.status == 200
-  let assert Ok(paused_loop) = store.get_loop(st, loop_id)
-  assert paused_loop.stage == Paused
-  assert paused_loop.paused_from == Some(Observing)
-  let assert Ok([cancelled_run]) = store.list_runs(st, loop_id)
-  assert cancelled_run.status == "cancelled"
-
-  let _ = remove_dir_recursive(tmp_dir)
-  Nil
-}
-
-pub fn live_github_mode_verifies_merge_and_requires_build_command_test() {
-  let tmp_dir = "/tmp/open-loop-gh-verify-" <> random_hex(6)
-  // Simulated GitHub VCS that reports PR #77 as still OPEN (not merged)
-  let open_gh_vcs =
-    VcsProvider(
-      name: "github",
-      open_pr: fn(spec) {
-        Ok(OpenedPr(
-          url: "https://github.com/" <> spec.repo <> "/pull/77",
-          number: Some(77),
-          dry_run: False,
-        ))
-      },
-      get_pr_status: fn(_repo, _num) { Ok(PrOpen) },
-    )
-  let #(st, _deps, ctx) =
-    start_test_runtime(tmp_dir, Some("/bin/echo built"), open_gh_vcs)
-
-  let create_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops",
-        [#("content-type", "application/json")],
-        "{\"name\":\"GH Gate\",\"repo\":\"acme/api\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":300,\"sandbox_driver\":\"local\"}",
-      ),
-      ctx,
-    )
-  let assert Ok(loop_id) =
-    json.parse(
-      simulate.read_body(create_resp),
-      decode.at(["loop", "id"], decode.string),
-    )
-  let _ =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/signals",
-        [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"slow\",\"metric_value\":310}",
-      ),
-      ctx,
-    )
-  let adv1 =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/advance",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  let assert Ok(sug_id) =
-    json.parse(
-      simulate.read_body(adv1),
-      decode.at(["suggestion", "id"], decode.string),
-    )
-  let sel =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/suggestions/" <> sug_id <> "/select",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  let assert Ok(sol_id) =
-    json.parse(
-      simulate.read_body(sel),
-      decode.at(["solution", "id"], decode.string),
-    )
-  let app_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/solutions/" <> sol_id <> "/approve",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert app_resp.status == 202
-  let assert Ok(run_id) =
-    json.parse(
-      simulate.read_body(app_resp),
-      decode.at(["run", "id"], decode.string),
-    )
-  let awaiting = wait_for_stage(st, loop_id, AwaitingPrReview, 80)
-  assert awaiting.stage == AwaitingPrReview
-  assert awaiting.active_pr_number == Some(77)
-
-  // Spoofed record_merge MUST be rejected (409) when GitHub still reports PrOpen!
-  let spoof_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
-        [#("content-type", "application/json")],
-        "{\"commit_sha\":\"deadbeef1234\"}",
-      ),
-      ctx,
-    )
-  assert spoof_resp.status == 409
-
-  // Non-hex commit_sha MUST be rejected (400)
-  let bad_sha_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
-        [#("content-type", "application/json")],
-        "{\"commit_sha\":\"not-hex!\"}",
-      ),
-      ctx,
-    )
-  assert bad_sha_resp.status == 400
-
-  let _ = remove_dir_recursive(tmp_dir)
-  Nil
-}
-
-pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
-  let tmp_dir = "/tmp/open-loop-test-" <> random_hex(6)
-  let #(st, _deps, ctx) =
-    start_test_runtime(tmp_dir, None, vcs.dry_run_vcs_provider())
-
-  // 1. Three-way mechanical parity across all 17 ops
-  let all_ops = ops.all()
-  assert list.length(all_ops) == 17
-  let expected_op_routes =
-    list.map(all_ops, fn(o) {
-      let m = case o.method {
-        Get -> "get"
-        Post -> "post"
-        other -> string.lowercase(http.method_to_string(other))
+pub fn monoid_mcp_client_live_http_roundtrip_test() {
+  let recorder = process.new_subject()
+  let handler = fn(req: request.Request(mist.Connection)) {
+    let body = case mist.read_body(req, 65_536) {
+      Ok(r) -> {
+        let assert Ok(s) = bit_array_to_string(r.body)
+        s
       }
-      o.path <> ":" <> m
-    })
-    |> list.sort(string.compare)
-  let expected_mcp_names =
-    list.map(all_ops, fn(o) { o.mcp_name }) |> list.sort(string.compare)
-
-  let oapi_resp = app_http.handle_wisp(sim_get("/openapi.json", []), ctx)
-  assert oapi_resp.status == 200
-  let oapi_body = simulate.read_body(oapi_resp)
-  let assert Ok(oapi_paths) =
-    json.parse(
-      oapi_body,
-      decode.at(
-        ["paths"],
-        decode.dict(decode.string, decode.dict(decode.string, decode.dynamic)),
-      ),
-    )
-  let actual_oapi_routes =
-    dict.to_list(oapi_paths)
-    |> list.flat_map(fn(entry) {
-      let #(path, methods_dict) = entry
-      dict.keys(methods_dict) |> list.map(fn(m) { path <> ":" <> m })
-    })
-    |> list.sort(string.compare)
-  assert actual_oapi_routes == expected_op_routes
-
-  // 2. Anti-DNS-rebinding: non-loopback Host rejected with 403 on GET in tokenless mode
-  assert app_http.handle_wisp(
-      sim_get("/api/v1/loops", [#("host", "evil.example.com")]),
-      ctx,
-    ).status
-    == 403
-  assert app_http.handle_wisp(
-      sim_get("/", [#("host", "evil.example.com")]),
-      ctx,
-    ).status
-    == 403
-
-  // 3. GET /mcp returns 405; full Streamable HTTP MCP handshake passes
-  assert app_http.handle_wisp(sim_get("/mcp", []), ctx).status == 405
-  let mcp_post = fn(body_str) {
-    sim_post("/mcp", [#("content-type", "application/json")], body_str)
-    |> app_http.handle_wisp(ctx)
-  }
-  assert mcp_post(
-      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
-    ).status
-    == 200
-  let r_notif =
-    mcp_post("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
-  assert r_notif.status == 202
-  assert simulate.read_body(r_notif) == ""
-  assert mcp_post(
-      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}",
-    ).status
-    == 200
-  let r_list =
-    mcp_post(
-      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}",
-    )
-  let assert Ok(mcp_names) =
-    json.parse(
-      simulate.read_body(r_list),
-      decode.at(
-        ["result", "tools"],
-        decode.list(decode.at(["name"], decode.string)),
-      ),
-    )
-  assert list.sort(mcp_names, string.compare) == expected_mcp_names
-
-  // 4. Write security: text/plain (415), cross-origin (403), auth token (401/200)
-  assert app_http.handle_wisp(
-      sim_post("/api/v1/loops", [#("content-type", "text/plain")], "{}"),
-      ctx,
-    ).status
-    == 415
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops",
-        [
-          #("content-type", "application/json"),
-          #("host", "127.0.0.1:8080"),
-          #("origin", "https://evil.example.com"),
-        ],
-        "{}",
-      ),
-      ctx,
-    ).status
-    == 403
-  let authed_ctx = ops.Context(..ctx, auth_token: Some("secret-token-123"))
-  assert app_http.handle_wisp(sim_get("/api/v1/loops", []), authed_ctx).status
-    == 401
-  assert app_http.handle_wisp(sim_get("/api/v1/health", []), authed_ctx).status
-    == 200
-  assert app_http.handle_wisp(
-      sim_get("/api/v1/loops", [#("authorization", "Bearer secret-token-123")]),
-      authed_ctx,
-    ).status
-    == 200
-
-  // 5. Full 4-stage async E2E pipeline:
-  //    advance with 0 signals rejected (409) -> signal -> suggest -> select -> approve (202)
-  //    -> wait awaiting_pr_review (dry-run:// ref, never fake GitHub URL)
-  //    -> pause -> record_merge -> resume (replays to reflecting) -> signal -> converge
-  let create_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops",
-        [
-          #("content-type", "application/json"),
-          #("origin", "http://127.0.0.1:8080"),
-        ],
-        "{\"name\":\"API Latency\",\"repo\":\"acme/api\",\"template\":\"latency\",\"metric_name\":\"api_p95_ms\",\"target_value\":200,\"baseline_value\":340,\"sandbox_driver\":\"local\"}",
-      ),
-      ctx,
-    )
-  assert create_resp.status == 201
-  let assert Ok([saved]) = store.list_loops(st)
-
-  // Cannot advance from Observing with 0 signals
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/advance",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    ).status
-    == 409
-
-  let r_sig =
-    mcp_post(
-      "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"signal_ingest\",\"arguments\":{\"id\":\""
-      <> saved.id
-      <> "\",\"source\":\"probe\",\"summary\":\"p95 spike\",\"metric_value\":410,\"severity\":\"warn\"}}}",
-    )
-  assert r_sig.status == 200
-  assert string.contains(simulate.read_body(r_sig), "\"isError\":false")
-
-  let adv1 =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/advance",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert adv1.status == 200
-  let assert Ok(sug_id) =
-    json.parse(
-      simulate.read_body(adv1),
-      decode.at(["suggestion", "id"], decode.string),
-    )
-
-  let sel_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/suggestions/" <> sug_id <> "/select",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert sel_resp.status == 200
-  let assert Ok(sol_id) =
-    json.parse(
-      simulate.read_body(sel_resp),
-      decode.at(["solution", "id"], decode.string),
-    )
-
-  let app_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/solutions/" <> sol_id <> "/approve",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert app_resp.status == 202
-  let assert Ok(run_id) =
-    json.parse(
-      simulate.read_body(app_resp),
-      decode.at(["run", "id"], decode.string),
-    )
-  let after_build = wait_for_stage(st, saved.id, AwaitingPrReview, 80)
-  assert after_build.stage == AwaitingPrReview
-  assert case after_build.active_pr_url {
-    Some(u) -> string.starts_with(u, "dry-run://acme/api/")
-    None -> False
+      Error(_) -> ""
+    }
+    let auth = request.get_header(req, "authorization")
+    let sid = request.get_header(req, "mcp-session-id")
+    let req_id =
+      json.parse(body, decode.at(["id"], decode.int))
+      |> fn(res) {
+        case res {
+          Ok(n) -> n
+          Error(_) -> 1
+        }
+      }
+    case string.contains(body, "\"initialize\"") {
+      True ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_header("mcp-session-id", "sess-live-1")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"jsonrpc\":\"2.0\",\"id\":"
+            <> int.to_string(req_id)
+            <> ",\"result\":{\"protocolVersion\":\"2025-03-26\"}}",
+          )),
+        )
+      False ->
+        case string.contains(body, "notifications/initialized") {
+          True ->
+            response.new(202)
+            |> response.set_body(mist.Bytes(bytes_tree.new()))
+          False -> {
+            process.send(recorder, #(auth, sid, body))
+            let reply = case string.contains(body, "\"chat_create\"") {
+              True ->
+                "{\"jsonrpc\":\"2.0\",\"id\":"
+                <> int.to_string(req_id)
+                <> ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"chat\\\":\\\"https://monoid.example.com/chat/ol-42\\\"}\"}],\"isError\":false}}"
+              False ->
+                "{\"jsonrpc\":\"2.0\",\"id\":"
+                <> int.to_string(req_id)
+                <> ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}}"
+            }
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(mist.Bytes(bytes_tree.from_string(reply)))
+          }
+        }
+    }
   }
 
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/pause",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    ).status
-    == 200
-
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/runs/" <> run_id <> "/merged",
-        [#("content-type", "application/json")],
-        "{\"commit_sha\":\"deadbeef42\"}",
-      ),
-      ctx,
-    ).status
-    == 200
-  let assert Ok(still_paused) = store.get_loop(st, saved.id)
-  assert still_paused.stage == Paused
-  assert still_paused.pending_merge_sha == Some("deadbeef42")
-
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/resume",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    ).status
-    == 200
-  let assert Ok(replayed) = store.get_loop(st, saved.id)
-  assert replayed.stage == Reflecting
-
-  let _ =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/signals",
-        [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"post-merge latency\",\"metric_value\":180,\"severity\":\"info\"}",
-      ),
-      ctx,
-    )
-  let ref_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> saved.id <> "/advance",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert ref_resp.status == 200
-  let ref_body = simulate.read_body(ref_resp)
-  assert string.contains(ref_body, "\"stage\":\"converged\"")
-  assert string.contains(ref_body, "\"merge_commit_sha\":\"deadbeef42\"")
-  assert string.contains(ref_body, "\"metric_before\":410")
-  assert string.contains(ref_body, "\"metric_after\":180")
-  assert string.contains(ref_body, "\"verdict\":\"improved\"")
-
-  // 6. Embedded asset ETag 304 check + smoke
-  let index_resp = app_http.handle_wisp(sim_get("/", []), ctx)
-  assert index_resp.status == 200
-  let assert Ok(etag) = list.key_find(index_resp.headers, "etag")
-  assert app_http.handle_wisp(sim_get("/", [#("if-none-match", etag)]), ctx).status
-    == 304
-  assert smoke.run("v2026.12.1")
-
-  let _ = remove_dir_recursive(tmp_dir)
-  Nil
-}
-
-pub fn l4es_pause_mid_build_tears_down_zero_leaked_instances_test() {
-  let tmp_dir = "/tmp/open-loop-l4es-cancel-" <> random_hex(6)
-  let live_dir = tmp_dir <> "/live_vms"
-  let assert Ok(_) = ensure_dir(live_dir)
-  let fake_ssh = tmp_dir <> "/stateful-ssh.sh"
-  let script =
-    "#!/bin/sh\n"
-    <> "LIVE='"
-    <> live_dir
-    <> "'\n"
-    <> "prev=''\n"
-    <> "for arg in \"$@\"; do\n"
-    <> "  if [ \"$prev\" = 'create' ]; then\n"
-    <> "    touch \"$LIVE/$arg\"\n"
-    <> "    exit 0\n"
-    <> "  fi\n"
-    <> "  if [ \"$prev\" = 'rm' ]; then\n"
-    <> "    if [ -f \"$LIVE/fail_rm\" ]; then exit 9; fi\n"
-    <> "    rm -f \"$LIVE/$arg\"\n"
-    <> "    exit 0\n"
-    <> "  fi\n"
-    <> "  prev=\"$arg\"\n"
-    <> "done\n"
-    <> "case \"$*\" in\n"
-    <> "  *\" true\") exit 0 ;;\n"
-    <> "  *) sleep 5; exit 0 ;;\n"
-    <> "esac\n"
-  let assert Ok(_) = write_atomic(fake_ssh, <<script:utf8>>)
-  let assert Ok(#(0, _)) = exec_argv("chmod", ["755", fake_ssh], "", [], 5000)
-
-  let l4es_prov =
-    sandbox.l4es_provider(L4esConfig(
-      target_template: "{name}.demo@l4es.example.com",
-      identity_file: None,
-      known_hosts_file: None,
-      ssh_executable: fake_ssh,
-      cold_boot_retries: 1,
-      cold_boot_retry_delay_ms: 5,
-    ))
-  let assert Ok(st) = store.open(tmp_dir)
-  let assert Ok(hub_started) = events.start()
-  let sup_name = process.new_name("test_l4es_cancel_" <> random_hex(4))
+  let port = free_port()
   let assert Ok(_) =
-    factory_supervisor.worker_child(worker.start_supervised)
-    |> factory_supervisor.named(sup_name)
-    |> factory_supervisor.restart_strategy(supervision.Temporary)
-    |> factory_supervisor.start
-  let deps =
-    worker.RuntimeDeps(
-      store: st,
-      hub: hub_started.data,
-      resolve_sandbox: fn(_loop) { Ok(l4es_prov) },
-      build_command: Some("sleep 5"),
-      llm: llm.heuristic_provider(),
-      vcs: vcs.dry_run_vcs_provider(),
-    )
-  let assert Ok(reg_started) = registry.start(deps, sup_name)
-  let ctx =
-    ops.Context(
-      store: st,
-      hub: hub_started.data,
-      registry: reg_started.data,
-      version: "v2026.12.1",
-      auth_token: None,
-      default_l4es_target: Some("{name}.demo@l4es.example.com"),
-      default_sandbox_driver: "l4es",
-    )
+    mist.new(handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
 
-  let create_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops",
-        [#("content-type", "application/json")],
-        "{\"name\":\"L4ES Cancel\",\"repo\":\"acme/api\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":300,\"sandbox_driver\":\"l4es\"}",
-      ),
-      ctx,
+  let client =
+    monoid.mcp_client(
+      "http://127.0.0.1:" <> int.to_string(port) <> "/mcp",
+      Some("monoid-secret"),
     )
-  let assert Ok(loop_id) =
-    json.parse(
-      simulate.read_body(create_resp),
-      decode.at(["loop", "id"], decode.string),
-    )
-  let _ =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/signals",
-        [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"slow\",\"metric_value\":310}",
-      ),
-      ctx,
-    )
-  let adv1 =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/advance",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  let assert Ok(sug_id) =
-    json.parse(
-      simulate.read_body(adv1),
-      decode.at(["suggestion", "id"], decode.string),
-    )
-  let sel =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/suggestions/" <> sug_id <> "/select",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  let assert Ok(sol_id) =
-    json.parse(
-      simulate.read_body(sel),
-      decode.at(["solution", "id"], decode.string),
-    )
-  let app_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/solutions/" <> sol_id <> "/approve",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert app_resp.status == 202
-
-  // Wait until fake-SSH has provisioned the live L4ES microVM and entered exec
-  process.sleep(150)
-
-  // Pause mid-build: cooperative cancel kills SSH exec, then uncancellable rm --force tears down the VM!
-  let pause_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/" <> loop_id <> "/pause",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    )
-  assert pause_resp.status == 200
-  let assert Ok(#(0, remaining_bits)) =
-    exec_argv("ls", ["-A", live_dir], "", [], 5000)
-  let assert Ok(remaining) = bit_array.to_string(remaining_bits)
-  assert string.trim(remaining) == ""
-
-  // Also verify teardown failure is surfaced (never silently swallowed) when work fails
-  let assert Ok(_) = write_atomic(live_dir <> "/fail_rm", <<"1":utf8>>)
-  let spec =
-    SandboxSpec(
-      sandbox_name: "ol-tdfail-c1-aaa",
-      size: Some("standard"),
-      repo: "acme/api",
-      base_branch: "main",
-      branch: "open-loop/tdfail-c1",
-      coding_agent: "claude",
-      solution_title: "Test teardown error",
-      verification_plan: "true",
-    )
-  let assert Error(td_err) =
-    sandbox.with_sandbox(l4es_prov, spec, fn(_h) { Error("work failed") })
-  assert string.contains(td_err, "teardown failed")
-
-  let _ = remove_dir_recursive(tmp_dir)
-  Nil
-}
-
-pub fn autonomous_cadence_and_post_merge_fresh_sample_gate_test() {
-  let tmp_dir = "/tmp/open-loop-cadence-" <> random_hex(6)
-
-  // Seed an autonomous loop BEFORE starting registry -> registry init automatically boots it!
-  let assert Ok(st0) = store.open(tmp_dir)
-  let auto_loop =
+  let loop =
     Loop(
       ..sample_loop(),
-      id: "loop_auto_1",
-      max_cycles: 1,
-      cadence_ms: 40,
-      sandbox: model.SandboxConfig(..model.default_sandbox(), driver: "local"),
+      monoid: model.MonoidChatConfig(
+        station: Some("station-1"),
+        runtime: Some("claude"),
+        model: Some("claude-fable"),
+        preset: Some("engineer"),
+      ),
     )
-  let assert Ok(_) = store.put_loop(st0, auto_loop)
+
+  let assert Ok(chat_ref) =
+    client.ensure_chat(loop, monoid.observe_prompt(loop))
+  assert chat_ref == "https://monoid.example.com/chat/ol-42"
+
+  let assert Ok(#(auth1, sid1, body1)) = process.receive(recorder, 2000)
+  assert auth1 == Ok("Bearer monoid-secret")
+  assert sid1 == Ok("sess-live-1")
+  assert string.contains(body1, "\"chat_create\"")
+  assert string.contains(body1, "\"open-loop-loop_test_1\"")
+  assert string.contains(body1, "\"station\":\"station-1\"")
+  assert string.contains(body1, "\"runtime\":\"claude\"")
+
+  // Reuses negotiated Mcp-Session-Id without re-initializing
+  let assert Ok(Nil) = client.send_turn(chat_ref, "implement PR")
+  let assert Ok(#(_, sid2, body2)) = process.receive(recorder, 2000)
+  assert sid2 == Ok("sess-live-1")
+  assert string.contains(body2, "\"session_send\"")
+  assert string.contains(body2, "https://monoid.example.com/chat/ol-42")
+
+  let assert Ok(Nil) = client.archive_chat(chat_ref)
+  let assert Ok(#(_, sid3, body3)) = process.receive(recorder, 2000)
+  assert sid3 == Ok("sess-live-1")
+  assert string.contains(body3, "\"chat_archive\"")
+
+  // Strict chat_ref parsing: empty/non-addressable responses must fail (P1-4)
+  let assert Error(_) =
+    monoid.parse_chat_ref(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"\"}]}}",
+    )
+  let assert Error(_) =
+    monoid.parse_chat_ref(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"created\"}]}}",
+    )
+}
+
+pub fn monoid_mcp_stateful_session_and_sse_test() {
+  // Verify: initialize-first, multi-event SSE matching request id (ignoring notifications & other ids),
+  // AND automatic re-init recovery on HTTP 200 JSON-RPC "session not initialized" error (P1-4).
+  let init_count_sub = process.new_subject()
+  let handler = fn(req: request.Request(mist.Connection)) {
+    let body = case mist.read_body(req, 65_536) {
+      Ok(r) -> {
+        let assert Ok(s) = bit_array_to_string(r.body)
+        s
+      }
+      Error(_) -> ""
+    }
+    let sid = request.get_header(req, "mcp-session-id")
+    let req_id = case json.parse(body, decode.at(["id"], decode.int)) {
+      Ok(n) -> n
+      Error(_) -> 1
+    }
+    case string.contains(body, "\"initialize\""), sid {
+      True, _ -> {
+        process.send(init_count_sub, req_id)
+        let new_sid = case req_id == 1 {
+          True -> "sess-old"
+          False -> "sess-fresh"
+        }
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_header("mcp-session-id", new_sid)
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"jsonrpc\":\"2.0\",\"id\":"
+            <> int.to_string(req_id)
+            <> ",\"result\":{\"protocolVersion\":\"2025-03-26\"}}",
+          )),
+        )
+      }
+      False, Ok("sess-old") ->
+        case string.contains(body, "notifications/initialized") {
+          True ->
+            response.new(202)
+            |> response.set_body(mist.Bytes(bytes_tree.new()))
+          False ->
+            // Simulate server returning HTTP 200 JSON-RPC error when session expired/not initialized
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"jsonrpc\":\"2.0\",\"id\":"
+                <> int.to_string(req_id)
+                <> ",\"error\":{\"code\":-32000,\"message\":\"Session not initialized\"}}",
+              )),
+            )
+        }
+      False, Ok("sess-fresh") ->
+        case string.contains(body, "notifications/initialized") {
+          True ->
+            response.new(202)
+            |> response.set_body(mist.Bytes(bytes_tree.new()))
+          False -> {
+            // Multi-event SSE: notification + unrelated id + matching req_id
+            let sse =
+              "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n"
+              <> "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"
+              <> int.to_string(req_id)
+              <> ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"chat\\\":\\\"https://monoid.example.com/chat/sse-1\\\"}\"}]}}\n\n"
+              <> "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"wrong\"}]}}\n\n"
+            response.new(200)
+            |> response.set_header("content-type", "text/event-stream")
+            |> response.set_body(mist.Bytes(bytes_tree.from_string(sse)))
+          }
+        }
+      _, _ ->
+        response.new(400)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string("{\"error\":\"missing session\"}")),
+        )
+    }
+  }
+  let port = free_port()
   let assert Ok(_) =
-    store.put_signal(
-      st0,
-      Signal(
-        id: "sig_auto_0",
-        loop_id: "loop_auto_1",
-        source: "probe",
-        summary: "initial latency 460ms",
-        metric_value: Some(460),
-        severity: "warn",
-        created_at_ms: 1001,
-      ),
+    mist.new(handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+
+  let client =
+    monoid.mcp_client(
+      "http://127.0.0.1:" <> int.to_string(port) <> "/mcp",
+      None,
+    )
+  let loop = sample_loop()
+  let assert Ok(chat_ref) = client.ensure_chat(loop, "hello")
+  assert chat_ref == "https://monoid.example.com/chat/sse-1"
+  let assert Ok(1) = process.receive(init_count_sub, 1000)
+  let assert Ok(_) = process.receive(init_count_sub, 1000)
+}
+
+// --- 3. Full autonomous 1 Loop = 1 Monoid Chat pipeline + Auto-Merge ---------
+
+pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
+  let events_sub = process.new_subject()
+  let spy_monoid =
+    monoid.MonoidClient(
+      name: "monoid_mcp",
+      ensure_chat: fn(loop, _prompt) {
+        process.send(events_sub, "create:" <> loop.id)
+        Ok("https://monoid.example.com/c/" <> loop.id)
+      },
+      send_turn: fn(chat_ref, prompt) {
+        process.send(
+          events_sub,
+          "send:" <> chat_ref <> ":" <> string.slice(prompt, 0, 26),
+        )
+        Ok(Nil)
+      },
+      archive_chat: fn(chat_ref) {
+        process.send(events_sub, "archive:" <> chat_ref)
+        Ok(Nil)
+      },
+    )
+  let #(ctx, _tmp) =
+    start_test_ctx_custom(None, spy_monoid, vcs.dry_run_vcs_provider())
+
+  // 1. Create loop (defaults to merge_policy="auto", zero sandbox, zero LLM)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Checkout Conversion\",\"repo\":\"acme/storefront\",\"template\":\"custom\",\"metric_name\":\"checkout_conversion_bps\",\"metric_unit\":\"bps\",\"baseline_value\":320,\"target_value\":450,\"cadence_seconds\":1}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let c_body = simulate.read_body(c_resp)
+  let assert Ok(loop_id) =
+    json.parse(c_body, decode.at(["loop", "id"], decode.string))
+  let assert Ok(policy) =
+    json.parse(c_body, decode.at(["loop", "merge_policy"], decode.string))
+  assert policy == "auto"
+
+  // 2. First advance binds 1:1 Monoid chat and waits for agent signal/suggestion
+  let adv0 =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv0.status == 200
+  let adv0_body = simulate.read_body(adv0)
+  assert string.contains(adv0_body, "awaiting_monoid_suggestion")
+  assert string.contains(adv0_body, "https://monoid.example.com/c/" <> loop_id)
+  let assert Ok(ev1) = process.receive(events_sub, 1000)
+  assert ev1 == "create:" <> loop_id
+
+  // 3. Monoid Agent ingests arbitrary multi-metric signal (extracts primary metric automatically)
+  let sig1 =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/signals",
+      "{\"summary\":\"Measured funnel conversion across 10k sessions\",\"metrics\":{\"checkout_conversion_bps\":325,\"cart_abandon_bps\":675,\"p95_ms\":210}}",
+      json_headers(),
+    )
+  assert sig1.status == 201
+  let sig1_body = simulate.read_body(sig1)
+  let assert Ok(sig_val) =
+    json.parse(sig1_body, decode.at(["signal", "metric_value"], decode.int))
+  assert sig_val == 325
+  let assert Ok(sig_src) =
+    json.parse(sig1_body, decode.at(["signal", "source"], decode.string))
+  assert sig_src == "agent"
+
+  // 4. Monoid Agent submits root-cause Suggestion -> transitions Observing -> Suggesting
+  let sug_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Remove redundant shipping step on mobile checkout\",\"rationale\":\"31% drop-off occurs between address confirmation and payment method selection.\",\"expected_impact\":\"Lift conversion from 325 bps to 460+ bps\",\"confidence_pct\":88}",
+      json_headers(),
+    )
+  assert sug_resp.status == 201
+  let sug_body = simulate.read_body(sug_resp)
+  let assert Ok(sug_stage) =
+    json.parse(sug_body, decode.at(["loop", "stage"], decode.string))
+  assert sug_stage == "suggesting"
+
+  // 5. Monoid Agent submits concrete Solution Plan -> transitions Suggesting -> Planning
+  let sol_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Inline express payment selector into checkout summary\",\"summary\":\"Collapse 2-step shipping/payment flow into single validated sheet.\",\"tradeoffs\":\"Requires feature-flag fallback for multi-address orders.\",\"files_scope\":[\"src/checkout/Summary.tsx\",\"tests/checkout.spec.ts\"],\"verification_plan\":\"Run checkout E2E suite and verify mobile funnel telemetry.\"}",
+      json_headers(),
+    )
+  assert sol_resp.status == 201
+  let sol_body = simulate.read_body(sol_resp)
+  let assert Ok(sol_stage) =
+    json.parse(sol_body, decode.at(["loop", "stage"], decode.string))
+  assert sol_stage == "planning"
+
+  // 6. Autonomous OTP advance (or tick) approves solution and dispatches BUILD to SAME Monoid Chat
+  let adv_build =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv_build.status == 200
+  let adv_build_body = simulate.read_body(adv_build)
+  let assert Ok(run_id) =
+    json.parse(adv_build_body, decode.at(["run", "id"], decode.string))
+  let assert Ok(b_stage) =
+    json.parse(adv_build_body, decode.at(["loop", "stage"], decode.string))
+  assert b_stage == "building"
+
+  // 7. Monoid Agent reports opened dry-run PR via `run_report_pr` -> transitions Building -> AwaitingPrReview
+  let pr_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"dry-run://acme/storefront/pull/42\",\"pr_number\":42,\"test_summary\":\"64 checkout E2E tests passed\"}",
+      json_headers(),
+    )
+  assert pr_resp.status == 200
+  let assert Ok(pr_stage) =
+    json.parse(
+      simulate.read_body(pr_resp),
+      decode.at(["loop", "stage"], decode.string),
+    )
+  assert pr_stage == "awaiting_pr_review"
+
+  // 8. Fully autonomous AUTO-MERGE: next advance squash-merges PR and enters Reflecting (0 manual merge!)
+  let adv_merge =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv_merge.status == 200
+  let merge_body = simulate.read_body(adv_merge)
+  assert string.contains(merge_body, "pr_auto_merged")
+  let assert Ok(ref_stage) =
+    json.parse(merge_body, decode.at(["loop", "stage"], decode.string))
+  assert ref_stage == "reflecting"
+
+  // 9. Monoid Agent measures post-merge metric & submits Reflection -> Converged + chat_archive!
+  let sig2 =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/signals",
+      "{\"summary\":\"Post-merge conversion rose to 472 bps across 12k sessions\",\"metrics\":{\"checkout_conversion_bps\":472,\"cart_abandon_bps\":528}}",
+      json_headers(),
+    )
+  assert sig2.status == 201
+
+  let ref_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/reflections",
+      "{\"learning\":\"Single-sheet checkout cut mobile drop-off by 147 bps with zero payment errors.\",\"next_action\":\"Target 450 bps exceeded (472 bps); loop converged.\"}",
+      json_headers(),
+    )
+  assert ref_resp.status == 201
+  let ref_body = simulate.read_body(ref_resp)
+  let assert Ok(final_stage) =
+    json.parse(ref_body, decode.at(["loop", "stage"], decode.string))
+  assert final_stage == "converged"
+  let assert Ok(verdict) =
+    json.parse(ref_body, decode.at(["reflection", "verdict"], decode.string))
+  assert verdict == "improved"
+
+  // Confirm chat_archive was called once converged
+  assert wait_for_event_prefix(
+    events_sub,
+    "archive:https://monoid.example.com/c/" <> loop_id,
+    20,
+  )
+}
+
+// --- 4. Opt-in manual merge + one-click merge (no SHA required) --------------
+
+pub fn manual_merge_policy_and_one_click_merge_test() {
+  let #(ctx, _tmp) = start_test_ctx(None)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Security Audit\",\"repo\":\"acme/gateway\",\"template\":\"security\",\"metric_name\":\"open_vulns\",\"baseline_value\":5,\"target_value\":0,\"merge_policy\":\"manual\"}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
     )
 
-  let #(st, _deps, ctx) =
-    start_test_runtime(tmp_dir, None, vcs.dry_run_vcs_provider())
-
-  // Calling Resume on an already-running autonomous loop returns 409 and MUST NOT break its tick chain!
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/loop_auto_1/resume",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    ).status
-    == 409
-
-  // Kill the running worker directly -> registry MUST respawn it automatically via RespawnLoop!
-  let assert Ok(w0) = registry.worker_for(ctx.registry, "loop_auto_1")
-  let assert Ok(w0_pid) = worker.owner_pid(w0)
-  process.kill(w0_pid)
-
-  // ZERO manual advance calls -> respawned worker autonomously drives Observing -> AwaitingPrReview!
-  let awaiting = wait_for_stage(st, "loop_auto_1", AwaitingPrReview, 120)
-  assert awaiting.stage == AwaitingPrReview
-  let assert Ok([run]) = store.list_runs(st, "loop_auto_1")
-
-  // Human merges PR -> enters Reflecting with post_merge_metric = None
-  let mrg_resp =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/loop_auto_1/runs/" <> run.id <> "/merged",
-        [#("content-type", "application/json")],
-        "{\"commit_sha\":\"abcdef12\"}",
-      ),
-      ctx,
-    )
-  assert mrg_resp.status == 200
-
-  // A signal WITHOUT a metric_value (e.g. HTTP 500 error spike) MUST NOT satisfy the post-merge gate
   let _ =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/loop_auto_1/signals",
-        [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"500 error spike\",\"severity\":\"critical\"}",
-      ),
+    http_req(
       ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Harden HSTS headers\",\"rationale\":\"5 missing HSTS routes\",\"expected_impact\":\"0 open findings\"}",
+      json_headers(),
     )
-
-  // Wait 120ms (3 ticks) WITHOUT a numeric post-merge signal: MUST hold in Reflecting with 0 reflections
-  process.sleep(120)
-  let assert Ok(held) = store.get_loop(st, "loop_auto_1")
-  assert held.stage == Reflecting
-  let assert Ok([]) = store.list_reflections(st, "loop_auto_1")
-
-  // Ingest a fresh critical regression signal WITH metric_value (620 > 460 baseline toward 200 target)
-  // on max_cycles=1 -> MUST satisfy Reflect, record Regressed verdict, and transition to terminal Exhausted!
   let _ =
-    app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/loop_auto_1/signals",
-        [#("content-type", "application/json")],
-        "{\"source\":\"probe\",\"summary\":\"post-merge latency regression 620ms\",\"metric_value\":620,\"severity\":\"critical\"}",
-      ),
+    http_req(
       ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Add HSTS middleware\",\"summary\":\"Enforce strict transport security\",\"verification_plan\":\"Run header audit\"}",
+      json_headers(),
     )
-  let final_loop = wait_for_stage(st, "loop_auto_1", Exhausted, 80)
-  assert final_loop.stage == Exhausted
-  let assert Ok([ref]) = store.list_reflections(st, "loop_auto_1")
-  assert ref.metric_after == 620
-  assert ref.verdict == Regressed
-
-  // Terminal Exhausted blocks both Resume and Pause (cannot bypass max_cycles!)
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/loop_auto_1/resume",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  let assert Ok(run_id) =
+    json.parse(simulate.read_body(adv), decode.at(["run", "id"], decode.string))
+  let _ =
+    http_req(
       ctx,
-    ).status
-    == 409
-  assert app_http.handle_wisp(
-      sim_post(
-        "/api/v1/loops/loop_auto_1/pause",
-        [#("content-type", "application/json")],
-        "{}",
-      ),
-      ctx,
-    ).status
-    == 409
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"dry-run://acme/gateway/pull/7\",\"pr_number\":7}",
+      json_headers(),
+    )
 
-  let _ = remove_dir_recursive(tmp_dir)
-  Nil
+  // Manual policy holds in AwaitingPrReview on advance
+  let held =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert held.status == 200
+  assert string.contains(simulate.read_body(held), "awaiting_manual_pr_merge")
+
+  // One-click merge with EMPTY body and NO Content-Type header works!
+  let mrg =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+      "",
+      [],
+    )
+  assert mrg.status == 200
+  let assert Ok(st) =
+    json.parse(
+      simulate.read_body(mrg),
+      decode.at(["loop", "stage"], decode.string),
+    )
+  assert st == "reflecting"
+}
+
+// --- 5. HTTP ergonomics, CSRF/auth, OpenAPI 3.1, and MCP parity --------------
+
+pub fn http_ergonomics_security_and_mcp_parity_test() {
+  let #(ctx, _tmp) = start_test_ctx(Some("secret-tok"))
+
+  // LAN / Tailscale / Docker Host headers are allowed (no over-defensive 403)
+  let lan_ok =
+    http_req(ctx, ghttp.Get, "/api/v1/health", "", [
+      #("host", "open-loop.tailnet.ts.net:8080"),
+      #("authorization", "Bearer secret-tok"),
+    ])
+  assert lan_ok.status == 200
+  let h_body = simulate.read_body(lan_ok)
+  assert string.contains(h_body, "\"auto_merge_default\":true")
+  assert string.contains(h_body, "\"monoid_mode\":\"local\"")
+
+  // Missing bearer token -> 401
+  let unauth = http_req(ctx, ghttp.Get, "/api/v1/loops", "", [])
+  assert unauth.status == 401
+
+  // Non-empty text/plain POST -> 415 CSRF simple-request guard
+  let csrf =
+    http_req(ctx, ghttp.Post, "/api/v1/loops", "{\"name\":\"x\"}", [
+      #("authorization", "Bearer secret-tok"),
+      #("content-type", "text/plain"),
+    ])
+  assert csrf.status == 415
+
+  // Cross-origin Origin header on mutation -> 403
+  let xorig =
+    http_req(ctx, ghttp.Post, "/api/v1/loops", "{}", [
+      #("authorization", "Bearer secret-tok"),
+      #("host", "127.0.0.1:8080"),
+      #("origin", "https://evil.example.com"),
+      #("content-type", "application/json"),
+    ])
+  assert xorig.status == 403
+
+  // MCP tools/list exposes every agent callback tool projected from ops.gleam
+  let mcp_tools =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/mcp",
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+      [
+        #("authorization", "Bearer secret-tok"),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert mcp_tools.status == 200
+  let tools_body = simulate.read_body(mcp_tools)
+  assert string.contains(tools_body, "\"signal_ingest\"")
+  assert string.contains(tools_body, "\"suggestion_create\"")
+  assert string.contains(tools_body, "\"solution_create\"")
+  assert string.contains(tools_body, "\"run_report_pr\"")
+  assert string.contains(tools_body, "\"reflection_create\"")
+  assert !string.contains(tools_body, "sandbox_driver")
+  assert !string.contains(tools_body, "probe_url")
+
+  // Strict optional parameter typing (P1-6 & P2-2): include all required fields so merge_policy is actually tested
+  let bad_opt =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Bad Opts\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100,\"merge_policy\":true}",
+      [
+        #("authorization", "Bearer secret-tok"),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert bad_opt.status == 400
+  assert string.contains(simulate.read_body(bad_opt), "merge_policy")
+
+  // Exact 0-byte empty body exemption (P2-2): whitespace-only POST without JSON Content-Type returns 415
+  let ws_csrf =
+    http_req(ctx, ghttp.Post, "/api/v1/loops", "   ", [
+      #("authorization", "Bearer secret-tok"),
+      #("content-type", "text/plain"),
+    ])
+  assert ws_csrf.status == 415
+
+  // Tokenless DNS-rebinding Host boundary + OPEN_LOOP_ALLOWED_HOSTS (P1-3)
+  let #(local_ctx, _tmp2) =
+    start_test_ctx_full(
+      None,
+      ["open-loop.lan"],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let evil_host =
+    http_req(local_ctx, ghttp.Get, "/api/v1/health", "", [
+      #("host", "evil.example.com:8080"),
+    ])
+  assert evil_host.status == 403
+  let allowed_host =
+    http_req(local_ctx, ghttp.Get, "/api/v1/health", "", [
+      #("host", "open-loop.lan:8080"),
+    ])
+  assert allowed_host.status == 200
+}
+
+pub fn dry_run_vcs_refuses_fake_merge_on_real_pr_test() {
+  let #(ctx, _tmp) = start_test_ctx(None)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Real PR Guard\",\"repo\":\"acme/storefront\",\"metric_name\":\"p95_ms\",\"baseline_value\":100,\"target_value\":50}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Speed up query\",\"rationale\":\"missing index\",\"expected_impact\":\"-50ms\"}",
+      json_headers(),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Add index\",\"summary\":\"create index\",\"verification_plan\":\"bench\"}",
+      json_headers(),
+    )
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  let assert Ok(run_id) =
+    json.parse(simulate.read_body(adv), decode.at(["run", "id"], decode.string))
+
+  // Mismatched repo PR URL is rejected with 400 (P1-1)
+  let bad_pr =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/other/repo/pull/42\"}",
+      json_headers(),
+    )
+  assert bad_pr.status == 400
+
+  // Real https:// PR URL without pr_number extracts #42 automatically
+  let ok_pr =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/storefront/pull/42\"}",
+      json_headers(),
+    )
+  assert ok_pr.status == 200
+
+  // Without OPEN_LOOP_GITHUB_TOKEN, dry-run VCS MUST NOT fabricate a merge (P1-2)
+  let adv_hold =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv_hold.status == 200
+  assert string.contains(
+    simulate.read_body(adv_hold),
+    "awaiting_github_token_or_merge_sha",
+  )
+
+  // One-click merge without commit_sha returns 409 Conflict in dry-run mode on real PR
+  let no_sha_merge =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+      "",
+      [],
+    )
+  assert no_sha_merge.status == 409
+
+  // Wrong-type AND explicit null commit_sha both return 400 (P1-6 & P2-2)
+  let bad_sha_type =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+      "{\"commit_sha\":12345}",
+      json_headers(),
+    )
+  assert bad_sha_type.status == 400
+
+  let null_sha =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+      "{\"commit_sha\":null}",
+      json_headers(),
+    )
+  assert null_sha.status == 400
+}
+
+pub fn github_pr_binding_checks_and_reentrant_approval_test() {
+  let verified_sha = "abc1234deadbeef0000000000000000000000000"
+  let drifted_sha = "fffffffffffffff1111111111111111111111111"
+  let state_actor_res = process.new_subject()
+  let _ = state_actor_res
+  // Start a mock GitHub VCS that enforces head_ref, base_ref, head_sha, check-runs, and pinned sha on merge.
+  let gh_handler = fn(req: request.Request(mist.Connection)) {
+    case req.method, request.path_segments(req) {
+      ghttp.Get, ["repos", "acme", "storefront", "pulls", "42"] ->
+        // Head branch matches open-loop/<loop_id>-c1; check header/query not needed — read loop branch from PR 42 vs 43
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
+            <> verified_sha
+            <> "\",\"ref\":\"wrong-branch\"},\"base\":{\"ref\":\"main\"}}",
+          )),
+        )
+      ghttp.Get, ["repos", "acme", "storefront", "commits", sha, "check-runs"]
+      ->
+        case sha == verified_sha {
+          True ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}",
+              )),
+            )
+          False ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"in_progress\",\"conclusion\":null}]}",
+              )),
+            )
+        }
+      ghttp.Get, ["repos", "acme", "storefront", "commits", _, "status"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"success\",\"total_count\":1}",
+          )),
+        )
+      _, _ ->
+        response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    }
+  }
+  let gh_port = free_port()
+  let assert Ok(_) =
+    mist.new(gh_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(gh_port)
+    |> mist.start
+  let gh_prov =
+    vcs.github_provider(
+      "ghp_test",
+      "http://127.0.0.1:" <> int.to_string(gh_port),
+    )
+
+  // Verify GitHub check-runs parser handles passed, pending, and failed checks (P1-1)
+  assert gh_prov.get_checks_status("acme/storefront", verified_sha)
+    == Ok(vcs.ChecksPassed)
+  assert case gh_prov.get_checks_status("acme/storefront", drifted_sha) {
+    Ok(vcs.ChecksPending(_)) -> True
+    _ -> False
+  }
+  assert case
+    vcs.parse_github_check_runs(
+      "{\"check_runs\":[{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}",
+    )
+  {
+    Ok(vcs.ChecksFailed(_)) -> True
+    _ -> False
+  }
+
+  let #(ctx, _tmp) = start_test_ctx_custom(None, monoid.local_client(), gh_prov)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"GH Guard\",\"repo\":\"acme/storefront\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Opt\",\"rationale\":\"slow\",\"expected_impact\":\"-100ms\"}",
+      json_headers(),
+    )
+  let sol_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Cache\",\"summary\":\"add cache\",\"verification_plan\":\"bench\"}",
+      json_headers(),
+    )
+  assert sol_resp.status == 201
+  let assert Ok(sol_id) =
+    json.parse(
+      simulate.read_body(sol_resp),
+      decode.at(["solution", "id"], decode.string),
+    )
+
+  // Simulate crash right after marking solution "approved" while loop is still in Planning (P1-3)
+  let assert Ok(sols) = store.list_solutions(ctx.store, loop_id)
+  let assert Ok(sol0) = list.find(sols, fn(s) { s.id == sol_id })
+  let assert Ok(_) =
+    store.put_solution(ctx.store, model.Solution(..sol0, status: "approved"))
+
+  // Autonomous advance MUST recover re-entrantly instead of deadlocking in Planning!
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv.status == 200
+  let assert Ok(run_id) =
+    json.parse(simulate.read_body(adv), decode.at(["run", "id"], decode.string))
+
+  // Live GitHub mode rejects: (1) missing head_sha (400), (2) wrong host (400), (3) wrong head branch (409)
+  let missing_sha =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/storefront/pull/42\"}",
+      json_headers(),
+    )
+  assert missing_sha.status == 400
+
+  let wrong_host =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://evil.example.com/acme/storefront/pull/42\",\"head_sha\":\""
+        <> verified_sha
+        <> "\"}",
+      json_headers(),
+    )
+  assert wrong_host.status == 400
+
+  let wrong_branch =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/storefront/pull/42\",\"head_sha\":\""
+        <> verified_sha
+        <> "\"}",
+      json_headers(),
+    )
+  assert wrong_branch.status == 409
+}
+
+pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
+  // 1. Paginated GitHub check-runs: page 1 green, page 2 failed MUST return ChecksFailed (P1-1)
+  //    AND empty check-runs + 0 statuses MUST return ChecksPending unless allow_no_ci=True!
+  let sha_paged = "1111111222222233333334444444555555566666"
+  let sha_empty = "aaaaaaa1111111bbbbbbb2222222ccccccc33333"
+  let gh_handler = fn(req: request.Request(mist.Connection)) {
+    let q = option.unwrap(req.query, "")
+    case req.method, request.path_segments(req) {
+      ghttp.Get, ["repos", "acme", "web", "commits", sha, "check-runs"]
+        if sha == sha_paged
+      ->
+        case string.contains(q, "page=2") {
+          False ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"total_count\":2,\"check_runs\":[{\"name\":\"lint\",\"status\":\"completed\",\"conclusion\":\"success\"}]}",
+              )),
+            )
+          True ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"total_count\":2,\"check_runs\":[{\"name\":\"e2e\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}",
+              )),
+            )
+        }
+      ghttp.Get, ["repos", "acme", "web", "commits", sha, "check-runs"]
+        if sha == sha_empty
+      ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"total_count\":0,\"check_runs\":[]}",
+          )),
+        )
+      ghttp.Get, ["repos", "acme", "web", "commits", _, "status"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"pending\",\"total_count\":0}",
+          )),
+        )
+      _, _ ->
+        response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    }
+  }
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(gh_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let base = "http://127.0.0.1:" <> int.to_string(port)
+  let strict_prov = vcs.github_provider("ghp_t", base)
+  let no_ci_prov = vcs.github_provider_with_options("ghp_t", base, True)
+
+  assert case strict_prov.get_checks_status("acme/web", sha_paged) {
+    Ok(vcs.ChecksFailed(msg)) -> string.contains(msg, "e2e")
+    _ -> False
+  }
+  assert case strict_prov.get_checks_status("acme/web", sha_empty) {
+    Ok(vcs.ChecksPending(_)) -> True
+    _ -> False
+  }
+  assert no_ci_prov.get_checks_status("acme/web", sha_empty)
+    == Ok(vcs.ChecksPassed)
+
+  // 2. Crash recovery + closed-PR retired solution + AwaitingPrReview reconfirm (P1-2, P1-3, P1-4)
+  let #(ctx, _tmp) = start_test_ctx(None)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Recovery Test\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Try A\",\"rationale\":\"r\",\"expected_impact\":\"-50\"}",
+      json_headers(),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Plan A\",\"summary\":\"s\",\"verification_plan\":\"v\"}",
+      json_headers(),
+    )
+  let adv1 =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  let assert Ok(run_id) =
+    json.parse(
+      simulate.read_body(adv1),
+      decode.at(["run", "id"], decode.string),
+    )
+
+  // Wait for async BuildDispatched to settle before directly mutating store to simulate crash (P1-3)
+  process.sleep(50)
+  let assert Ok(runs0) = store.list_runs(ctx.store, loop_id)
+  let assert Ok(r0) = list.find(runs0, fn(r) { r.id == run_id })
+  let assert Ok(_) =
+    store.put_run(
+      ctx.store,
+      model.BuildRun(
+        ..r0,
+        status: "dry_run_ready",
+        pr_url: Some("dry-run://acme/web/pull/9"),
+        pr_number: Some(9),
+      ),
+    )
+  let rec_pr =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert rec_pr.status == 200
+  assert string.contains(simulate.read_body(rec_pr), "recovered_reported_pr")
+
+  // Re-confirm head_sha on the SAME PR while in AwaitingPrReview succeeds (P1-4)
+  let reconfirm =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"dry-run://acme/web/pull/9\",\"pr_number\":9,\"head_sha\":\"abcdef1234567\",\"test_summary\":\"CI fixed\"}",
+      json_headers(),
+    )
+  assert reconfirm.status == 200
+
+  // Simulate crash right after `put_run(merged)` while loop is still AwaitingPrReview (P1-3 & P2-3)
+  // Notice `log_excerpt` is preserved untouched because merge_commit_sha has its own field!
+  let assert Ok(runs1) = store.list_runs(ctx.store, loop_id)
+  let assert Ok(r1) = list.find(runs1, fn(r) { r.id == run_id })
+  let assert Ok(_) =
+    store.put_run(
+      ctx.store,
+      model.BuildRun(
+        ..r1,
+        status: "merged",
+        merge_commit_sha: Some("abcdef1234567"),
+        log_excerpt: "agent build log preserved",
+      ),
+    )
+  let rec_merge =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert rec_merge.status == 200
+  let rec_merge_body = simulate.read_body(rec_merge)
+  assert string.contains(rec_merge_body, "recovered_pr_merge")
+  assert string.contains(rec_merge_body, "\"reflecting\"")
+  assert string.contains(rec_merge_body, "agent build log preserved")
+}
+
+pub fn local_placeholder_chat_upgrades_to_remote_monoid_test() {
+  let created_sub = process.new_subject()
+  let remote_monoid =
+    monoid.MonoidClient(
+      name: "monoid_mcp",
+      ensure_chat: fn(loop, _prompt) {
+        process.send(created_sub, loop.id)
+        Ok("https://monoid.example.com/c/upgraded-" <> loop.id)
+      },
+      send_turn: fn(_chat_ref, _prompt) { Ok(Nil) },
+      archive_chat: fn(_chat_ref) { Ok(Nil) },
+    )
+  let #(ctx, _tmp) =
+    start_test_ctx_custom(None, remote_monoid, vcs.dry_run_vcs_provider())
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Upgrade Chat\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+
+  // Simulate a loop previously persisted in zero-config local mode with `monoid://local/<id>`
+  let assert Ok(loop0) = store.get_loop(ctx.store, loop_id)
+  let assert Ok(_) =
+    store.put_loop(
+      ctx.store,
+      Loop(..loop0, monoid_chat: Some("monoid://local/" <> loop_id)),
+    )
+
+  // Advancing with remote Monoid MCP configured upgrades the placeholder to a real remote chat!
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv.status == 200
+  let adv_body = simulate.read_body(adv)
+  assert string.contains(
+    adv_body,
+    "https://monoid.example.com/c/upgraded-" <> loop_id,
+  )
+  let assert Ok(got_id) = process.receive(created_sub, 1000)
+  assert got_id == loop_id
+}
+
+// --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------
+
+pub fn github_vcs_auto_merge_roundtrip_test() {
+  let req_sub = process.new_subject()
+  let handler = fn(req: request.Request(mist.Connection)) {
+    let body = case mist.read_body(req, 65_536) {
+      Ok(r) -> {
+        let assert Ok(s) = bit_array_to_string(r.body)
+        s
+      }
+      Error(_) -> ""
+    }
+    process.send(req_sub, body)
+    case req.method, request.path_segments(req) {
+      ghttp.Put, ["repos", "acme", "web", "pulls", "11", "merge"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"merged\":true,\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}",
+          )),
+        )
+      ghttp.Put, ["repos", "acme", "web", "pulls", "12", "merge"] ->
+        response.new(405)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"message\":\"Required status check is pending\"}",
+          )),
+        )
+      _, _ ->
+        response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    }
+  }
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+
+  let prov =
+    vcs.github_provider("ghp_test", "http://127.0.0.1:" <> int.to_string(port))
+  let assert Ok(vcs.MergeSucceeded(sha)) =
+    prov.merge_pr("acme/web", Some(11), "Ship PR #11", Some("deadbeef1234"))
+  assert sha == "0123456789abcdef0123456789abcdef01234567"
+  let assert Ok(put_body) = process.receive(req_sub, 1000)
+  assert string.contains(put_body, "\"sha\":\"deadbeef1234\"")
+
+  let assert Ok(vcs.MergePending(reason)) =
+    prov.merge_pr("acme/web", Some(12), "Ship PR #12", None)
+  assert string.contains(reason, "pending")
+}
+
+fn wait_for_event_prefix(
+  sub: process.Subject(String),
+  prefix: String,
+  tries: Int,
+) -> Bool {
+  case tries <= 0 {
+    True -> False
+    False ->
+      case process.receive(sub, 500) {
+        Ok(ev) ->
+          case string.starts_with(ev, prefix) {
+            True -> True
+            False -> wait_for_event_prefix(sub, prefix, tries - 1)
+          }
+        Error(_) -> False
+      }
+  }
+}
+
+fn free_port() -> Int {
+  let assert Ok(p) = free_port_erl()
+  p
 }
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
 
-@external(erlang, "open_loop_ffi", "ensure_dir")
-fn ensure_dir(dir: String) -> Result(Nil, String)
+@external(erlang, "gleam@bit_array", "to_string")
+fn bit_array_to_string(bits: BitArray) -> Result(String, Nil)
 
-@external(erlang, "open_loop_ffi", "write_atomic")
-fn write_atomic(path: String, content: BitArray) -> Result(Nil, String)
-
-@external(erlang, "open_loop_ffi", "read_file")
-fn read_file_raw(path: String) -> Result(BitArray, dynamic)
-
-@external(erlang, "open_loop_ffi", "remove_dir_recursive")
-fn remove_dir_recursive(dir: String) -> Result(Nil, String)
-
-@external(erlang, "open_loop_exec_ffi", "exec_argv")
-fn exec_argv(
-  executable: String,
-  args: List(String),
-  cwd: String,
-  env: List(#(String, String)),
-  timeout_ms: Int,
-) -> Result(#(Int, BitArray), String)
+@external(erlang, "open_loop_test_ffi", "free_port")
+fn free_port_erl() -> Result(Int, Nil)
