@@ -130,6 +130,7 @@ pub fn parse_i64_strict(raw : String) -> Option[Int64] {
   Some(if neg { 0L - acc } else { acc })
 }
 
+// Percent-encodes ASCII server IDs for URL path segments.
 fn url_encode_segment(s : String) -> String {
   let out : Array[String] = []
   let hex = "0123456789ABCDEF"
@@ -140,7 +141,7 @@ fn url_encode_segment(s : String) -> String {
     let safe = (cu >= 48 && cu <= 57) || (cu >= 65 && cu <= 90) || (cu >= 97 && cu <= 122) || cu == 45 || cu == 95 || cu == 46 || cu == 126
     if safe {
       out.push(s.slice(i, i + 1))
-    } else if cu >= 0 && cu < 256 {
+    } else if cu < 128 {
       let hi = (cu / 16) % 16
       let lo = cu % 16
       out.push("%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1))

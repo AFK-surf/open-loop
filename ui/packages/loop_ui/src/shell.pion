@@ -367,32 +367,32 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
     in={parent}
     fill
     children={fn(row : view::View) -> Unit {
-      // Main Centered Editorial Canvas (Linear-style continuous causal timeline)
+      // Main Centered Editorial Canvas (fixed min(avail, 720px) width — zero horizontal shift across tabs/loops)
       let _ = row.box(fn(main_wrap : view::View) -> Unit {
         let _ = main_wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = ui::scroll_box(main_wrap, fn(sc : view::View) -> Unit {
-          <ui::Row
-            in={sc}
-            pad_x={g32}
-            pad_y={g24}
-            along={.Start}
-            children={fn(center_row : view::View) -> Unit {
-              <ui::Spacer in={center_row} />
-              let canvas = <ui::Col
-                in={center_row}
-                grow={1.0}
-                shrink={1.0}
-                min_width={0.0}
-                gap={s20}
-                children={fn(c : view::View) -> Unit {
-                  build_desktop_canvas(c, app, detail)
-                  <ui::Box in={c} height={g24} rigid />
-                }}
-              />
-              let _ = canvas.max_width(view::Live::Is(Some(canvas_max_w)))
-              <ui::Spacer in={center_row} />
-            }}
-          />
+          let _ = sc.by_room(fn(rv : view::View, room : view::Room) -> Unit {
+            let _ = rv
+            .padding(view::Live::Is((g32, g24, g32, g24)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let canvas = rv.box(fn(c : view::View) -> Unit {
+              let _ = c
+              .width(view::Live::By(fn() {
+                let avail = room.width() - 64.0
+                if avail > canvas_max_w {
+                  Some(canvas_max_w)
+                } else if avail > 200.0 {
+                  Some(avail)
+                } else {
+                  None
+                }
+              }))
+              .gap(view::Live::Is(s20))
+              build_desktop_canvas(c, app, detail)
+              <ui::Box in={c} height={g24} rigid />
+            })
+            let _ = canvas
+          })
         })
       })
 
@@ -591,15 +591,15 @@ fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
               fn() {
                 let rev = app.loops_rev.get()
                 if app.has_loops() {
-                  rev
+                  "list:\{rev}"
                 } else if app.error_banner.get() == "" {
-                  -1
+                  "empty"
                 } else {
-                  -2
+                  "err"
                 }
               },
-              fn(v : view::View, mode : Int) -> Unit {
-                if mode > 0 {
+              fn(v : view::View, mode : String) -> Unit {
+                if mode.starts_with("list:") {
                   let group = v.box(fn(g : view::View) -> Unit {
                     let _ = g
                     .radius(view::Live::Is(r_mobile_group))
@@ -646,7 +646,7 @@ fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
                     }
                   })
                   let _ = group
-                } else if mode == -1 {
+                } else if mode == "empty" {
                   build_welcome_empty(v, app, true)
                 }
               },
@@ -671,26 +671,26 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
       <lg::BackButton in={ld} label="Loops" on_press=>{app.back_to_list()} />
     }}
     trailing={fn(tr : view::View) -> Unit {
-      <ui::Row in={tr} gap={s8} align={.Middle} rigid>
-        <lg::BarPillGroup height={38.0} label="Loop Controls">
-          <lg::Button
-            flat
-            ghost
-            height={32.0}
-            pad_x={10.0}
-            label_by=>{pause_label_selected(app)}
-            disabled_by=>{!can_pause_selected(app)}
-            on_press=>{app.pause_or_resume_selected()}
-          />
-        </lg::BarPillGroup>
+      <lg::BarPillGroup in={tr} height={38.0} label="Loop Controls">
         <lg::Button
+          flat
+          ghost
+          height={32.0}
+          pad_x={10.0}
+          label_by=>{pause_label_selected(app)}
+          disabled_by=>{!can_pause_selected(app)}
+          on_press=>{app.pause_or_resume_selected()}
+        />
+        <lg::Button
+          flat
+          ghost
+          height={32.0}
+          pad_x={10.0}
           label="Advance"
-          prominent
-          height={38.0}
           disabled_by=>{!can_advance_selected(app)}
           on_press=>{app.advance_selected()}
         />
-      </ui::Row>
+      </lg::BarPillGroup>
     }}
     children={fn(feed : view::View) -> Unit {
       <ui::Col
@@ -699,7 +699,7 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
         pad_y={s8}
         gap={s16}
         children={fn(col : view::View) -> Unit {
-          // Always visible right below floating iOS nav bar
+          // Rendered at top of mobile scroll feed
           DsErrorBanner(col, app)
 
           let _ = col.box(fn(slot : view::View) -> Unit {
@@ -960,14 +960,22 @@ fn build_human_gate_card(
 
 fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
   let mut has_prev = false
+  let mut has_other_runs = false
+  for r in detail.runs {
+    if r.status != "pr_opened" {
+      has_other_runs = true
+    }
+  }
   <ui::Col
     in={parent}
     gap={s16}
     children={fn(col : view::View) -> Unit {
-      if detail.solutions.length() > 0 {
-        build_proposals_list(col, app, detail, mobile)
+      if has_other_runs {
+        build_runs_list(col, app, detail, mobile, skip_pr_opened=true)
         has_prev = true
-      } else if detail.suggestions.length() > 0 {
+      }
+      if detail.solutions.length() > 0 || detail.suggestions.length() > 0 {
+        if has_prev { HLine(col, app) }
         build_proposals_list(col, app, detail, mobile)
         has_prev = true
       }
@@ -994,37 +1002,58 @@ fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::Lo
   />
 }
 
-fn build_runs_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
+fn build_runs_list(
+  parent : view::View,
+  app : App,
+  detail : loop_core::LoopDetail,
+  mobile : Bool,
+  skip_pr_opened~ : Bool = false,
+) -> Unit {
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
   <ui::Col
     in={parent}
     gap={s12}
     children={fn(col : view::View) -> Unit {
-      if detail.runs.length() == 0 {
-        <Words in={col} text=>{"No sandbox builds yet. Approve a solution to start a build."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
-      } else {
-        let mut idx = 0
-        for run in detail.runs {
-          if idx > 0 { HLine(col, app) }
-          let status_txt = if run.status == "pr_opened" { "Awaiting review" } else if run.status == "merged" { "Merged" } else { run.status }
-          <ui::Col
-            in={col}
-            gap={s4}
-            children={fn(rc : view::View) -> Unit {
-              <ui::Row in={rc} gap={s8} align={.Middle} rigid>
-                <Words text=>{"Cycle \{run.cycle} build"} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
-                <Words text=>{run.branch} size={sub_sz} ink=>{pal(app).text_quaternary} shrinks />
-                <ui::Spacer />
-                <Words text=>{status_txt} size={sub_sz} weight={500} ink=>{pal(app).text_secondary} />
-              </ui::Row>
-              if run.test_summary != "" {
-                <Words in={rc} text=>{run.test_summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
-              }
-            }}
-          />
-          idx = idx + 1
+      let mut idx = 0
+      for run in detail.runs {
+        if skip_pr_opened && run.status == "pr_opened" {
+          continue
         }
+        if idx > 0 { HLine(col, app) }
+        let status_txt = if run.status == "pr_opened" { "Awaiting review" } else if run.status == "merged" { "Merged" } else if run.status == "failed" { "Failed" } else { run.status }
+        let status_ink = fn() -> Int64 {
+          let p = pal(app)
+          if run.status == "merged" { p.success } else if run.status == "failed" { p.error } else { p.text_secondary }
+        }
+        <ui::Col
+          in={col}
+          gap={s4}
+          children={fn(rc : view::View) -> Unit {
+            <ui::Row in={rc} gap={s8} align={.Middle} rigid>
+              <Words text=>{"Cycle \{run.cycle} build"} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
+              <Words text=>{run.branch} size={sub_sz} ink=>{pal(app).text_quaternary} shrinks />
+              <ui::Spacer />
+              <Words text=>{status_txt} size={sub_sz} weight={500} ink={status_ink} />
+            </ui::Row>
+            if run.test_summary != "" {
+              <Words in={rc} text=>{run.test_summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
+            }
+            match run.pr_url {
+              Some(u) if u != "" =>
+              if loop_core::is_http_url(u) {
+                let _ = DsLink(rc, app, u, size=sub_sz, on_press=fn() { app.open_pr_url(u) })
+              } else {
+                <Words in={rc} text=>{u} size={sub_sz} ink=>{pal(app).text_quaternary} wrap />
+              }
+              _ => ()
+            }
+          }}
+        />
+        idx = idx + 1
+      }
+      if idx == 0 && !skip_pr_opened {
+        <Words in={col} text=>{"No sandbox builds yet. Approve a solution to start a build."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
       }
     }}
   />

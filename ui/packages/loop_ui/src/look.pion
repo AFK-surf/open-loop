@@ -714,7 +714,7 @@ pub fn DsChart(
   })
 }
 
-// ── Pinned Error Notice Component (always visible below top bar on desktop & mobile) ──
+// ── Error Notice Component (pinned below header on desktop; top of scroll feed on mobile) ──
 pub fn DsErrorBanner(parent : view::View, app : App, inset_x~ : Double = 0.0, inset_y~ : Double = 0.0) -> Unit {
   let _ = parent.box(fn(slot : view::View) -> Unit {
     slot.show(
