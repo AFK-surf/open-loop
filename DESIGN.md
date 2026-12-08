@@ -64,4 +64,4 @@ Suggestions ──► Solutions (tradeoffs + file scope + verification plan)
 
 6. **Single-File Distribution & Native GPU Web UI**
    - `beamc` (`v2026.12.10`) AOT-compiles Gleam + OTP 29 + embedded `ui` assets into one standalone native binary with zero external database dependency.
-   - `ui/` is built with pure Pion + Invar (`packages/lg` Apple dual-layer solid paper surfaces + floating Liquid Glass controls) compiled to `wasm32` + WebGL2.
+   - `ui/` is built with pure Pion + Invar compiled to `wasm32` + WebGL2, organized around a centralized component system (`ui/packages/loop_ui/src/look.pion` + `lg::Sheet` / `lg::Icon`) with a 3-pane desktop layout (sidebar, `0.5px`-bordered elevated workspace sheet, right Pipeline/Properties inspector rail), 3-size Inter scale (`12 / 14 / 16`, weights `400 / 500`), discrete spacing scale (`0 / 2 / 4 / 8 / 10 / 12 / 16 / 20`), and full `lg::assert_apple_ui` / `ui_craft_audit` verification.

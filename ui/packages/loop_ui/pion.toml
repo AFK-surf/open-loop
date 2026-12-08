@@ -12,6 +12,7 @@ icons = { workspace = true }
 json = { workspace = true }
 lg = { workspace = true }
 motion = { workspace = true }
+paint = { workspace = true }
 signals = { workspace = true }
 text = { workspace = true }
 ui = { workspace = true }

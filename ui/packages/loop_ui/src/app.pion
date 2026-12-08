@@ -1,4 +1,7 @@
 // Reactive control-plane application state and browser/inline API transport.
+//
+// SSOT rule: The UI is strictly a read/command projection over the server API.
+// Every state change sends an HTTP command and reloads authoritative server state.
 
 import "hostapi"
 import "json"
@@ -6,19 +9,51 @@ import "loop_core"
 import "signals"
 import "ui"
 
+pub struct CreateLoopInput {
+  pub name : String
+  pub repo : String
+  pub template : String
+  pub metric_name : String
+  pub baseline_value : Int64
+  pub target_value : Int64
+  pub cadence_seconds : Int64
+  pub sandbox_driver : String
+}
+
 pub enum ApiCmd {
   FetchLoops
+  FetchDetail(String)
+  CreateLoop(CreateLoopInput)
+  AdvanceLoop(String)
+  PauseLoop(String)
+  ResumeLoop(String)
+  SelectSuggestion(String, String)
+  ApproveSolution(String, String)
+  RecordMerge(String, String, String)
 }
 
 pub enum ApiEvent {
   LoopsLoaded(Array[loop_core::LoopItem])
-  RequestFailed(String)
+  DetailLoaded(loop_core::LoopDetail)
+  CommandSucceeded(String, Bool, Bool)
+  RequestFailed(String, Bool)
   SseRefresh
+}
+
+enum PendingKind {
+  ExpectLoops
+  ExpectDetail
+  ExpectMutation(String, Bool, Bool)
+}
+
+struct PendingReq {
+  kind : PendingKind
+  emit : (ApiEvent) -> Unit
 }
 
 pub struct Transport {
   pub next_id : signals::Ref[Int]
-  pub pending : Map[Int, (ApiEvent) -> Unit]
+  pub pending : Map[Int, PendingReq]
   pub sse_emit : signals::Ref[Option[(ApiEvent) -> Unit]]
 }
 
@@ -30,15 +65,101 @@ pub fn Transport::new() -> Transport {
   }
 }
 
+fn json_quote(s : String) -> String {
+  let out : Array[String] = ["\""]
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let cu = s.code_unit_at(i)
+    let ch = s.slice(i, i + 1)
+    if ch == "\"" {
+      out.push("\\\"")
+    } else if ch == "\\" {
+      out.push("\\\\")
+    } else if ch == "\n" {
+      out.push("\\n")
+    } else if ch == "\r" {
+      out.push("\\r")
+    } else if ch == "\t" {
+      out.push("\\t")
+    } else if cu >= 0 && cu < 32 {
+      out.push(" ")
+    } else {
+      out.push(ch)
+    }
+    i = i + 1
+  }
+  out.push("\"")
+  out.join("")
+}
+
+pub fn parse_i64_strict(raw : String) -> Option[Int64] {
+  let trimmed = raw.trim()
+  if trimmed == "" || trimmed.length() > 15 {
+    return None
+  }
+  let mut neg = false
+  let mut start = 0
+  if trimmed.starts_with("-") {
+    neg = true
+    start = 1
+  }
+  if start >= trimmed.length() {
+    return None
+  }
+  let mut acc = 0L
+  let mut i = start
+  while i < trimmed.length() {
+    let ch = trimmed.slice(i, i + 1)
+    let digit = match ch {
+      "0" => 0L
+      "1" => 1L
+      "2" => 2L
+      "3" => 3L
+      "4" => 4L
+      "5" => 5L
+      "6" => 6L
+      "7" => 7L
+      "8" => 8L
+      "9" => 9L
+      _ => return None
+    }
+    acc = acc * 10L + digit
+    i = i + 1
+  }
+  Some(if neg { 0L - acc } else { acc })
+}
+
 pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
   self.sse_emit.v = Some(emit)
   let id = self.next_id.v
   self.next_id.v = id + 1
-  let (method, path) = match cmd {
-    ApiCmd::FetchLoops => ("GET", "/api/v1/loops")
+  let (method, path, body, kind) = match cmd {
+    ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
+    ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{loop_id}", "", PendingKind::ExpectDetail)
+    ApiCmd::CreateLoop(inp) => {
+      let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"template\":\{json_quote(inp.template)},\"metric_name\":\{json_quote(inp.metric_name)},\"baseline_value\":\{inp.baseline_value},\"target_value\":\{inp.target_value},\"cadence_seconds\":\{inp.cadence_seconds},\"sandbox_driver\":\{json_quote(inp.sandbox_driver)}}"
+      ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", false, true))
+    }
+    ApiCmd::AdvanceLoop(loop_id) =>
+    ("POST", "/api/v1/loops/\{loop_id}/advance", "{}", PendingKind::ExpectMutation("Loop advanced", false, false))
+    ApiCmd::PauseLoop(loop_id) =>
+    ("POST", "/api/v1/loops/\{loop_id}/pause", "{}", PendingKind::ExpectMutation("Loop paused", false, false))
+    ApiCmd::ResumeLoop(loop_id) =>
+    ("POST", "/api/v1/loops/\{loop_id}/resume", "{}", PendingKind::ExpectMutation("Loop resumed", false, false))
+    ApiCmd::SelectSuggestion(loop_id, sid) =>
+    ("POST", "/api/v1/loops/\{loop_id}/suggestions/\{sid}/select", "{}", PendingKind::ExpectMutation("Suggestion selected", false, false))
+    ApiCmd::ApproveSolution(loop_id, sol_id) =>
+    ("POST", "/api/v1/loops/\{loop_id}/solutions/\{sol_id}/approve", "{}", PendingKind::ExpectMutation("Sandbox build started", false, false))
+    ApiCmd::RecordMerge(loop_id, run_id, sha) =>
+    ("POST", "/api/v1/loops/\{loop_id}/runs/\{run_id}/merged", "{\"commit_sha\":\{json_quote(sha)}}", PendingKind::ExpectMutation("Human PR merge verified", true, false))
   }
-  self.pending.set(id, emit)
-  let payload = "{\"id\":\{id},\"method\":\"\{method}\",\"path\":\"\{path}\"}"
+  self.pending.set(id, PendingReq::{ kind: kind, emit: emit })
+  let payload = if body == "" {
+    "{\"id\":\{id},\"method\":\{json_quote(method)},\"path\":\{json_quote(path)}}"
+  } else {
+    "{\"id\":\{id},\"method\":\{json_quote(method)},\"path\":\{json_quote(path)},\"body\":\{json_quote(body)}}"
+  }
   hostapi::app_tell("open_loop.request", payload)
 }
 
@@ -51,28 +172,40 @@ pub fn Transport::poll(self : Transport) -> Unit {
     Ok(doc) =>
     match doc.as_array() {
       Some(items) => {
+        let mut saw_sse = false
         for item in items {
           match item.get("sse") {
-            Some(_) =>
-            match self.sse_emit.v {
-              Some(emit) => emit(ApiEvent::SseRefresh)
-              None => ()
-            }
+            Some(_) => saw_sse = true
             None =>
             match (item.get_i64("id"), item.get_i64("status"), item.get_str("body")) {
               (Some(req_id64), Some(status64), Some(body)) => {
                 let req_id = req_id64.to_int()
                 let status = status64.to_int()
                 match self.pending.get(req_id) {
-                  Some(emit) => {
+                  Some(req) => {
                     self.pending.remove(req_id)
                     if status >= 200 && status < 300 {
-                      match loop_core::decode_loops_response(body) {
-                        Ok(loops) => emit(ApiEvent::LoopsLoaded(loops))
-                        Err(msg) => emit(ApiEvent::RequestFailed("decode error: \{msg}"))
+                      match req.kind {
+                        PendingKind::ExpectLoops =>
+                        match loop_core::decode_loops_response(body) {
+                          Ok(loops) => (req.emit)(ApiEvent::LoopsLoaded(loops))
+                          Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                        }
+                        PendingKind::ExpectDetail =>
+                        match loop_core::decode_loop_detail(body) {
+                          Ok(detail) => (req.emit)(ApiEvent::DetailLoaded(detail))
+                          Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                        }
+                        PendingKind::ExpectMutation(ok_msg, clear_sha, close_create) =>
+                        (req.emit)(ApiEvent::CommandSucceeded(ok_msg, clear_sha, close_create))
                       }
                     } else {
-                      emit(ApiEvent::RequestFailed("HTTP \{status}"))
+                      let is_mut = match req.kind {
+                        PendingKind::ExpectMutation(_, _, _) => true
+                        _ => false
+                      }
+                      let msg = loop_core::decode_error_message(body, status)
+                      (req.emit)(ApiEvent::RequestFailed(msg, is_mut))
                     }
                   }
                   None => ()
@@ -80,6 +213,13 @@ pub fn Transport::poll(self : Transport) -> Unit {
               }
               _ => ()
             }
+          }
+        }
+        // Coalesce burst SSE events per frame into a single silent refresh.
+        if saw_sse {
+          match self.sse_emit.v {
+            Some(emit) => emit(ApiEvent::SseRefresh)
+            None => ()
           }
         }
       }
@@ -93,32 +233,97 @@ pub struct App {
   pub worker : ui::Worker[ApiCmd, ApiEvent]
   pub loops_data : signals::Ref[Array[loop_core::LoopItem]]
   pub loops_rev : signals::Signal[Int]
+  pub selected_id : signals::Signal[String]
+  pub detail_data : signals::Ref[Option[loop_core::LoopDetail]]
+  pub detail_rev : signals::Signal[Int]
   pub dark : signals::Signal[Bool]
   pub status_line : signals::Signal[String]
+  pub error_banner : signals::Signal[String]
+  pub sheet_error : signals::Signal[String]
+  pub show_detail : signals::Signal[Bool]
+  pub stage_tab : signals::Signal[Int]
+  pub create_open : signals::Signal[Bool]
+  pub token_open : signals::Signal[Bool]
+  pub has_token : signals::Signal[Bool]
+  pub in_flight : signals::Signal[Int]
   pub live_mode : Bool
+  pub field_name : ui::Field
+  pub field_repo : ui::Field
+  pub field_metric : ui::Field
+  pub field_baseline : ui::Field
+  pub field_target : ui::Field
+  pub field_cadence : ui::Field
+  pub field_driver : ui::Field
+  pub field_merge_sha : ui::Field
+  pub field_token : ui::Field
+}
+
+fn loop_count_label(n : Int) -> String {
+  if n == 0 {
+    "No loops"
+  } else if n == 1 {
+    "1 loop"
+  } else {
+    "\{n} loops"
+  }
 }
 
 pub fn App::new(
   worker : ui::Worker[ApiCmd, ApiEvent],
   live_mode~ : Bool = true,
   initial_loops~ : Array[loop_core::LoopItem] = [],
+  initial_detail~ : Option[loop_core::LoopDetail] = None,
 ) -> App {
   let seed = if live_mode { [] } else { initial_loops }
-  let initial_status = if live_mode {
-    "Connecting · L4ES sandbox · Human PR gate active"
-  } else {
-    "Ready · L4ES sandbox · Human PR gate active"
-  }
+  let init_sel = if seed.length() > 0 { seed[0].id } else { "" }
+  let init_status = if live_mode { "Connecting" } else { loop_count_label(seed.length()) }
   let app = App::{
     worker: worker,
     loops_data: signals::ref_new(seed),
     loops_rev: signals::signal(1),
+    selected_id: signals::signal(init_sel),
+    detail_data: signals::ref_new(if live_mode { None } else { initial_detail }),
+    detail_rev: signals::signal(1),
     dark: signals::signal(false),
-    status_line: signals::signal(initial_status),
+    status_line: signals::signal(init_status),
+    error_banner: signals::signal(""),
+    sheet_error: signals::signal(""),
+    show_detail: signals::signal(false),
+    stage_tab: signals::signal(0),
+    create_open: signals::signal(false),
+    token_open: signals::signal(false),
+    has_token: signals::signal(false),
+    in_flight: signals::signal(0),
     live_mode: live_mode,
+    field_name: ui::Field::new(text=""),
+    field_repo: ui::Field::new(text=""),
+    field_metric: ui::Field::new(text="p95_latency_ms"),
+    field_baseline: ui::Field::new(text="450"),
+    field_target: ui::Field::new(text="200"),
+    field_cadence: ui::Field::new(text="300"),
+    field_driver: ui::Field::new(text="l4es"),
+    field_merge_sha: ui::Field::new(text=""),
+    field_token: ui::Field::new(text=""),
   }
   worker.bind(fn(ev : ApiEvent) -> Unit { app.on_event(ev) })
   app
+}
+
+pub fn App::is_busy(self : App) -> Bool {
+  self.in_flight.get() > 0
+}
+
+fn App::send_mutation(self : App, cmd : ApiCmd) -> Unit {
+  self.error_banner.set("")
+  self.in_flight.set(self.in_flight.untracked() + 1)
+  self.worker.send(cmd)
+}
+
+fn App::dec_in_flight(self : App) -> Unit {
+  let n = self.in_flight.untracked()
+  if n > 0 {
+    self.in_flight.set(n - 1)
+  }
 }
 
 pub fn App::loop_ids(self : App) -> Array[String] {
@@ -137,6 +342,10 @@ pub fn App::has_loops(self : App) -> Bool {
 
 pub fn App::find_loop(self : App, id : String) -> Option[loop_core::LoopItem] {
   let _ = self.loops_rev.get()
+  self.find_loop_untracked(id)
+}
+
+pub fn App::find_loop_untracked(self : App, id : String) -> Option[loop_core::LoopItem] {
   for item in self.loops_data.v {
     if item.id == id {
       return Some(item)
@@ -145,20 +354,192 @@ pub fn App::find_loop(self : App, id : String) -> Option[loop_core::LoopItem] {
   None
 }
 
+pub fn App::selected_loop(self : App) -> Option[loop_core::LoopItem] {
+  let id = self.selected_id.get()
+  if id == "" {
+    None
+  } else {
+    self.find_loop(id)
+  }
+}
+
+pub fn App::current_detail_untracked(self : App) -> Option[loop_core::LoopDetail] {
+  self.detail_data.v
+}
+
 pub fn App::start(self : App) -> Unit {
   if self.live_mode {
+    self.has_token.set(hostapi::app_said("open_loop.has_token") == "1")
     hostapi::app_tell("open_loop.subscribe", "1")
     self.refresh()
   }
 }
 
 pub fn App::refresh(self : App) -> Unit {
-  self.status_line.set("Syncing loops…")
+  self.error_banner.set("")
+  self.silent_refresh()
+}
+
+pub fn App::silent_refresh(self : App) -> Unit {
   self.worker.send(ApiCmd::FetchLoops)
+  let sel = self.selected_id.untracked()
+  if sel != "" {
+    self.worker.send(ApiCmd::FetchDetail(sel))
+  }
+}
+
+pub fn App::dismiss_error(self : App) -> Unit {
+  self.error_banner.set("")
+}
+
+pub fn App::select_loop(self : App, id : String) -> Unit {
+  let prev = self.selected_id.untracked()
+  self.selected_id.set(id)
+  self.show_detail.set(true)
+  self.error_banner.set("")
+  if prev != id {
+    // Clear stale detail immediately so commands can never target another loop's runs/suggestions.
+    self.detail_data.v = None
+    self.detail_rev.set(self.detail_rev.untracked() + 1)
+  }
+  self.worker.send(ApiCmd::FetchDetail(id))
+}
+
+pub fn App::back_to_list(self : App) -> Unit {
+  self.show_detail.set(false)
 }
 
 pub fn App::toggle_dark(self : App) -> Unit {
   self.dark.set(!self.dark.untracked())
+}
+
+pub fn App::open_create(self : App) -> Unit {
+  self.sheet_error.set("")
+  self.create_open.set(true)
+}
+
+pub fn App::close_create(self : App) -> Unit {
+  self.sheet_error.set("")
+  self.create_open.set(false)
+}
+
+pub fn App::open_token(self : App) -> Unit {
+  self.token_open.set(true)
+}
+
+pub fn App::close_token(self : App) -> Unit {
+  self.token_open.set(false)
+}
+
+pub fn App::save_token(self : App) -> Unit {
+  let tok = self.field_token.text().trim()
+  if self.live_mode {
+    hostapi::app_tell("open_loop.set_token", tok)
+  }
+  self.has_token.set(tok != "")
+  self.field_token.set("")
+  self.token_open.set(false)
+  self.refresh()
+}
+
+pub fn App::open_pr_url(self : App, url : String) -> Unit {
+  if self.live_mode && loop_core::is_http_url(url) {
+    hostapi::app_tell("open_loop.open_url", url)
+  }
+}
+
+pub fn App::submit_create(self : App) -> Unit {
+  let name = self.field_name.text().trim()
+  let repo = self.field_repo.text().trim()
+  let metric = self.field_metric.text().trim()
+  if name == "" || repo == "" || metric == "" {
+    self.sheet_error.set("Name, repository (owner/name), and metric are required.")
+    return
+  }
+  let baseline = match parse_i64_strict(self.field_baseline.text()) {
+    Some(v) => v
+    None => {
+      self.sheet_error.set("Baseline must be a valid integer.")
+      return
+    }
+  }
+  let target = match parse_i64_strict(self.field_target.text()) {
+    Some(v) => v
+    None => {
+      self.sheet_error.set("Target must be a valid integer.")
+      return
+    }
+  }
+  let cadence = match parse_i64_strict(self.field_cadence.text()) {
+    Some(v) if v >= 0L && v <= 86400L => v
+    _ => {
+      self.sheet_error.set("Cadence must be 0 (manual) or 1..86400 seconds.")
+      return
+    }
+  }
+  let driver = self.field_driver.text().trim()
+  if driver != "l4es" && driver != "local" {
+    self.sheet_error.set("Sandbox driver must be l4es or local.")
+    return
+  }
+  let inp = CreateLoopInput::{
+    name: name,
+    repo: repo,
+    template: "latency",
+    metric_name: metric,
+    baseline_value: baseline,
+    target_value: target,
+    cadence_seconds: cadence,
+    sandbox_driver: driver,
+  }
+  self.sheet_error.set("")
+  self.send_mutation(ApiCmd::CreateLoop(inp))
+}
+
+pub fn App::advance_selected(self : App) -> Unit {
+  let id = self.selected_id.untracked()
+  if id != "" {
+    self.send_mutation(ApiCmd::AdvanceLoop(id))
+  }
+}
+
+pub fn App::pause_or_resume_selected(self : App) -> Unit {
+  let id = self.selected_id.untracked()
+  if id == "" {
+    return
+  }
+  match self.find_loop_untracked(id) {
+    Some(item) =>
+    match item.stage {
+      loop_core::LoopStage::Paused => self.send_mutation(ApiCmd::ResumeLoop(id))
+      _ => self.send_mutation(ApiCmd::PauseLoop(id))
+    }
+    None => ()
+  }
+}
+
+pub fn App::select_suggestion(self : App, sid : String) -> Unit {
+  let id = self.selected_id.untracked()
+  if id != "" {
+    self.send_mutation(ApiCmd::SelectSuggestion(id, sid))
+  }
+}
+
+pub fn App::approve_solution(self : App, sol_id : String) -> Unit {
+  let id = self.selected_id.untracked()
+  if id != "" {
+    self.send_mutation(ApiCmd::ApproveSolution(id, sol_id))
+  }
+}
+
+pub fn App::record_merge(self : App, run_id : String) -> Unit {
+  let id = self.selected_id.untracked()
+  let sha = self.field_merge_sha.text().trim()
+  if id == "" || sha == "" {
+    self.error_banner.set("Enter the verified merge commit SHA (7-40 hex chars).")
+    return
+  }
+  self.send_mutation(ApiCmd::RecordMerge(id, run_id, sha))
 }
 
 pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
@@ -166,26 +547,81 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
     ApiEvent::LoopsLoaded(items) => {
       self.loops_data.v = items
       self.loops_rev.set(self.loops_rev.untracked() + 1)
+      let cur = self.selected_id.untracked()
+      let mut found = false
+      for it in items {
+        if it.id == cur {
+          found = true
+        }
+      }
+      self.status_line.set(loop_count_label(items.length()))
       if items.length() > 0 {
-        self.status_line.set("\{items.length()} active loops · L4ES sandbox · No auto-merge")
+        if !found {
+          let first_id = items[0].id
+          self.selected_id.set(first_id)
+          self.detail_data.v = None
+          self.detail_rev.set(self.detail_rev.untracked() + 1)
+          self.worker.send(ApiCmd::FetchDetail(first_id))
+        }
       } else {
-        self.status_line.set("No loops configured yet · Create via REST /api/v1/loops or MCP /mcp")
+        self.selected_id.set("")
+        self.detail_data.v = None
+        self.detail_rev.set(self.detail_rev.untracked() + 1)
       }
     }
-    ApiEvent::RequestFailed(msg) => {
-      self.loops_data.v = []
-      self.loops_rev.set(self.loops_rev.untracked() + 1)
-      self.status_line.set("Unable to load loops (\{msg})")
+    ApiEvent::DetailLoaded(detail) => {
+      if detail.loop_item.id == self.selected_id.untracked() {
+        self.detail_data.v = Some(detail)
+        self.detail_rev.set(self.detail_rev.untracked() + 1)
+      }
     }
-    ApiEvent::SseRefresh => self.refresh()
+    ApiEvent::CommandSucceeded(msg, clear_sha, close_create) => {
+      self.dec_in_flight()
+      self.error_banner.set("")
+      self.sheet_error.set("")
+      self.status_line.set(msg)
+      if clear_sha {
+        self.field_merge_sha.set("")
+      }
+      if close_create {
+        self.create_open.set(false)
+        self.field_name.set("")
+        self.field_repo.set("")
+      }
+      self.silent_refresh()
+    }
+    ApiEvent::RequestFailed(msg, is_mut) => {
+      if is_mut {
+        self.dec_in_flight()
+      }
+      if is_mut && self.create_open.untracked() {
+        self.sheet_error.set(msg)
+      } else {
+        self.error_banner.set(msg)
+      }
+    }
+    ApiEvent::SseRefresh => self.silent_refresh()
   }
 }
 
 pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()) -> App {
+  let init_detail = if seed.length() > 0 {
+    Some(loop_core::showcase_detail(seed[0].id))
+  } else {
+    None
+  }
   let worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
     match cmd {
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
+      ApiCmd::FetchDetail(id) => emit(ApiEvent::DetailLoaded(loop_core::showcase_detail(id)))
+      ApiCmd::CreateLoop(_) => emit(ApiEvent::CommandSucceeded("Loop created", false, true))
+      ApiCmd::AdvanceLoop(_) => emit(ApiEvent::CommandSucceeded("Loop advanced", false, false))
+      ApiCmd::PauseLoop(_) => emit(ApiEvent::CommandSucceeded("Loop paused", false, false))
+      ApiCmd::ResumeLoop(_) => emit(ApiEvent::CommandSucceeded("Loop resumed", false, false))
+      ApiCmd::SelectSuggestion(_, _) => emit(ApiEvent::CommandSucceeded("Suggestion selected", false, false))
+      ApiCmd::ApproveSolution(_, _) => emit(ApiEvent::CommandSucceeded("Sandbox build started", false, false))
+      ApiCmd::RecordMerge(_, _, _) => emit(ApiEvent::CommandSucceeded("Human PR merge verified", true, false))
     }
   })
-  App::new(worker, live_mode=false, initial_loops=seed)
+  App::new(worker, live_mode=false, initial_loops=seed, initial_detail=init_detail)
 }

@@ -11,11 +11,11 @@
    - Every user-facing capability MUST be declared once in `ops.gleam`.
    - REST (`/api/v1/*`), OpenAPI 3.1 (`/openapi.json`), and MCP (`/mcp`) are mechanically projected from `ops.gleam`.
    - Tests enforce route parity: no business endpoint may bypass `ops.gleam`.
-4. **Invar Apple Dual-Layer UI Discipline**:
-   - Content surfaces (cards, lists, timelines, sparklines, code/diff panels) MUST use solid paper components from `packages/lg` (`lg::SurfaceCard`, `lg::SurfaceSection`, `lg::CodeBlock`) and `lg::surface()` semantic tokens.
-   - Floating navigation/action controls MUST use `packages/lg` primitives (`lg::PageShell`, `lg::BarPillGroup`, `lg::LiquidButton`, etc.).
+4. **Invar Componentized Control-Plane UI Discipline (`ui/packages/loop_ui/src/look.pion`)**:
+   - All UI elements MUST be built through the centralized component library in `ui/packages/loop_ui/src/look.pion` (`Palette`, `Words`, `DsButton`, `DsIconButton`, `DsField`, `DsNavItem`, `DsTab`, `DsPropRow`, `DsPipelineList`, `DsChart`, `DsLink`, `DsErrorBanner`, `HLine`, `VLine`) plus `packages/lg` overlays/icons (`lg::Sheet`, `lg::Icon`, `lg::provide_dark_by`). Never scatter ad-hoc colors, font sizes, or off-scale spacing inside `shell.pion`.
+   - Strict visual tokens: neutral light/dark palette (`bg_secondary` frame ground + single `0.5px`-bordered `bg_primary` elevated sheet + right inspector rail), restrained link accent (monochrome primary CTAs, zero colored pill/dot spam or `·` metadata chains), 3 Inter sizes (`12 / 14 / 16`) with `400 / 500` weights only, spacing scale `0 / 2 / 4 / 8 / 10 / 12 / 16 / 20` (+ `24 / 32` page gutters), `0.5px` borders + `Shadow::Xs` elevation on inputs, cards, and secondary buttons.
    - Zero hand-rolled `paint::Glass::liquid` in application code (enforced in CI).
-   - Every UI view and overlay MUST pass `lg::assert_apple_ui(t, label=...)`.
+   - Every UI view and overlay MUST pass `lg::assert_apple_ui(t, label=...)` (covering layout stability, scrollable hygiene, and `ui_craft_audit` in light & dark modes on desktop and mobile).
 5. **Single-Job `<= 3m` CI Policy**:
    - `.github/workflows/ci.yml` MUST remain a single job with `timeout-minutes: 3` and a `> 60s` duration warning.
    - Never split CI into multiple jobs or matrix shards; optimize parallelism inside `scripts/ci-lanes.sh`.

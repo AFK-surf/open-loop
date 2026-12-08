@@ -36,9 +36,76 @@ pub struct LoopItem {
   pub current_value : Int64
   pub cycle : Int64
   pub max_cycles : Int64
+  pub cadence_ms : Int64
   pub active_pr_url : Option[String]
+  pub active_pr_number : Option[Int64]
+  pub post_merge_metric : Option[Int64]
   pub sandbox_driver : String
   pub updated_at_ms : Int64
+}
+
+pub struct SignalItem {
+  pub id : String
+  pub source : String
+  pub summary : String
+  pub metric_value : Option[Int64]
+  pub severity : String
+  pub created_at_ms : Int64
+}
+
+pub struct SuggestionItem {
+  pub id : String
+  pub cycle : Int64
+  pub title : String
+  pub rationale : String
+  pub expected_impact : String
+  pub confidence_pct : Int64
+  pub status : String
+}
+
+pub struct SolutionItem {
+  pub id : String
+  pub suggestion_id : String
+  pub cycle : Int64
+  pub title : String
+  pub summary : String
+  pub tradeoffs : String
+  pub verification_plan : String
+  pub status : String
+}
+
+pub struct BuildRunItem {
+  pub id : String
+  pub solution_id : String
+  pub cycle : Int64
+  pub sandbox_driver : String
+  pub sandbox_name : String
+  pub branch : String
+  pub pr_url : Option[String]
+  pub test_summary : String
+  pub status : String
+}
+
+pub struct ReflectionItem {
+  pub id : String
+  pub build_run_id : String
+  pub cycle : Int64
+  pub merge_commit_sha : String
+  pub metric_before : Int64
+  pub metric_after : Int64
+  pub target_value : Int64
+  pub verdict : MetricVerdict
+  pub learning : String
+  pub next_action : String
+}
+
+pub struct LoopDetail {
+  pub loop_item : LoopItem
+  pub signals : Array[SignalItem]
+  pub suggestions : Array[SuggestionItem]
+  pub solutions : Array[SolutionItem]
+  pub runs : Array[BuildRunItem]
+  pub reflections : Array[ReflectionItem]
 }
 
 pub fn stage_label(stage : LoopStage) -> String {
@@ -46,7 +113,7 @@ pub fn stage_label(stage : LoopStage) -> String {
     LoopStage::Observing => "Observing"
     LoopStage::Suggesting => "Suggesting"
     LoopStage::Planning => "Planning"
-    LoopStage::Building => "Building (L4ES)"
+    LoopStage::Building => "Building"
     LoopStage::AwaitingPrReview => "Awaiting PR Review"
     LoopStage::Reflecting => "Reflecting"
     LoopStage::Converged => "Converged"
@@ -67,6 +134,34 @@ pub fn stage_from_wire(s : String) -> Option[LoopStage] {
     "exhausted" => Some(LoopStage::Exhausted)
     "paused" => Some(LoopStage::Paused)
     _ => None
+  }
+}
+
+pub fn verdict_from_wire(s : String) -> MetricVerdict {
+  match s {
+    "improved" => MetricVerdict::Improved
+    "regressed" => MetricVerdict::Regressed
+    _ => MetricVerdict::Neutral
+  }
+}
+
+pub fn verdict_label(v : MetricVerdict) -> String {
+  match v {
+    MetricVerdict::Improved => "Improved"
+    MetricVerdict::Neutral => "Neutral"
+    MetricVerdict::Regressed => "Regressed"
+  }
+}
+
+pub fn run_status_label(status : String) -> String {
+  match status {
+    "pr_opened" => "PR Opened"
+    "dry_run_ready" => "Dry Run"
+    "merged" => "Merged"
+    "running" => "Running"
+    "failed" => "Failed"
+    "cancelled" => "Cancelled"
+    _ => status
   }
 }
 
@@ -110,6 +205,126 @@ pub fn progress_percent(baseline : Int64, current : Int64, target : Int64) -> In
   ((moved * 100L) / span).to_int()
 }
 
+pub fn cadence_label(cadence_ms : Int64) -> String {
+  if cadence_ms <= 0L {
+    "Manual"
+  } else if cadence_ms < 60000L {
+    let secs = cadence_ms / 1000L
+    if secs <= 0L { "Every 1s" } else { "Every \{secs}s" }
+  } else {
+    let mins = cadence_ms / 60000L
+    if mins == 1L { "Every 1 min" } else { "Every \{mins} min" }
+  }
+}
+
+pub fn stage_short_label(item : LoopItem) -> String {
+  match item.stage {
+    LoopStage::Observing => "Observing"
+    LoopStage::Suggesting => "Suggest"
+    LoopStage::Planning => "Planning"
+    LoopStage::Building => "Building"
+    LoopStage::AwaitingPrReview =>
+    match item.active_pr_number {
+      Some(n) => "PR #\{n}"
+      None => "PR Review"
+    }
+    LoopStage::Reflecting => "Reflecting"
+    LoopStage::Converged => "Converged"
+    LoopStage::Exhausted => "Exhausted"
+    LoopStage::Paused => "Paused"
+  }
+}
+
+pub fn stage_severity(stage : LoopStage) -> Int {
+  match stage {
+    LoopStage::Converged => 0
+    LoopStage::AwaitingPrReview | LoopStage::Paused => 1
+    LoopStage::Exhausted => 2
+    _ => 3
+  }
+}
+
+pub fn metric_delta_text(baseline : Int64, current : Int64) -> String {
+  let diff = current - baseline
+  if diff > 0L {
+    "+\{diff} from \{baseline}"
+  } else if diff < 0L {
+    let mag = 0L - diff
+    "−\{mag} from \{baseline}"
+  } else {
+    "Unchanged from \{baseline}"
+  }
+}
+
+pub fn metric_series(detail : LoopDetail) -> Array[Int64] {
+  let vals : Array[Int64] = []
+  vals.push(detail.loop_item.baseline_value)
+  for s in detail.signals {
+    match s.metric_value {
+      Some(v) => vals.push(v)
+      None => ()
+    }
+  }
+  if vals.length() == 1 {
+    vals.push(detail.loop_item.current_value)
+  }
+  let start = if vals.length() > 16 { vals.length() - 16 } else { 0 }
+  let out : Array[Int64] = []
+  let mut i = start
+  while i < vals.length() {
+    out.push(vals[i])
+    i = i + 1
+  }
+  out
+}
+
+pub fn is_http_url(url : String) -> Bool {
+  url.starts_with("https://") || url.starts_with("http://")
+}
+
+///| Normalize up to 16 recent numeric metric observations into [0.12 .. 1.0] bar heights.
+pub fn sparkline_bars(detail : LoopDetail) -> Array[Double] {
+  let vals : Array[Int64] = []
+  vals.push(detail.loop_item.baseline_value)
+  for s in detail.signals {
+    match s.metric_value {
+      Some(v) => vals.push(v)
+      None => ()
+    }
+  }
+  if vals.length() == 1 {
+    vals.push(detail.loop_item.current_value)
+  }
+  let start = if vals.length() > 16 { vals.length() - 16 } else { 0 }
+  let sliced : Array[Int64] = []
+  let mut i = start
+  while i < vals.length() {
+    sliced.push(vals[i])
+    i = i + 1
+  }
+  let mut lo = detail.loop_item.target_value
+  let mut hi = detail.loop_item.target_value
+  for v in sliced {
+    if v < lo {
+      lo = v
+    }
+    if v > hi {
+      hi = v
+    }
+  }
+  let span = hi - lo
+  let out : Array[Double] = []
+  for v in sliced {
+    if span <= 0L {
+      out.push(0.55)
+    } else {
+      let norm = (v - lo).to_double() / span.to_double()
+      out.push(0.14 + norm * 0.86)
+    }
+  }
+  out
+}
+
 pub fn showcase_loops() -> Array[LoopItem] {
   [
     {
@@ -125,7 +340,10 @@ pub fn showcase_loops() -> Array[LoopItem] {
       current_value: 290L,
       cycle: 2L,
       max_cycles: 10L,
+      cadence_ms: 300000L,
       active_pr_url: Some("https://github.com/acme/storefront/pull/104"),
+      active_pr_number: Some(104L),
+      post_merge_metric: None,
       sandbox_driver: "l4es",
       updated_at_ms: 1796730000000L,
     },
@@ -142,7 +360,10 @@ pub fn showcase_loops() -> Array[LoopItem] {
       current_value: 1L,
       cycle: 3L,
       max_cycles: 10L,
+      cadence_ms: 900000L,
       active_pr_url: None,
+      active_pr_number: None,
+      post_merge_metric: Some(1L),
       sandbox_driver: "l4es",
       updated_at_ms: 1796729400000L,
     },
@@ -151,7 +372,7 @@ pub fn showcase_loops() -> Array[LoopItem] {
       name: "Web Checkout Accessibility",
       repo: "acme/storefront",
       template: "accessibility",
-      stage: LoopStage::Observing,
+      stage: LoopStage::Suggesting,
       paused_from: None,
       metric_name: "a11y_violations",
       target_value: 0L,
@@ -159,17 +380,266 @@ pub fn showcase_loops() -> Array[LoopItem] {
       current_value: 5L,
       cycle: 1L,
       max_cycles: 8L,
+      cadence_ms: 0L,
       active_pr_url: None,
-      sandbox_driver: "l4es",
+      active_pr_number: None,
+      post_merge_metric: None,
+      sandbox_driver: "local",
       updated_at_ms: 1796728800000L,
     },
   ]
+}
+
+pub fn showcase_detail(id : String) -> LoopDetail {
+  let loops = showcase_loops()
+  let mut selected = loops[0]
+  for item in loops {
+    if item.id == id {
+      selected = item
+    }
+  }
+  if selected.id == "loop_demo_security" {
+    {
+      loop_item: selected,
+      signals: [
+        {
+          id: "sig_sec_1",
+          source: "github",
+          summary: "Dependabot flagged 6 high-severity header policy gaps",
+          metric_value: Some(6L),
+          severity: "warn",
+          created_at_ms: 1796728000000L,
+        },
+        {
+          id: "sig_sec_2",
+          source: "probe",
+          summary: "Post-merge security scanner reported 3 remaining findings",
+          metric_value: Some(3L),
+          severity: "info",
+          created_at_ms: 1796728600000L,
+        },
+        {
+          id: "sig_sec_3",
+          source: "probe",
+          summary: "Post-merge CSP strict-dynamic verification reduced open findings to 1",
+          metric_value: Some(1L),
+          severity: "info",
+          created_at_ms: 1796729400000L,
+        },
+      ],
+      suggestions: [
+        {
+          id: "sug_sec_1",
+          cycle: 3L,
+          title: "Enforce strict HSTS and Permissions-Policy on gateway edges",
+          rationale: "Remaining finding originates from legacy wildcard edge route.",
+          expected_impact: "Eliminate final 1 security audit finding",
+          confidence_pct: 91L,
+          status: "selected",
+        },
+      ],
+      solutions: [
+        {
+          id: "sol_sec_1",
+          suggestion_id: "sug_sec_1",
+          cycle: 3L,
+          title: "Centralize response header middleware for all edge proxies",
+          summary: "Apply strict HSTS, CSP, and Permissions-Policy in one middleware module.",
+          tradeoffs: "Requires explicit allowlist for embedded payment iframe origin.",
+          verification_plan: "Run header compliance suite and verify 0 open findings.",
+          status: "approved",
+        },
+      ],
+      runs: [
+        {
+          id: "run_sec_2",
+          solution_id: "sol_sec_1",
+          cycle: 2L,
+          sandbox_driver: "l4es",
+          sandbox_name: "ol-sec-c2-8a41",
+          branch: "open-loop/cycle-2-headers",
+          pr_url: Some("https://github.com/acme/gateway/pull/88"),
+          test_summary: "42 tests passed in isolated L4ES microVM",
+          status: "merged",
+        },
+      ],
+      reflections: [
+        {
+          id: "ref_sec_2",
+          build_run_id: "run_sec_2",
+          cycle: 2L,
+          merge_commit_sha: "a1b2c3d4",
+          metric_before: 3L,
+          metric_after: 1L,
+          target_value: 0L,
+          verdict: MetricVerdict::Improved,
+          learning: "Middleware enforcement eliminated 2 legacy header gaps without regression.",
+          next_action: "Schedule cycle 3 to close final wildcard route exception.",
+        },
+      ],
+    }
+  } else if selected.id == "loop_demo_a11y" {
+    {
+      loop_item: selected,
+      signals: [
+        {
+          id: "sig_a11y_1",
+          source: "cli",
+          summary: "Axe audit found 14 contrast and focus-ring violations on checkout",
+          metric_value: Some(14L),
+          severity: "warn",
+          created_at_ms: 1796728200000L,
+        },
+        {
+          id: "sig_a11y_2",
+          source: "cli",
+          summary: "Latest nightly scan shows 5 remaining form label violations",
+          metric_value: Some(5L),
+          severity: "info",
+          created_at_ms: 1796728800000L,
+        },
+      ],
+      suggestions: [
+        {
+          id: "sug_a11y_1",
+          cycle: 1L,
+          title: "Bind explicit aria-describedby error labels on payment inputs",
+          rationale: "Screen readers skip inline validation messages on card expiry inputs.",
+          expected_impact: "Resolve 5 of 5 remaining axe violations",
+          confidence_pct: 94L,
+          status: "proposed",
+        },
+      ],
+      solutions: [],
+      runs: [],
+      reflections: [],
+    }
+  } else {
+    {
+      loop_item: selected,
+      signals: [
+        {
+          id: "sig_lat_1",
+          source: "probe",
+          summary: "Checkout p95 spiked to 480ms under evening peak traffic",
+          metric_value: Some(480L),
+          severity: "warn",
+          created_at_ms: 1796726400000L,
+        },
+        {
+          id: "sig_lat_2",
+          source: "probe",
+          summary: "Baseline verification probe recorded 462ms p95",
+          metric_value: Some(462L),
+          severity: "warn",
+          created_at_ms: 1796727000000L,
+        },
+        {
+          id: "sig_lat_3",
+          source: "probe",
+          summary: "Connection pool tuning merged; p95 dropped to 392ms",
+          metric_value: Some(392L),
+          severity: "info",
+          created_at_ms: 1796727600000L,
+        },
+        {
+          id: "sig_lat_4",
+          source: "probe",
+          summary: "Post-merge steady traffic measured 360ms p95",
+          metric_value: Some(360L),
+          severity: "info",
+          created_at_ms: 1796728200000L,
+        },
+        {
+          id: "sig_lat_5",
+          source: "probe",
+          summary: "Prepared statement cache lowered checkout p95 to 318ms",
+          metric_value: Some(318L),
+          severity: "info",
+          created_at_ms: 1796728800000L,
+        },
+        {
+          id: "sig_lat_6",
+          source: "probe",
+          summary: "Canary probe held at 304ms across 12k requests",
+          metric_value: Some(304L),
+          severity: "info",
+          created_at_ms: 1796729400000L,
+        },
+        {
+          id: "sig_lat_7",
+          source: "probe",
+          summary: "Steady-state probe recorded 290ms before cycle 2 PR merge",
+          metric_value: Some(290L),
+          severity: "info",
+          created_at_ms: 1796730000000L,
+        },
+      ],
+      suggestions: [
+        {
+          id: "sug_lat_2",
+          cycle: 2L,
+          title: "Batch cart pricing lookups into a single indexed query",
+          rationale: "N+1 SKU lookups account for 118ms of tail latency in checkout.",
+          expected_impact: "Projected p95 reduction from 290ms toward 185ms",
+          confidence_pct: 89L,
+          status: "selected",
+        },
+      ],
+      solutions: [
+        {
+          id: "sol_lat_2",
+          suggestion_id: "sug_lat_2",
+          cycle: 2L,
+          title: "Replace per-item pricing loop with batched IN-clause repository fetch",
+          summary: "Preload all cart SKUs in one query and index results in memory before tax calculation.",
+          tradeoffs: "Adds 4KB transient allocation per checkout request; zero schema change.",
+          verification_plan: "Run unit, concurrency, and checkout benchmark tests inside L4ES.",
+          status: "approved",
+        },
+      ],
+      runs: [
+        {
+          id: "run_lat_2",
+          solution_id: "sol_lat_2",
+          cycle: 2L,
+          sandbox_driver: "l4es",
+          sandbox_name: "ol-checkout-c2-f91c",
+          branch: "open-loop/cycle-2-batch-pricing",
+          pr_url: Some("https://github.com/acme/storefront/pull/104"),
+          test_summary: "128 unit & benchmark tests passed; sandbox torn down cleanly",
+          status: "pr_opened",
+        },
+      ],
+      reflections: [
+        {
+          id: "ref_lat_1",
+          build_run_id: "run_lat_1",
+          cycle: 1L,
+          merge_commit_sha: "9f8e7d6c",
+          metric_before: 480L,
+          metric_after: 310L,
+          target_value: 200L,
+          verdict: MetricVerdict::Improved,
+          learning: "Pool sizing removed connection wait jitter; N+1 SKU queries now dominate p95.",
+          next_action: "Proceed to cycle 2 targeting batched SKU pricing lookups.",
+        },
+      ],
+    }
+  }
 }
 
 fn str_or(v : json::Json, key : String, fallback : String) -> String {
   match v.get_str(key) {
     Some(s) => s
     None => fallback
+  }
+}
+
+fn opt_str(v : json::Json, key : String) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) => if s == "" { None } else { Some(s) }
+    None => None
   }
 }
 
@@ -180,6 +650,42 @@ fn i64_or(v : json::Json, key : String, fallback : Int64) -> Int64 {
   }
 }
 
+fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
+  let stage_wire = str_or(item, "stage", "")
+  let stage = match stage_from_wire(stage_wire) {
+    Some(st) => st
+    None => return Err("unknown stage: \{stage_wire}")
+  }
+  let paused_from = match item.get_str("paused_from") {
+    Some(p) => stage_from_wire(p)
+    None => None
+  }
+  let driver = match item.get("sandbox") {
+    Some(sbx) => str_or(sbx, "driver", "l4es")
+    None => "l4es"
+  }
+  Ok({
+    id: str_or(item, "id", ""),
+    name: str_or(item, "name", "Untitled Loop"),
+    repo: str_or(item, "repo", ""),
+    template: str_or(item, "template", "custom"),
+    stage: stage,
+    paused_from: paused_from,
+    metric_name: str_or(item, "metric_name", "metric"),
+    target_value: i64_or(item, "target_value", 0L),
+    baseline_value: i64_or(item, "baseline_value", 0L),
+    current_value: i64_or(item, "current_value", 0L),
+    cycle: i64_or(item, "cycle", 1L),
+    max_cycles: i64_or(item, "max_cycles", 10L),
+    cadence_ms: i64_or(item, "cadence_ms", 0L),
+    active_pr_url: opt_str(item, "active_pr_url"),
+    active_pr_number: item.get_i64("active_pr_number"),
+    post_merge_metric: item.get_i64("post_merge_metric"),
+    sandbox_driver: driver,
+    updated_at_ms: i64_or(item, "updated_at_ms", 0L),
+  })
+}
+
 pub fn decode_loops_response(raw : String) -> Result[Array[LoopItem], String] {
   match json::parse(raw) {
     Err(e) => Err("invalid json: \{e.message}")
@@ -188,44 +694,139 @@ pub fn decode_loops_response(raw : String) -> Result[Array[LoopItem], String] {
       Some(items) => {
         let out : Array[LoopItem] = []
         for item in items {
-          let stage_wire = str_or(item, "stage", "")
-          let stage = match stage_from_wire(stage_wire) {
-            Some(st) => st
-            None => return Err("unknown stage: \{stage_wire}")
+          match decode_loop_item(item) {
+            Ok(parsed) => out.push(parsed)
+            Err(e) => return Err(e)
           }
-          let paused_from = match item.get_str("paused_from") {
-            Some(p) => stage_from_wire(p)
-            None => None
-          }
-          let pr = match item.get_str("active_pr_url") {
-            Some(u) => if u == "" { None } else { Some(u) }
-            None => None
-          }
-          let driver = match item.get("sandbox") {
-            Some(sbx) => str_or(sbx, "driver", "l4es")
-            None => "l4es"
-          }
-          out.push({
-            id: str_or(item, "id", ""),
-            name: str_or(item, "name", "Untitled Loop"),
-            repo: str_or(item, "repo", ""),
-            template: str_or(item, "template", "custom"),
-            stage: stage,
-            paused_from: paused_from,
-            metric_name: str_or(item, "metric_name", "metric"),
-            target_value: i64_or(item, "target_value", 0L),
-            baseline_value: i64_or(item, "baseline_value", 0L),
-            current_value: i64_or(item, "current_value", 0L),
-            cycle: i64_or(item, "cycle", 1L),
-            max_cycles: i64_or(item, "max_cycles", 10L),
-            active_pr_url: pr,
-            sandbox_driver: driver,
-            updated_at_ms: i64_or(item, "updated_at_ms", 0L),
-          })
         }
         Ok(out)
       }
       None => Err("missing loops array")
     }
+  }
+}
+
+pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
+  match json::parse(raw) {
+    Err(e) => Err("invalid json: \{e.message}")
+    Ok(doc) => {
+      let loop_item = match doc.get("loop") {
+        Some(lv) =>
+        match decode_loop_item(lv) {
+          Ok(l) => l
+          Err(e) => return Err(e)
+        }
+        None => return Err("missing loop object")
+      }
+      let signals : Array[SignalItem] = []
+      match doc.get_array("signals") {
+        Some(arr) => {
+          for s in arr {
+            signals.push({
+              id: str_or(s, "id", ""),
+              source: str_or(s, "source", "probe"),
+              summary: str_or(s, "summary", ""),
+              metric_value: s.get_i64("metric_value"),
+              severity: str_or(s, "severity", "info"),
+              created_at_ms: i64_or(s, "created_at_ms", 0L),
+            })
+          }
+        }
+        None => ()
+      }
+      let suggestions : Array[SuggestionItem] = []
+      match doc.get_array("suggestions") {
+        Some(arr) => {
+          for s in arr {
+            suggestions.push({
+              id: str_or(s, "id", ""),
+              cycle: i64_or(s, "cycle", 1L),
+              title: str_or(s, "title", ""),
+              rationale: str_or(s, "rationale", ""),
+              expected_impact: str_or(s, "expected_impact", ""),
+              confidence_pct: i64_or(s, "confidence_pct", 0L),
+              status: str_or(s, "status", "proposed"),
+            })
+          }
+        }
+        None => ()
+      }
+      let solutions : Array[SolutionItem] = []
+      match doc.get_array("solutions") {
+        Some(arr) => {
+          for s in arr {
+            solutions.push({
+              id: str_or(s, "id", ""),
+              suggestion_id: str_or(s, "suggestion_id", ""),
+              cycle: i64_or(s, "cycle", 1L),
+              title: str_or(s, "title", ""),
+              summary: str_or(s, "summary", ""),
+              tradeoffs: str_or(s, "tradeoffs", ""),
+              verification_plan: str_or(s, "verification_plan", ""),
+              status: str_or(s, "status", "draft"),
+            })
+          }
+        }
+        None => ()
+      }
+      let runs : Array[BuildRunItem] = []
+      match doc.get_array("runs") {
+        Some(arr) => {
+          for r in arr {
+            runs.push({
+              id: str_or(r, "id", ""),
+              solution_id: str_or(r, "solution_id", ""),
+              cycle: i64_or(r, "cycle", 1L),
+              sandbox_driver: str_or(r, "sandbox_driver", "l4es"),
+              sandbox_name: str_or(r, "sandbox_name", ""),
+              branch: str_or(r, "branch", ""),
+              pr_url: opt_str(r, "pr_url"),
+              test_summary: str_or(r, "test_summary", ""),
+              status: str_or(r, "status", "running"),
+            })
+          }
+        }
+        None => ()
+      }
+      let reflections : Array[ReflectionItem] = []
+      match doc.get_array("reflections") {
+        Some(arr) => {
+          for r in arr {
+            reflections.push({
+              id: str_or(r, "id", ""),
+              build_run_id: str_or(r, "build_run_id", ""),
+              cycle: i64_or(r, "cycle", 1L),
+              merge_commit_sha: str_or(r, "merge_commit_sha", ""),
+              metric_before: i64_or(r, "metric_before", 0L),
+              metric_after: i64_or(r, "metric_after", 0L),
+              target_value: i64_or(r, "target_value", 0L),
+              verdict: verdict_from_wire(str_or(r, "verdict", "neutral")),
+              learning: str_or(r, "learning", ""),
+              next_action: str_or(r, "next_action", ""),
+            })
+          }
+        }
+        None => ()
+      }
+      Ok({
+        loop_item: loop_item,
+        signals: signals,
+        suggestions: suggestions,
+        solutions: solutions,
+        runs: runs,
+        reflections: reflections,
+      })
+    }
+  }
+}
+
+pub fn decode_error_message(raw : String, status : Int) -> String {
+  match json::parse(raw) {
+    Ok(doc) =>
+    match doc.get_str("message") {
+      Some(msg) => if msg == "" { "HTTP \{status}" } else { msg }
+      None => "HTTP \{status}"
+    }
+    Err(_) => if status == 0 { "Network unreachable" } else { "HTTP \{status}" }
   }
 }

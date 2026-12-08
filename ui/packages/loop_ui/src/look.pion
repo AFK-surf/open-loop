@@ -1,0 +1,696 @@
+// Open Loop UI component library: neutral monochrome palette, Inter typography
+// locked to 3 sizes (12 / 14 base / 20) with 400/500 weights only, strict spacing scale
+// (0, 2, 4, 8, 10, 12, 16, 20), restrained brand accent, and zero decorative dot clutter.
+
+import "headless"
+import "lg"
+import "loop_core"
+import "motion"
+import "paint"
+import "ui"
+import "view"
+
+// ── Typography scale: strictly 3 Linear-proportioned sizes (12 / 14 base / 16, weights 400 / 500 only) ──
+pub let t_sm : Double = 12.0
+pub let t_base : Double = 14.0
+pub let t_title : Double = 16.0
+
+// ── Strict spacing scale: 0, 2, 4, 8, 10, 12, 16, 20 (+ 24, 32 page gutters) ──
+pub let s0 : Double = 0.0
+pub let s2 : Double = 2.0
+pub let s4 : Double = 4.0
+pub let s8 : Double = 8.0
+pub let s10 : Double = 10.0
+pub let s12 : Double = 12.0
+pub let s16 : Double = 16.0
+pub let s20 : Double = 20.0
+pub let g24 : Double = 24.0
+pub let g32 : Double = 32.0
+
+// ── Radius tokens ──
+pub let r_sm : Double = 6.0
+pub let r_md : Double = 8.0
+pub let r_lg : Double = 10.0
+pub let r_xl : Double = 12.0
+
+pub let border_w : Double = 0.5
+
+pub let sidebar_w : Double = 256.0
+pub let inspector_w : Double = 248.0
+pub let header_h : Double = 48.0
+
+// ── Semantic Palette (monochrome neutral + restrained link accent) ──
+pub struct Palette {
+  pub dark : Bool
+  pub bg_primary : Int64
+  pub bg_secondary : Int64
+  pub bg_tertiary : Int64
+  pub bg_active : Int64
+  pub bg_hover : Int64
+  pub border_primary : Int64
+  pub border_strong : Int64
+  pub border_secondary : Int64
+  pub text_primary : Int64
+  pub text_secondary : Int64
+  pub text_tertiary : Int64
+  pub text_quaternary : Int64
+  pub cta_bg : Int64
+  pub cta_hover : Int64
+  pub cta_border : Int64
+  pub on_cta : Int64
+  pub brand_link : Int64
+  pub brand_soft : Int64
+  pub success : Int64
+  pub error : Int64
+  pub error_bg : Int64
+  pub error_border : Int64
+  pub bar_muted : Int64
+  pub shadow_xs : (Double, Double, Int64)
+  pub shadow_sm : (Double, Double, Int64)
+}
+
+pub fn palette_light() -> Palette {
+  Palette::{
+    dark: false,
+    bg_primary: 0xFFFFFFFFL,
+    bg_secondary: 0xFAFAFAFFL,
+    bg_tertiary: 0xF5F5F5FFL,
+    bg_active: 0xEFEFEFFFL,
+    bg_hover: 0xF5F5F5FFL,
+    border_primary: 0xDFE0E2FFL,
+    border_strong: 0xB6B8BBFFL,
+    border_secondary: 0xEFEFEFFFL,
+    text_primary: 0x1A1B1EFFL,
+    text_secondary: 0x4A4C50FFL,
+    text_tertiary: 0x5B5E63FFL,
+    text_quaternary: 0x676A70FFL,
+    cta_bg: 0x1A1B1EFFL,
+    cta_hover: 0x2E3036FFL,
+    cta_border: 0x1A1B1EFFL,
+    on_cta: 0xFFFFFFFFL,
+    brand_link: 0x1040F2FFL,
+    brand_soft: 0xEEF4FFFFL,
+    success: 0x079455FFL,
+    error: 0xD92D20FFL,
+    error_bg: 0xFEF3F2FFL,
+    error_border: 0xFECDCAFFL,
+    bar_muted: 0xDFE0E2FFL,
+    shadow_xs: (1.0, 1.0, 0x1018280DL),
+    shadow_sm: (1.5, 1.0, 0x10182814L),
+  }
+}
+
+pub fn palette_dark() -> Palette {
+  Palette::{
+    dark: true,
+    bg_primary: 0x18191BFFL,
+    bg_secondary: 0x0F0F10FFL,
+    bg_tertiary: 0x1F2023FFL,
+    bg_active: 0x27282BFFL,
+    bg_hover: 0x222326FFL,
+    border_primary: 0x343538FFL,
+    border_strong: 0x54565AFFL,
+    border_secondary: 0x27282BFFL,
+    text_primary: 0xF6F6F6FFL,
+    text_secondary: 0xD1D1D1FFL,
+    text_tertiary: 0xA4A5A9FFL,
+    text_quaternary: 0x8C8F96FFL,
+    cta_bg: 0xF6F6F6FFL,
+    cta_hover: 0xE2E2E4FFL,
+    cta_border: 0xF6F6F6FFL,
+    on_cta: 0x111213FFL,
+    brand_link: 0x619EFFFFL,
+    brand_soft: 0x1F235BFFL,
+    success: 0x47CD89FFL,
+    error: 0xF97066FFL,
+    error_bg: 0x2B1413FFL,
+    error_border: 0x7A271AFFL,
+    bar_muted: 0x343538FFL,
+    shadow_xs: (1.0, 1.0, 0x00000052L),
+    shadow_sm: (2.0, 1.0, 0x00000066L),
+  }
+}
+
+pub fn pal(app : App) -> Palette {
+  if app.dark.untracked() { palette_dark() } else { palette_light() }
+}
+
+pub fn press_feel(v : view::View) -> Unit {
+  let _ = motion::press_feel(v, hovers=false)
+}
+
+// ── Core Typography Primitive (Inter, 400/500 only, strictly 12 / 14 / 20) ──
+pub fn Words(
+  parent : view::View,
+  text~ : () -> String,
+  size~ : Double = t_base,
+  weight~ : Int = 400,
+  ink~ : () -> Int64,
+  tabular~ : Bool = false,
+  wrap~ : Bool = false,
+  shrinks~ : Bool = false,
+) -> view::View {
+  let w = if weight >= 500 { 500 } else { 400 }
+  let track = if size >= t_title { -0.015 } else { 0.0 }
+  parent.box(fn(v : view::View) -> Unit {
+    let look = view::WordsLook::of(
+      size,
+      weight=w,
+      wrap=wrap,
+      tracking=view::Spacing::Ems(track),
+      tabular=if tabular { Some(true) } else { None },
+    )
+    let _ = v.words(view::Live::By(text), look=look, one_line=!wrap)
+    let _ = v.ink(view::Live::By(ink))
+    if shrinks {
+      let _ = v.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+  })
+}
+
+pub fn SectionLabel(parent : view::View, app~ : App, text~ : String) -> Unit {
+  let _ = Words(parent, text=fn() { text }, size=t_sm, weight=500, ink=fn() { pal(app).text_quaternary })
+}
+
+// ── Structural 0.5px Hairline Dividers ──
+pub fn HLine(parent : view::View, app : App) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .height(view::Live::Is(Some(border_w)))
+    .shrink(view::Live::Is(0.0))
+    .ground(view::Live::By(fn() { pal(app).border_primary }))
+  })
+}
+
+pub fn VLine(parent : view::View, app : App) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .width(view::Live::Is(Some(border_w)))
+    .shrink(view::Live::Is(0.0))
+    .ground(view::Live::By(fn() { pal(app).border_primary }))
+  })
+}
+
+// ── Button Component (Primary / Secondary / Tertiary × Xs 28 / Sm 32) ──
+pub enum BtnSize {
+  Xs
+  Sm
+}
+
+pub enum BtnTone {
+  Primary
+  Secondary
+  Tertiary
+}
+
+pub fn DsButton(
+  parent : view::View,
+  app~ : App,
+  label~ : () -> String,
+  size~ : BtnSize = BtnSize::Sm,
+  tone~ : BtnTone = BtnTone::Secondary,
+  disabled~ : () -> Bool = fn() { false },
+  on_press~ : () -> Unit,
+) -> view::View {
+  let (h, font_sz, rad, px) = match size {
+    BtnSize::Xs => (28.0, t_sm, r_sm, s10)
+    BtnSize::Sm => (32.0, t_base, r_md, s12)
+  }
+  headless::button(
+    parent,
+    label,
+    fn(_v : view::View) -> Unit {
+      if !disabled() {
+        on_press()
+      }
+    },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(h)))
+      .padding(view::Live::Is((px, s0, px, s0)))
+      .gap(view::Live::Is(s4))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(rad))
+      .alpha(view::Live::By(fn() { if disabled() { 0.45 } else { 1.0 } }))
+      match tone {
+        BtnTone::Primary => {
+          let _ = v
+          .ground(view::Live::By(fn() {
+            let p = pal(app)
+            if !disabled() && (v.pressed() || v.pointed()) { p.cta_hover } else { p.cta_bg }
+          }))
+          .edge(view::Live::By(fn() { (border_w, pal(app).cta_border) }))
+          .shadow(view::Live::By(fn() {
+            if disabled() { (0.0, 0.0, 0L) } else { pal(app).shadow_xs }
+          }))
+        }
+        BtnTone::Secondary => {
+          let _ = v
+          .ground(view::Live::By(fn() {
+            let p = pal(app)
+            if !disabled() && (v.pressed() || v.pointed()) { p.bg_hover } else { p.bg_primary }
+          }))
+          .edge(view::Live::By(fn() {
+            let p = pal(app)
+            let c = if !disabled() && (v.pressed() || v.pointed()) { p.border_strong } else { p.border_primary }
+            (border_w, c)
+          }))
+          .shadow(view::Live::By(fn() {
+            if disabled() { (0.0, 0.0, 0L) } else { pal(app).shadow_xs }
+          }))
+        }
+        BtnTone::Tertiary => {
+          let _ = v.ground(view::Live::By(fn() {
+            let p = pal(app)
+            if !disabled() && (v.pressed() || v.pointed()) { p.bg_hover } else { 0L }
+          }))
+        }
+      }
+      let _ = Words(
+        v,
+        text=label,
+        size=font_sz,
+        weight=500,
+        ink=fn() {
+          let p = pal(app)
+          match tone {
+            BtnTone::Primary => p.on_cta
+            BtnTone::Secondary => p.text_primary
+            BtnTone::Tertiary => if v.pointed() { p.text_primary } else { p.text_tertiary }
+          }
+        },
+      )
+    },
+  )
+}
+
+pub fn DsIconButton(
+  parent : view::View,
+  app~ : App,
+  label~ : String,
+  icon~ : lg::IconKind,
+  size~ : Double = 32.0,
+  icon_size~ : Double = 15.0,
+  on_press~ : () -> Unit,
+) -> view::View {
+  headless::button(
+    parent,
+    fn() { label },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .width(view::Live::Is(Some(size)))
+      .height(view::Live::Is(Some(size)))
+      .shrink(view::Live::Is(0.0))
+      .center()
+      .radius(view::Live::Is(r_sm))
+      .ground(view::Live::By(fn() {
+        let p = pal(app)
+        if v.pressed() || v.pointed() { p.bg_active } else { 0L }
+      }))
+      <lg::Icon in={v} kind={icon} size={icon_size} color_by=>{
+        let p = pal(app)
+        if v.pointed() { p.text_primary } else { p.text_tertiary }
+      } />
+    },
+  )
+}
+
+// ── Input Component (32px, r=8, white ground, 0.5px border, Shadow::Xs, hover lift) ──
+pub fn DsField(
+  parent : view::View,
+  app : App,
+  fld : ui::Field,
+  placeholder~ : String = "",
+  label~ : String = "",
+  secret~ : Bool = false,
+) -> view::View {
+  parent.box(fn(box : view::View) -> Unit {
+    let _ = box
+    .row(view::Live::Is(true))
+    .height(view::Live::Is(Some(32.0)))
+    .padding(view::Live::Is((s10, s0, s10, s0)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .radius(view::Live::Is(r_md))
+    .ground(view::Live::By(fn() { pal(app).bg_primary }))
+    .edge(view::Live::By(fn() {
+      let p = pal(app)
+      (border_w, if box.pointed() { p.border_strong } else { p.border_primary })
+    }))
+    .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
+    let p = pal(app)
+    let inner = ui::field(
+      box,
+      fld,
+      placeholder=placeholder,
+      font_size=t_base,
+      min_lines=1,
+      max_lines=1,
+      color=p.text_primary,
+      placeholder_color=p.text_quaternary,
+      caret_color=p.brand_link,
+      secret=secret,
+      label=label,
+    )
+    let _ = inner.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  })
+}
+
+// ── Quiet Monochrome Navigation Row (zero colored dot spam) ──
+pub fn DsNavItem(
+  parent : view::View,
+  app : App,
+  label~ : () -> String,
+  on_press~ : () -> Unit,
+  title~ : () -> String,
+  metric~ : () -> String,
+  selected~ : () -> Bool,
+  tall~ : Bool = false,
+) -> view::View {
+  let row_h = if tall { 44.0 } else { 32.0 }
+  headless::button(
+    parent,
+    label,
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(row_h)))
+      .padding(view::Live::Is((s10, s0, s10, s0)))
+      .gap(view::Live::Is(s8))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .radius(view::Live::Is(r_md))
+      .ground(view::Live::By(fn() {
+        let p = pal(app)
+        if selected() {
+          p.bg_active
+        } else if v.pressed() || v.pointed() {
+          p.bg_hover
+        } else {
+          0L
+        }
+      }))
+      let _ = v.box(fn(tb : view::View) -> Unit {
+        let _ = tb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = Words(
+          tb,
+          text=title,
+          size=t_base,
+          weight=500,
+          ink=fn() {
+            let p = pal(app)
+            if selected() { p.text_primary } else { p.text_secondary }
+          },
+          shrinks=true,
+        )
+      })
+      let _ = Words(
+        v,
+        text=metric,
+        size=t_sm,
+        weight=400,
+        ink=fn() { pal(app).text_quaternary },
+        tabular=true,
+      )
+    },
+  )
+}
+
+// ── Monochrome Editorial Tab Item (crisp ink underline, zero brand color spam) ──
+pub fn DsTab(
+  parent : view::View,
+  app : App,
+  label~ : String,
+  count~ : Int,
+  selected~ : () -> Bool,
+  on_press~ : () -> Unit,
+  compact~ : Bool = false,
+) -> view::View {
+  let px = if compact { s4 } else { s8 }
+  let sz = if compact { t_sm } else { t_base }
+  headless::button(
+    parent,
+    fn() { label },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .height(view::Live::Is(Some(36.0)))
+      .padding(view::Live::Is((px, s0, px, s0)))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(r_sm))
+      .ground(view::Live::By(fn() {
+        if v.pressed() || v.pointed() { pal(app).bg_hover } else { 0L }
+      }))
+      let _ = v.box(fn(col : view::View) -> Unit {
+        let _ = col.fill()
+        let _ = col.box(fn(top : view::View) -> Unit {
+          let _ = top
+          .row(view::Live::Is(true))
+          .grow(view::Live::Is(1.0))
+          .gap(view::Live::Is(s4))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = Words(
+            top,
+            text=fn() { label },
+            size=sz,
+            weight=500,
+            ink=fn() {
+              let p = pal(app)
+              if selected() { p.text_primary } else { p.text_quaternary }
+            },
+          )
+          if !compact {
+            let _ = Words(
+              top,
+              text=fn() { "\{count}" },
+              size=t_sm,
+              weight=400,
+              ink=fn() { pal(app).text_quaternary },
+              tabular=true,
+            )
+          }
+        })
+        let _ = col.box(fn(bar : view::View) -> Unit {
+          let _ = bar
+          .height(view::Live::Is(Some(2.0)))
+          .shrink(view::Live::Is(0.0))
+          .ground(view::Live::By(fn() {
+            if selected() { pal(app).text_primary } else { 0L }
+          }))
+        })
+      })
+    },
+  )
+}
+
+pub fn DsLink(
+  parent : view::View,
+  app : App,
+  label : String,
+  on_press~ : () -> Unit,
+) -> view::View {
+  headless::button(
+    parent,
+    fn() { label },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .row(view::Live::Is(true))
+      .padding(view::Live::Is((s4, s2, s4, s2)))
+      .margin(view::Live::Is((-4.0, s0, s0, s0)))
+      .radius(view::Live::Is(r_sm))
+      .ground(view::Live::By(fn() {
+        if v.pressed() || v.pointed() { pal(app).brand_soft } else { 0L }
+      }))
+      let _ = Words(v, text=fn() { label }, size=t_base, weight=500, ink=fn() { pal(app).brand_link }, wrap=true)
+    },
+  )
+}
+
+// ── Quiet Key-Value Property Row (Gestalt alignment, zero badges) ──
+pub fn DsPropRow(
+  parent : view::View,
+  app : App,
+  label : String,
+  value : String,
+  positive~ : Bool = false,
+) -> Unit {
+  <ui::Row in={parent} height={28.0} gap={s8} align={.Middle} rigid>
+    <Words text=>{label} size={t_sm} ink=>{pal(app).text_quaternary} />
+    <ui::Spacer />
+    <Words
+      text=>{value}
+      size={t_base}
+      weight={500}
+      ink=>{
+        let p = pal(app)
+        if positive { p.success } else { p.text_primary }
+      }
+      tabular
+    />
+  </ui::Row>
+}
+
+// ── Monochrome 4-Stage Pipeline Progression (index numbers, zero colored dots) ──
+pub fn DsPipelineList(parent : view::View, app : App, active_step : Int, converged : Bool) -> Unit {
+  let labels = ["Signals", "Solutions", "Build PR", "Reflect"]
+  <ui::Col
+    in={parent}
+    gap={s2}
+    children={fn(col : view::View) -> Unit {
+      let mut i = 0
+      while i < 4 {
+        let idx = i
+        let lbl = labels[idx]
+        let is_done = converged || idx < active_step
+        let is_cur = !converged && idx == active_step
+        let num_str = if is_done { "✓" } else { "\{idx + 1}" }
+        <ui::Row
+          in={col}
+          height={28.0}
+          pad_x={s8}
+          gap={s10}
+          radius={r_sm}
+          align={.Middle}
+          bg_by=>{if is_cur { pal(app).bg_tertiary } else { 0L }}
+          rigid
+        >
+          <Words
+            text=>{num_str}
+            size={t_sm}
+            weight={500}
+            ink=>{
+              let p = pal(app)
+              if is_done { p.success } else if is_cur { p.text_primary } else { p.text_quaternary }
+            }
+            tabular
+          />
+          <Words
+            text=>{lbl}
+            size={t_base}
+            weight={if is_cur { 500 } else { 400 }}
+            ink=>{
+              let p = pal(app)
+              if is_cur { p.text_primary } else if is_done { p.text_secondary } else { p.text_quaternary }
+            }
+            shrinks
+          />
+        </ui::Row>
+        i = i + 1
+      }
+    }}
+  />
+}
+
+// ── Single-Node Vector Telemetry Chart (monochrome bars + single semantic target line) ──
+pub fn DsChart(
+  parent : view::View,
+  app~ : App,
+  detail~ : loop_core::LoopDetail,
+  height~ : Double = 60.0,
+) -> Unit {
+  let series = loop_core::metric_series(detail)
+  let target = detail.loop_item.target_value
+  let _ = parent.by_room(fn(v : view::View, room : view::Room) -> Unit {
+    let _ = v
+    .height(view::Live::Is(Some(height)))
+    .rects(view::Live::By(fn() {
+      let w = room.width()
+      let p = pal(app)
+      let out : Array[paint::Rect] = []
+      if w <= 2.0 {
+        return out
+      }
+      let mut lo = target
+      let mut hi = target
+      for pt in series {
+        if pt < lo { lo = pt }
+        if pt > hi { hi = pt }
+      }
+      let raw_span = if hi > lo { (hi - lo).to_double() } else { 1.0 }
+      let min_v = lo.to_double() - raw_span * 0.14
+      let max_v = hi.to_double() + raw_span * 0.14
+      let span = if max_v > min_v { max_v - min_v } else { 1.0 }
+      let usable = height - 4.0
+
+      out.push(paint::rect(0.0, height - 0.5, w, 0.5, color=p.border_primary))
+
+      let count = series.length()
+      if count > 0 {
+        let slot = w / count.to_double()
+        let gap = if slot > 12.0 { 8.0 } else { 4.0 }
+        let raw_bw = if slot > gap + 4.0 { slot - gap } else { 4.0 }
+        let bw = if raw_bw > 24.0 { 24.0 } else { raw_bw }
+        let mut idx = 0
+        while idx < count {
+          let pt = series[idx].to_double()
+          let norm = (pt - min_v) / span
+          let bh = if norm * usable < 4.0 { 4.0 } else { norm * usable }
+          let x = idx.to_double() * slot + (slot - bw) * 0.5
+          let y = height - 1.0 - bh
+          let is_last = idx == count - 1
+          let bar_color = if is_last { p.text_primary } else { p.bar_muted }
+          out.push(paint::rect(x, y, bw, bh, color=bar_color, corners=(3.0, 3.0, 0.0, 0.0)))
+          idx = idx + 1
+        }
+      }
+
+      // Dashed green target threshold line
+      let t_norm = (target.to_double() - min_v) / span
+      let t_y = height - 2.0 - t_norm * usable
+      let dash_w = 4.0
+      let dash_step = 8.0
+      let mut dx = 0.0
+      while dx < w {
+        let seg = if dx + dash_w > w { w - dx } else { dash_w }
+        out.push(paint::rect(dx, t_y, seg, 1.0, color=p.success))
+        dx = dx + dash_step
+      }
+      out
+    }))
+  })
+}
+
+// ── Inline Error Notice Component (concentric r=12 over pad=8/4 + r=6 Xs buttons) ──
+pub fn DsErrorBanner(parent : view::View, app : App) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    slot.show(
+      fn() { app.error_banner.get() != "" },
+      fn(v : view::View) -> Unit {
+        let card = <ui::Row
+          in={v}
+          pad_x={s12}
+          pad_y={s8}
+          gap={s10}
+          radius={r_xl}
+          align={.Middle}
+          bg_by=>{pal(app).error_bg}
+          children={fn(r : view::View) -> Unit {
+            let _ = r.says(view::Live::Is(Some(view::said(view::Role::Group, label="Error Notice"))))
+            let _ = r.box(fn(msg_col : view::View) -> Unit {
+              let _ = msg_col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = Words(
+                msg_col,
+                text=fn() { app.error_banner.get() },
+                size=t_base,
+                weight=400,
+                ink=fn() { pal(app).error },
+                wrap=true,
+              )
+            })
+            <DsButton in={r} app={app} label=>{"Retry"} size={.Xs} tone={.Secondary} on_press=>{app.refresh()} />
+            <DsButton in={r} app={app} label=>{"Dismiss"} size={.Xs} tone={.Tertiary} on_press=>{app.dismiss_error()} />
+          }}
+        />
+        let _ = card.edge(view::Live::By(fn() { (border_w, pal(app).error_border) }))
+      },
+    )
+  })
+}

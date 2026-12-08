@@ -1,0 +1,47 @@
+// Native GPU offscreen 3x screenshot harness using Invar packages/film.
+// Kept outside ui/pion.toml workspace members so headless Linux CI tests stay GTK-free.
+
+import "film"
+import "lg"
+import "loop_ui"
+import "view"
+
+fn render_desktop(path : String, dark : Bool, loop_id : String, tab : Int) -> Unit {
+  let app = loop_ui::mock_app()
+  app.dark.set(dark)
+  if loop_id != "" {
+    app.select_loop(loop_id)
+  }
+  app.stage_tab.set(tab)
+  let _ = film::picture(
+    fn(root : view::View) -> Unit { loop_ui::build_app(root, app) },
+    path=path,
+    w=1280.0,
+    h=820.0,
+    scale=3.0,
+    dark=dark,
+    theme=lg::ui_theme,
+  )
+}
+
+fn render_mobile(path : String, show_detail : Bool) -> Unit {
+  let app = loop_ui::mock_app()
+  app.show_detail.set(show_detail)
+  let _ = film::picture(
+    fn(root : view::View) -> Unit { loop_ui::build_app(root, app) },
+    path=path,
+    w=390.0,
+    h=844.0,
+    scale=3.0,
+    dark=false,
+    theme=lg::ui_theme,
+  )
+}
+
+pub fn main() -> Unit {
+  render_desktop("shots/desktop-light-3x.png", false, "", 0)
+  render_desktop("shots/desktop-dark-3x.png", true, "", 0)
+  render_desktop("shots/desktop-reflect-3x.png", false, "loop_demo_security", 3)
+  render_mobile("shots/mobile-list-3x.png", false)
+  render_mobile("shots/mobile-detail-3x.png", true)
+}
