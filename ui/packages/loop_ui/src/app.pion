@@ -1,0 +1,184 @@
+// Reactive control-plane application state and browser/inline API transport.
+
+import "hostapi"
+import "json"
+import "loop_core"
+import "signals"
+import "ui"
+
+pub enum ApiCmd {
+  FetchLoops
+  PauseLoop(String)
+  ResumeLoop(String)
+}
+
+pub enum ApiEvent {
+  LoopsLoaded(Array[loop_core::LoopItem])
+  RequestFailed(String)
+  SseRefresh
+}
+
+pub struct Transport {
+  pub next_id : signals::Ref[Int]
+  pub pending : Map[Int, (ApiEvent) -> Unit]
+  pub sse_emit : signals::Ref[Option[(ApiEvent) -> Unit]]
+}
+
+pub fn Transport::new() -> Transport {
+  Transport::{
+    next_id: signals::ref_new(1),
+    pending: Map::new(),
+    sse_emit: signals::ref_new(None),
+  }
+}
+
+pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+  self.sse_emit.v = Some(emit)
+  let id = self.next_id.v
+  self.next_id.v = id + 1
+  let (method, path) = match cmd {
+    ApiCmd::FetchLoops => ("GET", "/api/v1/loops")
+    ApiCmd::PauseLoop(loop_id) => ("POST", "/api/v1/loops/\{loop_id}/pause")
+    ApiCmd::ResumeLoop(loop_id) => ("POST", "/api/v1/loops/\{loop_id}/resume")
+  }
+  self.pending.set(id, emit)
+  let payload = "{\"id\":\{id},\"method\":\"\{method}\",\"path\":\"\{path}\"}"
+  hostapi::app_tell("open_loop.request", payload)
+}
+
+pub fn Transport::poll(self : Transport) -> Unit {
+  let raw = hostapi::app_said("open_loop.answers")
+  if raw == "" {
+    return
+  }
+  match json::parse(raw) {
+    Ok(doc) =>
+    match doc.as_array() {
+      Some(items) => {
+        for item in items {
+          match item.get("sse") {
+            Some(_) =>
+            match self.sse_emit.v {
+              Some(emit) => emit(ApiEvent::SseRefresh)
+              None => ()
+            }
+            None =>
+            match (item.get_i64("id"), item.get_i64("status"), item.get_str("body")) {
+              (Some(req_id64), Some(status64), Some(body)) => {
+                let req_id = req_id64.to_int()
+                let status = status64.to_int()
+                match self.pending.get(req_id) {
+                  Some(emit) => {
+                    self.pending.remove(req_id)
+                    if status >= 200 && status < 300 {
+                      match loop_core::decode_loops_response(body) {
+                        Ok(loops) => emit(ApiEvent::LoopsLoaded(loops))
+                        Err(_) => emit(ApiEvent::SseRefresh)
+                      }
+                    } else {
+                      emit(ApiEvent::RequestFailed("HTTP \{status}"))
+                    }
+                  }
+                  None => ()
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    Err(_) => ()
+  }
+}
+
+pub struct App {
+  pub worker : ui::Worker[ApiCmd, ApiEvent]
+  pub loops_data : signals::Ref[Array[loop_core::LoopItem]]
+  pub loops_rev : signals::Signal[Int]
+  pub selected_id : signals::Signal[String]
+  pub dark : signals::Signal[Bool]
+  pub status_line : signals::Signal[String]
+  pub live_mode : Bool
+}
+
+pub fn App::new(worker : ui::Worker[ApiCmd, ApiEvent], live_mode~ : Bool = true) -> App {
+  let seed = loop_core::showcase_loops()
+  let first_id = if seed.length() > 0 { seed[0].id } else { "" }
+  let app = App::{
+    worker: worker,
+    loops_data: signals::ref_new(seed),
+    loops_rev: signals::signal(1),
+    selected_id: signals::signal(first_id),
+    dark: signals::signal(false),
+    status_line: signals::signal("Ready · L4ES sandbox · Human PR gate active"),
+    live_mode: live_mode,
+  }
+  worker.bind(fn(ev : ApiEvent) -> Unit { app.on_event(ev) })
+  app
+}
+
+pub fn App::loop_ids(self : App) -> Array[String] {
+  let _ = self.loops_rev.get()
+  let out : Array[String] = []
+  for item in self.loops_data.v {
+    out.push(item.id)
+  }
+  out
+}
+
+pub fn App::find_loop(self : App, id : String) -> Option[loop_core::LoopItem] {
+  let _ = self.loops_rev.get()
+  for item in self.loops_data.v {
+    if item.id == id {
+      return Some(item)
+    }
+  }
+  None
+}
+
+pub fn App::start(self : App) -> Unit {
+  if self.live_mode {
+    hostapi::app_tell("open_loop.subscribe", "1")
+    self.refresh()
+  }
+}
+
+pub fn App::refresh(self : App) -> Unit {
+  self.status_line.set("Syncing loops…")
+  self.worker.send(ApiCmd::FetchLoops)
+}
+
+pub fn App::toggle_dark(self : App) -> Unit {
+  self.dark.set(!self.dark.untracked())
+}
+
+pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
+  match ev {
+    ApiEvent::LoopsLoaded(items) => {
+      if items.length() > 0 {
+        self.loops_data.v = items
+        self.loops_rev.set(self.loops_rev.untracked() + 1)
+        if self.selected_id.untracked() == "" {
+          self.selected_id.set(items[0].id)
+        }
+        self.status_line.set("\{items.length()} active loops · L4ES sandbox · No auto-merge")
+      } else {
+        self.status_line.set("No loops yet · Create via API or MCP (/mcp)")
+      }
+    }
+    ApiEvent::RequestFailed(msg) => self.status_line.set("Offline preview (\{msg})")
+    ApiEvent::SseRefresh => self.refresh()
+  }
+}
+
+pub fn mock_app() -> App {
+  let worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    match cmd {
+      ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(loop_core::showcase_loops()))
+      ApiCmd::PauseLoop(_) | ApiCmd::ResumeLoop(_) => emit(ApiEvent::LoopsLoaded(loop_core::showcase_loops()))
+    }
+  })
+  App::new(worker, live_mode=false)
+}

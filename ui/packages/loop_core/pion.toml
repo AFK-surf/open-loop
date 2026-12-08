@@ -1,0 +1,10 @@
+[package]
+name = "loop_core"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+json = { workspace = true }
+
+[no_io]
+enabled = true

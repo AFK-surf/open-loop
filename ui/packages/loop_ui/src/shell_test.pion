@@ -1,0 +1,29 @@
+import "lg"
+import "ui"
+import "view"
+
+fn tester(w : Double, h : Double) -> (ui::Tester, App) {
+  let app = mock_app()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=w, h=h, theme=lg::ui_theme)
+  t.frames(16)
+  (t, app)
+}
+
+test "control plane passes Apple UI gate in light and dark mode on desktop and mobile" {
+  let sizes : Array[(Double, Double)] = [(1440.0, 900.0), (390.0, 844.0)]
+  for size in sizes {
+    let (t, app) = tester(size.0, size.1)
+    lg::assert_apple_ui(t, label="open_loop_light")
+    app.toggle_dark()
+    t.frames(10)
+    lg::assert_apple_ui(t, label="open_loop_dark")
+    t.dispose()
+  }
+}
+
+test "chrome uses floating liquid glass only in the navigation bar" {
+  let (t, _) = tester(1440.0, 900.0)
+  debug_assert(lg::count_liquid_glass(t) >= 1, "expected floating nav glass pill")
+  debug_assert(lg::count_liquid_glass(t) <= 3, "no glass on content cards")
+  t.dispose()
+}

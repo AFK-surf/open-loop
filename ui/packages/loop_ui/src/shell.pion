@@ -1,0 +1,134 @@
+// Open Loop control plane shell: Apple dual-layer UI (solid paper surfaces + floating Liquid Glass top bar).
+// Uses packages/lg components exclusively; no hand-rolled glass primitives.
+
+import "lg"
+import "loop_core"
+import "signals"
+import "ui"
+import "view"
+
+pub fn build_app(root : view::View, app : App) -> Unit {
+  lg::provide_dark_by(root, fn() { Some(app.dark.get()) })
+  root.ground(fn() { lg::surface_in(root).grouped_bg })
+
+  <lg::PageShell
+    in={root}
+    title="Open Loop"
+    subtitle_by=>{app.status_line.get()}
+    grouped
+    trailing={fn(tr : view::View) -> Unit {
+      <ui::Row in={tr} gap={8.0} align={.Middle} rigid>
+        <lg::IconButton
+          icon={fn(iv : view::View, ink : () -> Int64) -> Unit {
+            <lg::Icon in={iv} kind={.Refresh} color_by={ink} />
+          }}
+          label="Refresh loops"
+          on_press=>{app.refresh()}
+        />
+        <lg::IconButton
+          icon={fn(iv : view::View, ink : () -> Int64) -> Unit {
+            <lg::Icon in={iv} kind={.Sun} color_by={ink} />
+          }}
+          label="Toggle appearance"
+          on_press=>{app.toggle_dark()}
+        />
+      </ui::Row>
+    }}
+  >
+    <ui::Col pad={16.0} gap={16.0}>
+      <lg::SurfaceCard pad={16.0} gap={8.0} label="Pipeline Overview">
+        <ui::Text
+          size={12.0}
+          weight={600}
+          color=>{lg::surface_in(root).ink_secondary}
+          text="CONTINUOUS IMPROVEMENT PIPELINE"
+        />
+        <ui::Text
+          size={15.0}
+          weight={600}
+          color=>{lg::surface_in(root).ink}
+          text="Signals → Suggestions → Solutions → Build (L4ES PR) → Reflect"
+        />
+        <ui::Text
+          size={13.0}
+          color=>{lg::surface_in(root).ink_secondary}
+          text="Every build runs in an isolated L4ES microVM and opens a GitHub pull request for human review. Pull requests are never auto-merged."
+        />
+      </lg::SurfaceCard>
+
+      <ui::Col gap={10.0}>
+        <ui::Text
+          size={13.0}
+          weight={600}
+          color=>{lg::surface_in(root).ink_secondary}
+          text="ACTIVE LOOPS"
+        />
+        <ui::Col gap={12.0}>
+          {fn(list_box : view::View) -> Unit {
+            list_box.each(
+              fn() { app.loop_ids() },
+              fn(id : String) { id },
+              fn(slot : view::View, id_sig : signals::Signal[String]) -> Unit {
+                build_loop_card(slot, root, app, id_sig)
+              },
+            )
+          }}
+        </ui::Col>
+      </ui::Col>
+    </ui::Col>
+  </lg::PageShell>
+}
+
+fn build_loop_card(
+  slot : view::View,
+  root : view::View,
+  app : App,
+  id_sig : signals::Signal[String],
+) -> Unit {
+  let id = id_sig.untracked()
+  match app.find_loop(id) {
+    None => ()
+    Some(item) => {
+      let pct = loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)
+      let stage_text = loop_core::stage_label(item.stage)
+      let ratio = pct.to_double() / 100.0
+      <lg::SurfaceCard in={slot} pad={16.0} gap={10.0} label={item.name}>
+        <ui::Row align={.Middle} gap={12.0} rigid>
+          <ui::Col gap={2.0}>
+            <ui::Text size={16.0} weight={600} color=>{lg::surface_in(root).ink} text={item.name} />
+            <ui::Text
+              size={12.5}
+              color=>{lg::surface_in(root).ink_secondary}
+              text="\{item.repo} · \{item.template} · sandbox: \{item.sandbox_driver} · cycle \{item.cycle}/\{item.max_cycles}"
+            />
+          </ui::Col>
+          <ui::Spacer />
+          <lg::Badge label={stage_text} tone={.Accent} dot />
+        </ui::Row>
+        <ui::Row align={.Middle} gap={12.0} rigid>
+          <ui::Text
+            size={13.0}
+            color=>{lg::surface_in(root).ink}
+            text="\{item.metric_name}: \{item.baseline_value} → \{item.current_value} (target \{item.target_value})"
+          />
+          <ui::Spacer />
+          <ui::Text size={13.0} weight={600} color=>{lg::surface_in(root).accent} text="\{pct}%" />
+        </ui::Row>
+        <lg::ProgressBar value={ratio} />
+        {fn(pr_slot : view::View) -> Unit {
+          match item.active_pr_url {
+            Some(pr_url) => {
+              <ui::Text
+                in={pr_slot}
+                size={12.5}
+                color=>{lg::surface_in(root).ink_secondary}
+                text="Awaiting human review: \{pr_url}"
+              />
+            }
+            None => ()
+          }
+        }}
+      </lg::SurfaceCard>
+    }
+  }
+}

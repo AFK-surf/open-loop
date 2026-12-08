@@ -1,0 +1,25 @@
+// Open Loop in the browser (wasm32 + WebGL2).
+
+import "host_web"
+import "lg"
+import "loop_ui"
+import "ui"
+import "view"
+
+fn main() -> Unit {
+  host_web::install()
+  let transport = loop_ui::Transport::new()
+  let worker = ui::Worker::inline(fn(cmd : loop_ui::ApiCmd, emit : (loop_ui::ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  let app = loop_ui::App::new(worker, live_mode=true)
+  ignore(ui::on_before_frame(fn() { transport.poll() }))
+  ui::run(
+    "Open Loop",
+    fn(root : view::View) {
+      loop_ui::build_app(root, app)
+      app.start()
+    },
+    theme=lg::ui_theme,
+  )
+}
