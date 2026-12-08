@@ -529,6 +529,15 @@ pub fn template_from_string(s: String) -> Result(LoopTemplate, String) {
   }
 }
 
+/// Single source of truth for whether a loop should run on its autonomous cadence timer.
+pub fn is_autonomous_active(loop: Loop) -> Bool {
+  case loop.cadence_ms > 0, loop.stage {
+    True, Paused | True, Converged | True, Exhausted -> False
+    True, _ -> True
+    False, _ -> False
+  }
+}
+
 /// Core state transition enforcing the hard safety invariants:
 ///   1. Building NEVER transitions directly to Reflecting or Converged (no auto-merge).
 ///   2. AwaitingPrReview enters Reflecting ONLY on explicit HumanMergedPr.

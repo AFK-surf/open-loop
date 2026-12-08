@@ -122,12 +122,13 @@ type State {
     self: Subject(Message),
     active_build: Option(ActiveBuild),
     tick_epoch: Int,
+    cadence_ms: Int,
   )
 }
 
 /// Entrypoint for `factory_supervisor.worker_child(worker.start_supervised)`.
 /// Reconciles any `Building` state left on disk from a prior crash and arms the
-/// autonomous cadence timer when `cadence_ms > 0`.
+/// autonomous cadence timer when `model.is_autonomous_active(loop)` is true.
 pub fn start_supervised(
   arg: #(String, RuntimeDeps),
 ) -> Result(actor.Started(Worker), actor.StartError) {
@@ -138,13 +139,20 @@ pub fn start_supervised(
       process.new_selector()
       |> process.select(self)
       |> process.select_monitors(RunnerDown)
-    arm_cadence_for_loop(self, loop_id, deps, 1)
+    let cadence_ms = case store.get_loop(deps.store, loop_id) {
+      Ok(loop) -> {
+        schedule_if_autonomous(self, loop, 1)
+        loop.cadence_ms
+      }
+      Error(_) -> 0
+    }
     actor.initialised(State(
       loop_id:,
       deps:,
       self:,
       active_build: None,
       tick_epoch: 1,
+      cadence_ms:,
     ))
     |> actor.selecting(selector)
     |> actor.returning(Worker(subject: self))
@@ -154,30 +162,17 @@ pub fn start_supervised(
   |> actor.start
 }
 
-fn arm_cadence_for_loop(
-  self: Subject(Message),
-  loop_id: String,
-  deps: RuntimeDeps,
-  epoch: Int,
-) -> Nil {
-  case store.get_loop(deps.store, loop_id) {
-    Ok(loop) -> schedule_if_autonomous(self, loop, epoch)
-    Error(_) -> Nil
-  }
-}
-
 fn schedule_if_autonomous(
   self: Subject(Message),
   loop: Loop,
   epoch: Int,
 ) -> Nil {
-  case loop.cadence_ms > 0, loop.stage {
-    True, Paused | True, Converged | True, Exhausted -> Nil
-    True, _ -> {
+  case model.is_autonomous_active(loop) {
+    True -> {
       let _ = process.send_after(self, loop.cadence_ms, Tick(epoch))
       Nil
     }
-    False, _ -> Nil
+    False -> Nil
   }
 }
 
@@ -291,6 +286,10 @@ pub fn pause(worker: Worker) -> Result(Loop, WorkerError) {
   process.call(worker.subject, 10_000, Pause(reply: _))
 }
 
+pub fn owner_pid(worker: Worker) -> Result(Pid, Nil) {
+  process.subject_owner(worker.subject)
+}
+
 pub fn resume(worker: Worker) -> Result(Loop, WorkerError) {
   process.call(worker.subject, 10_000, Resume(reply: _))
 }
@@ -337,15 +336,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       )
       actor.continue(state)
     }
-    Pause(reply) -> {
-      let next_epoch = state.tick_epoch + 1
+    Pause(reply) ->
       case state.active_build {
         None -> {
-          process.send(
-            reply,
-            do_simple_transition(state, PauseRequested, "loop.paused"),
-          )
-          actor.continue(State(..state, tick_epoch: next_epoch))
+          let res = do_simple_transition(state, PauseRequested, "loop.paused")
+          process.send(reply, res)
+          case res {
+            Ok(_) ->
+              actor.continue(State(..state, tick_epoch: state.tick_epoch + 1))
+            Error(_) -> actor.continue(state)
+          }
         }
         Some(ab) -> {
           // Cooperative cancellation: signal runner to terminate OS process and
@@ -354,20 +354,27 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           let updated =
             ActiveBuild(..ab, pause_waiters: [reply, ..ab.pause_waiters])
           actor.continue(
-            State(..state, active_build: Some(updated), tick_epoch: next_epoch),
+            State(
+              ..state,
+              active_build: Some(updated),
+              tick_epoch: state.tick_epoch + 1,
+            ),
           )
         }
       }
-    }
     Resume(reply) -> {
       let res = do_simple_transition(state, ResumeRequested, "loop.resumed")
-      let next_epoch = state.tick_epoch + 1
-      case res {
-        Ok(saved) -> schedule_if_autonomous(state.self, saved, next_epoch)
-        Error(_) -> Nil
-      }
       process.send(reply, res)
-      actor.continue(State(..state, tick_epoch: next_epoch))
+      case res {
+        Ok(saved) -> {
+          let next_epoch = state.tick_epoch + 1
+          schedule_if_autonomous(state.self, saved, next_epoch)
+          actor.continue(
+            State(..state, tick_epoch: next_epoch, cadence_ms: saved.cadence_ms),
+          )
+        }
+        Error(_) -> actor.continue(state)
+      }
     }
     Advance(reply) -> {
       let #(next_state, res) = do_advance(state)
@@ -402,27 +409,78 @@ fn on_tick(state: State, epoch: Int) -> State {
     True ->
       case state.active_build {
         Some(_) -> {
-          arm_cadence_for_loop(state.self, state.loop_id, state.deps, epoch)
+          case state.cadence_ms > 0 {
+            True -> {
+              let _ =
+                process.send_after(state.self, state.cadence_ms, Tick(epoch))
+              Nil
+            }
+            False -> Nil
+          }
           state
         }
-        None ->
-          case load_loop(state) {
-            Ok(loop) if loop.cadence_ms > 0 ->
-              case loop.stage {
-                Paused | Converged | Exhausted -> state
-                _ -> {
-                  let #(next_state, _res) = do_advance(state)
-                  arm_cadence_for_loop(
+        None -> {
+          let #(next_state, res) = do_advance(state)
+          case res {
+            Ok(outcome) -> {
+              schedule_if_autonomous(
+                next_state.self,
+                outcome.loop,
+                next_state.tick_epoch,
+              )
+              State(..next_state, cadence_ms: outcome.loop.cadence_ms)
+            }
+            Error(WorkerConflict(_)) -> {
+              // Transient conflict (e.g. awaiting first signal): re-arm fail-open if active.
+              case load_loop(next_state) {
+                Ok(loop) ->
+                  schedule_if_autonomous(
                     next_state.self,
-                    next_state.loop_id,
-                    next_state.deps,
+                    loop,
                     next_state.tick_epoch,
                   )
-                  next_state
-                }
+                Error(_) ->
+                  case next_state.cadence_ms > 0 {
+                    True -> {
+                      let _ =
+                        process.send_after(
+                          next_state.self,
+                          next_state.cadence_ms,
+                          Tick(next_state.tick_epoch),
+                        )
+                      Nil
+                    }
+                    False -> Nil
+                  }
               }
-            _ -> state
+              next_state
+            }
+            Error(WorkerNotFound(_)) -> next_state
+            Error(err) -> {
+              // Fail-open on transient IO/upstream errors so the 24/7 tick chain never dies silently.
+              logging.log(
+                logging.Warning,
+                "autonomous tick error for "
+                  <> next_state.loop_id
+                  <> ": "
+                  <> string.inspect(err),
+              )
+              case next_state.cadence_ms > 0 {
+                True -> {
+                  let _ =
+                    process.send_after(
+                      next_state.self,
+                      next_state.cadence_ms,
+                      Tick(next_state.tick_epoch),
+                    )
+                  Nil
+                }
+                False -> Nil
+              }
+              next_state
+            }
           }
+        }
       }
   }
 }
@@ -450,16 +508,16 @@ fn do_ingest_signal(
     store.put_signal(state.deps.store, signal)
     |> result.map_error(map_store_err),
   )
-  let updated = case metric_value, loop.stage {
-    Some(v), Reflecting ->
+  let updated = case metric_value, loop.stage, severity != "critical" {
+    Some(v), Reflecting, True ->
       Loop(
         ..loop,
         current_value: v,
         post_merge_metric: Some(v),
         updated_at_ms: now,
       )
-    Some(v), _ -> Loop(..loop, current_value: v, updated_at_ms: now)
-    None, _ -> Loop(..loop, updated_at_ms: now)
+    Some(v), _, True -> Loop(..loop, current_value: v, updated_at_ms: now)
+    _, _, _ -> Loop(..loop, updated_at_ms: now)
   }
   use saved_loop <- result.try(save_loop(state, updated))
   events.publish(

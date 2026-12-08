@@ -26,6 +26,7 @@ server_lane() {
     step bash "$ROOT/scripts/build-server-beamc.sh"
   fi
   step bash "$ROOT/scripts/smoke-beamc.sh"
+  step bash "$ROOT/scripts/e2e-live.sh"
 }
 
 ui_lane() {

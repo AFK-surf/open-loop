@@ -1089,10 +1089,9 @@ pub fn l4es_pause_mid_build_tears_down_zero_leaked_instances_test() {
 
 pub fn autonomous_cadence_and_post_merge_fresh_sample_gate_test() {
   let tmp_dir = "/tmp/open-loop-cadence-" <> random_hex(6)
-  let #(st, _deps, ctx) =
-    start_test_runtime(tmp_dir, None, vcs.dry_run_vcs_provider())
 
-  // Seed an autonomous loop with 40ms cadence and initial signal (ZERO manual advance calls!)
+  // Seed an autonomous loop BEFORE starting registry -> registry init automatically boots it!
+  let assert Ok(st0) = store.open(tmp_dir)
   let auto_loop =
     Loop(
       ..sample_loop(),
@@ -1101,10 +1100,10 @@ pub fn autonomous_cadence_and_post_merge_fresh_sample_gate_test() {
       cadence_ms: 40,
       sandbox: model.SandboxConfig(..model.default_sandbox(), driver: "local"),
     )
-  let assert Ok(_) = store.put_loop(st, auto_loop)
+  let assert Ok(_) = store.put_loop(st0, auto_loop)
   let assert Ok(_) =
     store.put_signal(
-      st,
+      st0,
       Signal(
         id: "sig_auto_0",
         loop_id: "loop_auto_1",
@@ -1116,9 +1115,27 @@ pub fn autonomous_cadence_and_post_merge_fresh_sample_gate_test() {
       ),
     )
 
-  // Boot autonomous loops via registry -> worker autonomously drives Observing -> AwaitingPrReview
-  registry.boot_autonomous_loops(ctx.registry, st)
-  let awaiting = wait_for_stage(st, "loop_auto_1", AwaitingPrReview, 80)
+  let #(st, _deps, ctx) =
+    start_test_runtime(tmp_dir, None, vcs.dry_run_vcs_provider())
+
+  // Calling Resume on an already-running autonomous loop returns 409 and MUST NOT break its tick chain!
+  assert app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/loop_auto_1/resume",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    ).status
+    == 409
+
+  // Kill the running worker directly -> registry MUST respawn it automatically via RespawnLoop!
+  let assert Ok(w0) = registry.worker_for(ctx.registry, "loop_auto_1")
+  let assert Ok(w0_pid) = worker.owner_pid(w0)
+  process.kill(w0_pid)
+
+  // ZERO manual advance calls -> respawned worker autonomously drives Observing -> AwaitingPrReview!
+  let awaiting = wait_for_stage(st, "loop_auto_1", AwaitingPrReview, 120)
   assert awaiting.stage == AwaitingPrReview
   let assert Ok([run]) = store.list_runs(st, "loop_auto_1")
 
@@ -1134,13 +1151,24 @@ pub fn autonomous_cadence_and_post_merge_fresh_sample_gate_test() {
     )
   assert mrg_resp.status == 200
 
-  // Wait 120ms (3 ticks) WITHOUT a fresh post-merge signal: MUST hold in Reflecting with 0 reflections
+  // A critical-severity signal MUST NOT satisfy the healthy post-merge metric gate
+  let _ =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/loop_auto_1/signals",
+        [#("content-type", "application/json")],
+        "{\"source\":\"probe\",\"summary\":\"500 error spike\",\"metric_value\":5,\"severity\":\"critical\"}",
+      ),
+      ctx,
+    )
+
+  // Wait 120ms (3 ticks) WITHOUT a healthy post-merge signal: MUST hold in Reflecting with 0 reflections
   process.sleep(120)
   let assert Ok(held) = store.get_loop(st, "loop_auto_1")
   assert held.stage == Reflecting
   let assert Ok([]) = store.list_reflections(st, "loop_auto_1")
 
-  // Ingest a fresh post-merge signal that does NOT reach target (350 > 200) on max_cycles=1
+  // Ingest a fresh healthy post-merge signal that does NOT reach target (350 > 200) on max_cycles=1
   // -> worker autonomously reflects and transitions to terminal Exhausted!
   let _ =
     app_http.handle_wisp(
