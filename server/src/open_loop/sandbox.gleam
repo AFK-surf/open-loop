@@ -246,7 +246,28 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
             <> "): "
             <> truncate(out, 240),
           )
-        Error(reason) -> Error("l4es create error: " <> reason)
+        Error(reason) -> {
+          // If cancelled mid-create, run best-effort uncancellable rm --force in case the VM was created.
+          case reason == "cancelled" {
+            True -> {
+              let _ =
+                run_exec_uncancellable(
+                  cfg.ssh_executable,
+                  l4es_ssh_args(cfg, front_door, [
+                    "rm",
+                    spec.sandbox_name,
+                    "--force",
+                  ]),
+                  "",
+                  [],
+                  30_000,
+                )
+              Nil
+            }
+            False -> Nil
+          }
+          Error("l4es create error: " <> reason)
+        }
       }
     },
     exec: fn(handle, remote_argv, env, timeout_ms) {

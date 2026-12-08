@@ -34,6 +34,8 @@ pub fn run(version: String) -> Bool {
       active_pr_url: None,
       active_pr_number: None,
       pending_merge_sha: None,
+      post_merge_metric: None,
+      cadence_ms: 0,
       probe_url: None,
       sandbox: model.default_sandbox(),
       created_at_ms: 1000,

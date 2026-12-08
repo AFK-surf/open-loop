@@ -19,12 +19,12 @@ Suggestions ──► Solutions (tradeoffs + file scope + verification plan)
 
 ## 2. Layered OTP Architecture (Unidirectional Dependencies)
 
-1. **Pure Domain (`server/src/open_loop/model.gleam`, mirrored in `ui/packages/loop_core/src/model.pion`)**
+1. **Pure Domain (`server/src/open_loop/model.gleam` — single source of truth; `ui/packages/loop_core` is strictly read-only projection)**
    - Zero I/O, pure state machine enforcing:
      - `Building` can NEVER transition directly to `Reflecting` or `Converged`.
-     - `AwaitingPrReview` enters `Reflecting` ONLY on verified `HumanMergedPr(commit_sha)`.
+     - `AwaitingPrReview` enters `Reflecting` ONLY on verified `HumanMergedPr(commit_sha)` and clears `post_merge_metric` so Reflect requires a fresh post-merge observation carrying a `metric_value` (HTTP 4xx/5xx probe responses emit `metric_value: null`).
      - `Pause` preserves `paused_from`; `HumanMergedPr` arriving while `Paused` in `AwaitingPrReview` is queued in `pending_merge_sha` and replayed on `Resume`.
-     - `MaxCyclesReached` transitions cleanly to `Paused(paused_from: Some(Observing))` and clears `pending_merge_sha` so resuming never re-reflects.
+     - `MaxCyclesReached` transitions to terminal `Exhausted` (cannot be bypassed via `Resume`).
      - Strict allowlists for `repo`, `base_branch`, `l4es_target`, `sandbox_driver`, `commit_sha`, and SSRF-safe public `probe_url`.
 
 2. **Minimal Port Boundaries**
@@ -51,8 +51,9 @@ Suggestions ──► Solutions (tradeoffs + file scope + verification plan)
    - `mist` (HTTP/SSE server)
    - Placing `registry` ahead of `factory_supervisor` in `RestForOne` guarantees that even a standalone `registry` restart terminates all old workers synchronously before restarting `registry` — eliminating dual-writer races. In addition, each worker self-heals `Building` on start if a prior worker crashed.
 
-4. **Async Cooperative-Cancel Build Ownership (`server/src/open_loop/worker.gleam`)**
+4. **Async Cooperative-Cancel Build & 24/7 Cadence Ownership (`server/src/open_loop/worker.gleam`)**
    - Each active loop is owned by one single-writer `worker` actor.
+   - When `cadence_ms > 0` (`cadence_seconds` in `loop.create`), the worker runs an epoch-guarded OTP `process.send_after` timer that autonomously probes metrics, advances stages (`Observing -> Suggesting -> Planning -> Building`), polls GitHub PR merge status in `AwaitingPrReview`, and reflects once a fresh post-merge signal carrying a `metric_value` arrives — cancelled on `Pause` and re-armed on `Resume` (and auto-started on server boot by `registry`).
    - `solution.approve` transitions `Planning -> Building`, persists a `running` `BuildRun`, spawns a worker-monitored build runner, and returns `202 Accepted` immediately.
    - `loop.pause` during `Building` sends a cooperative `open_loop_cancel` signal to the runner; `open_loop_exec_ffi` immediately terminates the OS child process (`SIGTERM -> 200ms -> SIGKILL`), skips `open_pr`, runs `provider.teardown` sequentially via `with_sandbox`, and only then replies to `Pause` (if `open_pr` had already completed before cancel took effect, the opened PR is tracked and paused in `AwaitingPrReview` so no PR is ever orphaned).
    - On `BuildFinished`, the worker re-reads fresh state from `store` before persisting `AwaitingPrReview` or `BuildFailed`.

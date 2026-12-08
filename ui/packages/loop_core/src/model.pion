@@ -13,6 +13,7 @@ pub enum LoopStage {
   AwaitingPrReview
   Reflecting
   Converged
+  Exhausted
   Paused
 }
 
@@ -49,6 +50,7 @@ pub fn stage_label(stage : LoopStage) -> String {
     LoopStage::AwaitingPrReview => "Awaiting PR Review"
     LoopStage::Reflecting => "Reflecting"
     LoopStage::Converged => "Converged"
+    LoopStage::Exhausted => "Exhausted"
     LoopStage::Paused => "Paused"
   }
 }
@@ -62,6 +64,7 @@ pub fn stage_from_wire(s : String) -> Option[LoopStage] {
     "awaiting_pr_review" => Some(LoopStage::AwaitingPrReview)
     "reflecting" => Some(LoopStage::Reflecting)
     "converged" => Some(LoopStage::Converged)
+    "exhausted" => Some(LoopStage::Exhausted)
     "paused" => Some(LoopStage::Paused)
     _ => None
   }
@@ -73,7 +76,7 @@ pub fn pipeline_step(stage : LoopStage) -> Int {
     LoopStage::Observing | LoopStage::Suggesting => 0
     LoopStage::Planning => 1
     LoopStage::Building | LoopStage::AwaitingPrReview => 2
-    LoopStage::Reflecting | LoopStage::Converged => 3
+    LoopStage::Reflecting | LoopStage::Converged | LoopStage::Exhausted => 3
     LoopStage::Paused => 0
   }
 }

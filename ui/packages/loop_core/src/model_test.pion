@@ -16,6 +16,11 @@ test "decode_loops_response parses server JSON and rejects unknown stage" {
     }
     Err(e) => debug_assert(false, e)
   }
+  let exhausted = "{\"loops\":[{\"id\":\"loop_e\",\"stage\":\"exhausted\",\"sandbox\":{\"driver\":\"l4es\"}}]}"
+  match decode_loops_response(exhausted) {
+    Ok(items) => debug_assert(items.length() == 1 && items[0].stage == LoopStage::Exhausted, "expected exhausted")
+    Err(e) => debug_assert(false, e)
+  }
   let bad = "{\"loops\":[{\"id\":\"loop_b\",\"stage\":\"bogus_stage\"}]}"
   match decode_loops_response(bad) {
     Err(_) => ()

@@ -21,7 +21,7 @@ import open_loop/llm.{type LlmProvider}
 import open_loop/model.{
   type BuildRun, type Loop, type Reflection, type Signal, type Solution,
   type Suggestion, AwaitingPrReview, BuildFailed, BuildRun, Building,
-  ContinueNextCycle, Converged, GoalConverged, HumanMergedPr, Loop,
+  ContinueNextCycle, Converged, Exhausted, GoalConverged, HumanMergedPr, Loop,
   MaxCyclesReached, Observing, PauseRequested, Paused, Planning,
   PrClosedWithoutMerge, PrOpened, Reflecting, Reflection, ResumeRequested,
   Signal, SignalsReady, Solution, SolutionApproved, Suggesting, Suggestion,
@@ -112,6 +112,7 @@ type Message {
   )
   BuildFinished(run_id: String, outcome: Result(BuildCompletion, String))
   RunnerDown(process.Down)
+  Tick(epoch: Int)
 }
 
 type State {
@@ -120,11 +121,14 @@ type State {
     deps: RuntimeDeps,
     self: Subject(Message),
     active_build: Option(ActiveBuild),
+    tick_epoch: Int,
+    cadence_ms: Int,
   )
 }
 
 /// Entrypoint for `factory_supervisor.worker_child(worker.start_supervised)`.
-/// Reconciles any `Building` state left on disk from a prior crash before accepting commands.
+/// Reconciles any `Building` state left on disk from a prior crash and arms the
+/// autonomous cadence timer when `model.is_autonomous_active(loop)` is true.
 pub fn start_supervised(
   arg: #(String, RuntimeDeps),
 ) -> Result(actor.Started(Worker), actor.StartError) {
@@ -135,13 +139,41 @@ pub fn start_supervised(
       process.new_selector()
       |> process.select(self)
       |> process.select_monitors(RunnerDown)
-    actor.initialised(State(loop_id:, deps:, self:, active_build: None))
+    let cadence_ms = case store.get_loop(deps.store, loop_id) {
+      Ok(loop) -> {
+        schedule_if_autonomous(self, loop, 1)
+        loop.cadence_ms
+      }
+      Error(_) -> 0
+    }
+    actor.initialised(State(
+      loop_id:,
+      deps:,
+      self:,
+      active_build: None,
+      tick_epoch: 1,
+      cadence_ms:,
+    ))
     |> actor.selecting(selector)
     |> actor.returning(Worker(subject: self))
     |> Ok
   })
   |> actor.on_message(handle)
   |> actor.start
+}
+
+fn schedule_if_autonomous(
+  self: Subject(Message),
+  loop: Loop,
+  epoch: Int,
+) -> Nil {
+  case model.is_autonomous_active(loop) {
+    True -> {
+      let _ = process.send_after(self, loop.cadence_ms, Tick(epoch))
+      Nil
+    }
+    False -> Nil
+  }
 }
 
 fn reconcile_loop_if_building(loop_id: String, deps: RuntimeDeps) -> Nil {
@@ -254,6 +286,10 @@ pub fn pause(worker: Worker) -> Result(Loop, WorkerError) {
   process.call(worker.subject, 10_000, Pause(reply: _))
 }
 
+pub fn owner_pid(worker: Worker) -> Result(Pid, Nil) {
+  process.subject_owner(worker.subject)
+}
+
 pub fn resume(worker: Worker) -> Result(Loop, WorkerError) {
   process.call(worker.subject, 10_000, Resume(reply: _))
 }
@@ -303,15 +339,18 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     Pause(reply) ->
       case state.active_build {
         None -> {
-          process.send(
-            reply,
-            do_simple_transition(state, PauseRequested, "loop.paused"),
-          )
-          actor.continue(state)
+          let res = do_simple_transition(state, PauseRequested, "loop.paused")
+          process.send(reply, res)
+          case res {
+            Ok(_) ->
+              actor.continue(State(..state, tick_epoch: state.tick_epoch + 1))
+            Error(_) -> actor.continue(state)
+          }
         }
         Some(ab) -> {
           // Cooperative cancellation: signal runner to terminate OS process and
           // run sequential sandbox teardown before replying to Pause waiters.
+          // tick_epoch is bumped in on_build_finished only once Pause persists.
           send_cancel(ab.runner_pid)
           let updated =
             ActiveBuild(..ab, pause_waiters: [reply, ..ab.pause_waiters])
@@ -319,11 +358,18 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         }
       }
     Resume(reply) -> {
-      process.send(
-        reply,
-        do_simple_transition(state, ResumeRequested, "loop.resumed"),
-      )
-      actor.continue(state)
+      let res = do_simple_transition(state, ResumeRequested, "loop.resumed")
+      process.send(reply, res)
+      case res {
+        Ok(saved) -> {
+          let next_epoch = state.tick_epoch + 1
+          schedule_if_autonomous(state.self, saved, next_epoch)
+          actor.continue(
+            State(..state, tick_epoch: next_epoch, cadence_ms: saved.cadence_ms),
+          )
+        }
+        Error(_) -> actor.continue(state)
+      }
     }
     Advance(reply) -> {
       let #(next_state, res) = do_advance(state)
@@ -348,6 +394,70 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     RunnerDown(process.ProcessDown(pid:, reason:, ..)) ->
       actor.continue(on_runner_down(state, pid, reason))
     RunnerDown(process.PortDown(..)) -> actor.continue(state)
+    Tick(epoch) -> actor.continue(on_tick(state, epoch))
+  }
+}
+
+fn rearm(state: State) -> Nil {
+  case state.cadence_ms > 0 {
+    True -> {
+      let _ =
+        process.send_after(state.self, state.cadence_ms, Tick(state.tick_epoch))
+      Nil
+    }
+    False -> Nil
+  }
+}
+
+fn on_tick(state: State, epoch: Int) -> State {
+  case epoch == state.tick_epoch {
+    False -> state
+    True ->
+      case state.active_build {
+        Some(_) -> {
+          rearm(state)
+          state
+        }
+        None -> {
+          let #(next_state, res) = do_advance(state)
+          case res {
+            Ok(outcome) -> {
+              schedule_if_autonomous(
+                next_state.self,
+                outcome.loop,
+                next_state.tick_epoch,
+              )
+              State(..next_state, cadence_ms: outcome.loop.cadence_ms)
+            }
+            Error(WorkerConflict(_)) -> {
+              // Transient conflict (e.g. awaiting first signal): re-arm fail-open if active.
+              case load_loop(next_state) {
+                Ok(loop) ->
+                  schedule_if_autonomous(
+                    next_state.self,
+                    loop,
+                    next_state.tick_epoch,
+                  )
+                Error(_) -> rearm(next_state)
+              }
+              next_state
+            }
+            Error(WorkerNotFound(_)) -> next_state
+            Error(err) -> {
+              // Fail-open on transient IO/upstream errors so the 24/7 tick chain never dies silently.
+              logging.log(
+                logging.Warning,
+                "autonomous tick error for "
+                  <> next_state.loop_id
+                  <> ": "
+                  <> string.inspect(err),
+              )
+              rearm(next_state)
+              next_state
+            }
+          }
+        }
+      }
   }
 }
 
@@ -374,9 +484,18 @@ fn do_ingest_signal(
     store.put_signal(state.deps.store, signal)
     |> result.map_error(map_store_err),
   )
-  let updated = case metric_value {
-    Some(v) -> Loop(..loop, current_value: v, updated_at_ms: now)
-    None -> Loop(..loop, updated_at_ms: now)
+  // Any signal carrying a numeric metric_value (including critical regression alerts)
+  // is a valid observation; invalid probe responses (e.g. HTTP 4xx/5xx) omit metric_value.
+  let updated = case metric_value, loop.stage {
+    Some(v), Reflecting ->
+      Loop(
+        ..loop,
+        current_value: v,
+        post_merge_metric: Some(v),
+        updated_at_ms: now,
+      )
+    Some(v), _ -> Loop(..loop, current_value: v, updated_at_ms: now)
+    None, _ -> Loop(..loop, updated_at_ms: now)
   }
   use saved_loop <- result.try(save_loop(state, updated))
   events.publish(
@@ -432,6 +551,17 @@ fn do_advance(state: State) -> #(State, Result(AdvanceOutcome, WorkerError)) {
           Ok(AdvanceOutcome(
             loop:,
             action: "already_converged",
+            suggestion: None,
+            solution: None,
+            run: None,
+            reflection: None,
+          )),
+        )
+        Exhausted -> #(
+          state,
+          Ok(AdvanceOutcome(
+            loop:,
+            action: "budget_exhausted",
             suggestion: None,
             solution: None,
             run: None,
@@ -845,7 +975,7 @@ fn on_build_finished(
       let cleared = State(..state, active_build: None)
       let finished = now_ms()
       case ab.pause_waiters, load_loop(state) {
-        [], Ok(Loop(stage: Building, ..) as fresh_loop) ->
+        [], Ok(Loop(stage: Building, ..) as fresh_loop) -> {
           case outcome {
             Ok(comp) -> {
               let _ =
@@ -855,6 +985,8 @@ fn on_build_finished(
             Error(reason) ->
               record_build_failure(state, fresh_loop, ab.run, reason, finished)
           }
+          cleared
+        }
         waiters, Ok(Loop(stage: Building, ..) as fresh_loop) -> {
           let pause_res = case outcome {
             // If open_pr already completed before cancel took effect, keep tracking the PR
@@ -906,6 +1038,10 @@ fn on_build_finished(
             }
           }
           list.each(waiters, fn(w) { process.send(w, pause_res) })
+          case pause_res {
+            Ok(_) -> State(..cleared, tick_epoch: cleared.tick_epoch + 1)
+            Error(_) -> cleared
+          }
         }
         waiters, other -> {
           let err = case other {
@@ -917,9 +1053,9 @@ fn on_build_finished(
               ))
           }
           list.each(waiters, fn(w) { process.send(w, err) })
+          cleared
         }
       }
-      cleared
     }
     _ -> state
   }
@@ -1216,73 +1352,88 @@ fn step_reflect(
 ) -> Result(AdvanceOutcome, WorkerError) {
   let now = now_ms()
   let loop1 = maybe_probe(state, loop, now)
-  use runs <- result.try(
-    store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
-  )
-  let cycle_run =
-    runs |> list.filter(fn(r) { r.cycle == loop1.cycle }) |> list.last
-  let #(build_run_id, before) = case cycle_run {
-    Ok(r) -> #(r.id, r.metric_before)
-    Error(_) -> #("run_unknown", loop1.baseline_value)
-  }
-  let after = loop1.current_value
-  let verdict = model.evaluate_verdict(before, after, loop1.target_value)
-  use draft <- result.try(
-    state.deps.llm.summarize_reflection(loop1, verdict, before, after)
-    |> result.map_error(WorkerInternal),
-  )
-  let reached =
-    model.goal_reached(loop1.baseline_value, after, loop1.target_value)
-  let #(ev, action) = case reached {
-    True -> #(GoalConverged, "goal_converged")
-    False ->
-      case loop1.cycle >= loop1.max_cycles {
-        True -> #(MaxCyclesReached, "max_cycles_reached_paused")
-        False -> #(ContinueNextCycle, "next_cycle_started")
+  case loop1.post_merge_metric {
+    None ->
+      Ok(AdvanceOutcome(
+        loop: loop1,
+        action: "awaiting_post_merge_signal",
+        suggestion: None,
+        solution: None,
+        run: None,
+        reflection: None,
+      ))
+    Some(after) -> {
+      use runs <- result.try(
+        store.list_runs(state.deps.store, state.loop_id)
+        |> result.map_error(map_store_err),
+      )
+      let cycle_run =
+        runs |> list.filter(fn(r) { r.cycle == loop1.cycle }) |> list.last
+      let #(build_run_id, before) = case cycle_run {
+        Ok(r) -> #(r.id, r.metric_before)
+        Error(_) -> #("run_unknown", loop1.baseline_value)
       }
+      let verdict = model.evaluate_verdict(before, after, loop1.target_value)
+      use draft <- result.try(
+        state.deps.llm.summarize_reflection(loop1, verdict, before, after)
+        |> result.map_error(WorkerInternal),
+      )
+      let reached =
+        model.goal_reached(loop1.baseline_value, after, loop1.target_value)
+      let #(ev, action) = case reached {
+        True -> #(GoalConverged, "goal_converged")
+        False ->
+          case loop1.cycle >= loop1.max_cycles {
+            True -> #(MaxCyclesReached, "max_cycles_exhausted")
+            False -> #(ContinueNextCycle, "next_cycle_started")
+          }
+      }
+      // Validate transition before persisting reflection so failed transitions never create duplicates.
+      use next_loop <- result.try(
+        model.transition(loop1, ev, now) |> result.map_error(WorkerConflict),
+      )
+      let reflection =
+        Reflection(
+          id: "ref_" <> int.to_string(now) <> "_" <> random_hex(4),
+          loop_id: state.loop_id,
+          build_run_id:,
+          cycle: loop1.cycle,
+          merge_commit_sha: option.unwrap(
+            loop1.pending_merge_sha,
+            "human_merged",
+          ),
+          metric_before: before,
+          metric_after: after,
+          target_value: loop1.target_value,
+          verdict:,
+          learning: draft.learning,
+          next_action: draft.next_action,
+          created_at_ms: now,
+        )
+      use saved_ref <- result.try(
+        store.put_reflection(state.deps.store, reflection)
+        |> result.map_error(map_store_err),
+      )
+      use saved_loop <- result.try(save_loop(state, next_loop))
+      events.publish(
+        state.deps.hub,
+        Event(
+          kind: "reflection.created",
+          loop_id: state.loop_id,
+          payload: model.reflection_to_json(saved_ref),
+          at_ms: now,
+        ),
+      )
+      Ok(AdvanceOutcome(
+        loop: saved_loop,
+        action:,
+        suggestion: None,
+        solution: None,
+        run: None,
+        reflection: Some(saved_ref),
+      ))
+    }
   }
-  // Validate transition before persisting reflection so failed transitions never create duplicates.
-  use next_loop <- result.try(
-    model.transition(loop1, ev, now) |> result.map_error(WorkerConflict),
-  )
-  let reflection =
-    Reflection(
-      id: "ref_" <> int.to_string(now) <> "_" <> random_hex(4),
-      loop_id: state.loop_id,
-      build_run_id:,
-      cycle: loop1.cycle,
-      merge_commit_sha: option.unwrap(loop1.pending_merge_sha, "human_merged"),
-      metric_before: before,
-      metric_after: after,
-      target_value: loop1.target_value,
-      verdict:,
-      learning: draft.learning,
-      next_action: draft.next_action,
-      created_at_ms: now,
-    )
-  use saved_ref <- result.try(
-    store.put_reflection(state.deps.store, reflection)
-    |> result.map_error(map_store_err),
-  )
-  use saved_loop <- result.try(save_loop(state, next_loop))
-  events.publish(
-    state.deps.hub,
-    Event(
-      kind: "reflection.created",
-      loop_id: state.loop_id,
-      payload: model.reflection_to_json(saved_ref),
-      at_ms: now,
-    ),
-  )
-  Ok(AdvanceOutcome(
-    loop: saved_loop,
-    action:,
-    suggestion: None,
-    solution: None,
-    run: None,
-    reflection: Some(saved_ref),
-  ))
 }
 
 fn maybe_probe(state: State, loop: Loop, now: Int) -> Loop {
@@ -1317,11 +1468,18 @@ fn maybe_probe(state: State, loop: Loop, now: Int) -> Loop {
               created_at_ms: now,
             )
           let _ = store.put_signal(state.deps.store, sig)
-          // Never update current_value with latency from a fast 4xx/5xx error response.
-          case is_healthy {
-            True ->
+          // Never update current_value or post_merge_metric with latency from a fast 4xx/5xx error response.
+          case is_healthy, loop.stage {
+            True, Reflecting ->
+              Loop(
+                ..loop,
+                current_value: m.latency_ms,
+                post_merge_metric: Some(m.latency_ms),
+                updated_at_ms: now,
+              )
+            True, _ ->
               Loop(..loop, current_value: m.latency_ms, updated_at_ms: now)
-            False -> Loop(..loop, updated_at_ms: now)
+            False, _ -> Loop(..loop, updated_at_ms: now)
           }
         }
         Error(_) -> loop
