@@ -446,7 +446,7 @@ pub fn DsCodeChip(parent : view::View, app : App, text : String, size~ : Double 
   })
 }
 
-// ── Quiet External PR Action Button (never wraps raw 50-char URL strings) ──
+// ── Quiet External PR Action Button (44pt mobile touch target wrapping sleek 32pt pill) ──
 pub fn DsExternalLink(
   parent : view::View,
   app : App,
@@ -455,7 +455,8 @@ pub fn DsExternalLink(
   mobile~ : Bool = false,
   on_press~ : () -> Unit,
 ) -> view::View {
-  let h = if mobile { 32.0 } else { 26.0 }
+  let hit_h = if mobile { 44.0 } else { 26.0 }
+  let pill_h = if mobile { 32.0 } else { 26.0 }
   headless::button(
     parent,
     fn() { label },
@@ -464,30 +465,37 @@ pub fn DsExternalLink(
       press_feel(v)
       let _ = v
       .row(view::Live::Is(true))
-      .height(view::Live::Is(Some(h)))
-      .padding(view::Live::Is((s8, s0, s8, s0)))
-      .gap(view::Live::Is(s4))
+      .height(view::Live::Is(Some(hit_h)))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .shrink(view::Live::Is(0.0))
-      .radius(view::Live::Is(r_sm))
-      .ground(view::Live::By(fn() {
-        let p = pal(app)
-        if v.pressed() || v.pointed() { p.bg_hover } else { p.bg_secondary }
-      }))
-      .edge(view::Live::By(fn() {
-        let p = pal(app)
-        (border_w, if v.pressed() || v.pointed() { p.border_strong } else { p.border_primary })
-      }))
-      let _ = Words(
-        v,
-        text=fn() { label },
-        size=size,
-        weight=500,
-        ink=fn() {
+      let _ = v.box(fn(pill : view::View) -> Unit {
+        let _ = pill
+        .row(view::Live::Is(true))
+        .height(view::Live::Is(Some(pill_h)))
+        .padding(view::Live::Is((s8, s0, s8, s0)))
+        .gap(view::Live::Is(s4))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(r_sm))
+        .ground(view::Live::By(fn() {
           let p = pal(app)
-          if v.pointed() { p.text_primary } else { p.text_secondary }
-        },
-      )
+          if v.pressed() || v.pointed() { p.bg_hover } else { p.bg_secondary }
+        }))
+        .edge(view::Live::By(fn() {
+          let p = pal(app)
+          (border_w, if v.pressed() || v.pointed() { p.border_strong } else { p.border_primary })
+        }))
+        let _ = Words(
+          pill,
+          text=fn() { label },
+          size=size,
+          weight=500,
+          ink=fn() {
+            let p = pal(app)
+            if v.pointed() { p.text_primary } else { p.text_secondary }
+          },
+        )
+      })
     },
   )
 }

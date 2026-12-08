@@ -22,10 +22,12 @@ pub fn build_app(root : view::View, app : App) -> Unit {
     let _ = host.fill()
     host.pick(
       fn() {
-        let wide = room.width() >= 820.0
+        let w = room.width()
         let dark = app.dark.get()
-        if wide {
+        if w >= 1030.0 {
           if dark { 3 } else { 1 }
+        } else if w >= 820.0 {
+          if dark { 7 } else { 6 }
         } else if app.show_detail.get() {
           if dark { 5 } else { 4 }
         } else {
@@ -40,7 +42,9 @@ pub fn build_app(root : view::View, app : App) -> Unit {
           if h > 0.0 { Some(h) } else { room.height() }
         }))
         if mode == 1 || mode == 3 {
-          build_desktop_shell(v, app)
+          build_desktop_shell(v, app, true)
+        } else if mode == 6 || mode == 7 {
+          build_desktop_shell(v, app, false)
         } else if mode == 4 || mode == 5 {
           build_mobile_native_detail(v, app)
         } else {
@@ -96,12 +100,12 @@ fn theme_toggle_icon(app : App) -> lg::IconKind {
 // ══════════════════════════════════════════════════════════════════════════════
 // DESKTOP 3-PANE WORKSPACE (>= 820px)
 // ══════════════════════════════════════════════════════════════════════════════
-fn build_desktop_shell(parent : view::View, app : App) -> Unit {
+fn build_desktop_shell(parent : view::View, app : App, show_rail : Bool) -> Unit {
   <ui::Row
     in={parent}
     fill
     children={fn(row : view::View) -> Unit {
-      // Left Navigation Sidebar (244px on bg_secondary)
+      // Left Navigation Sidebar (256px on bg_secondary)
       let _ = row.box(fn(s : view::View) -> Unit {
         let _ = s
         .width(view::Live::Is(Some(sidebar_w)))
@@ -125,7 +129,7 @@ fn build_desktop_shell(parent : view::View, app : App) -> Unit {
           .ground(view::Live::By(fn() { pal(app).bg_primary }))
           .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
           .shadow(view::Live::By(fn() { pal(app).shadow_sm }))
-          build_desktop_detail_sheet(sh, app)
+          build_desktop_detail_sheet(sh, app, show_rail)
         })
       })
     }}
@@ -273,7 +277,7 @@ fn build_desktop_nav_row(slot : view::View, app : App, id_sig : signals::Signal[
   )
 }
 
-fn build_desktop_detail_sheet(sheet : view::View, app : App) -> Unit {
+fn build_desktop_detail_sheet(sheet : view::View, app : App, show_rail : Bool) -> Unit {
   <ui::Col
     in={sheet}
     fill
@@ -369,7 +373,7 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App) -> Unit {
               />
             } else {
               match app.current_detail_untracked() {
-                Some(detail) => build_desktop_two_col(v, app, detail)
+                Some(detail) => build_desktop_two_col(v, app, detail, show_rail)
                 None => ()
               }
             }
@@ -381,23 +385,23 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App) -> Unit {
   />
 }
 
-fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
+fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::LoopDetail, show_rail : Bool) -> Unit {
   <ui::Row
     in={parent}
     fill
     children={fn(row : view::View) -> Unit {
-      // Main Centered Editorial Canvas (fixed min(avail, 720px) width — zero horizontal shift across tabs/loops)
+      // Main Centered Editorial Canvas (fixed min(avail, 720px) width — zero horizontal shift)
       let _ = row.box(fn(main_wrap : view::View) -> Unit {
         let _ = main_wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = ui::scroll_box(main_wrap, fn(sc : view::View) -> Unit {
-          let _ = sc.by_room(fn(rv : view::View, room : view::Room) -> Unit {
+          let _ = sc.by_room(fn(rv : view::View, sroom : view::Room) -> Unit {
             let _ = rv
             .padding(view::Live::Is((g32, g24, g32, g24)))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             let canvas = rv.box(fn(c : view::View) -> Unit {
               let _ = c
               .width(view::Live::By(fn() {
-                let avail = room.width() - 64.0
+                let avail = sroom.width() - 64.0
                 if avail > canvas_max_w {
                   Some(canvas_max_w)
                 } else if avail > 0.0 {
@@ -408,6 +412,10 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
               }))
               .gap(view::Live::Is(g24))
               build_desktop_canvas(c, app, detail)
+              if !show_rail {
+                HLine(c, app)
+                build_inspector_rail(c, app, detail, inline=true)
+              }
               <ui::Box in={c} height={g24} rigid />
             })
             let _ = canvas
@@ -415,15 +423,16 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
         })
       })
 
-      VLine(row, app)
-
-      // Right Canonical Properties & Pipeline Rail (240px)
-      let _ = row.box(fn(rail_wrap : view::View) -> Unit {
-        let _ = rail_wrap.width(view::Live::Is(Some(inspector_w))).shrink(view::Live::Is(0.0))
-        let _ = ui::scroll_box(rail_wrap, fn(sc : view::View) -> Unit {
-          build_inspector_rail(sc, app, detail)
+      if show_rail {
+        VLine(row, app)
+        // Right Canonical Properties & Pipeline Rail (240px on >= 1030px windows)
+        let _ = row.box(fn(rail_wrap : view::View) -> Unit {
+          let _ = rail_wrap.width(view::Live::Is(Some(inspector_w))).shrink(view::Live::Is(0.0))
+          let _ = ui::scroll_box(rail_wrap, fn(sc : view::View) -> Unit {
+            build_inspector_rail(sc, app, detail)
+          })
         })
-      })
+      }
     }}
   />
 }
@@ -526,15 +535,21 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
   />
 }
 
-fn build_inspector_rail(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
+fn build_inspector_rail(
+  parent : view::View,
+  app : App,
+  detail : loop_core::LoopDetail,
+  inline~ : Bool = false,
+) -> Unit {
   let item = detail.loop_item
   let step = loop_core::pipeline_step(item.stage)
   let converged = item.stage == loop_core::LoopStage::Converged
   let sandbox_lbl = if item.sandbox_driver == "l4es" { "L4ES microVM" } else { "Local isolated" }
+  let pad = if inline { s0 } else { s20 }
   <ui::Col
     in={parent}
-    pad_x={s20}
-    pad_y={s20}
+    pad_x={pad}
+    pad_y={pad}
     gap={s16}
     children={fn(col : view::View) -> Unit {
       <ui::Col
@@ -907,6 +922,10 @@ fn build_human_gate_card(
     Some(n) => if mobile { "Open PR #\{n} ↗" } else { "Open on GitHub ↗" }
     None => "Open PR ↗"
   }
+  let has_http_pr = match run.pr_url {
+    Some(u) if u != "" && loop_core::is_http_url(u) => true
+    _ => false
+  }
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
   let rad = if mobile { r_mobile_group } else { r_md }
@@ -952,8 +971,10 @@ fn build_human_gate_card(
           rigid
           children={fn(br : view::View) -> Unit {
             DsCodeChip(br, app, run.branch, size=sub_sz)
-            <ui::Spacer in={br} />
-            <Words in={br} text=>{"Awaiting review"} size={sub_sz} weight={500} ink=>{pal(app).text_tertiary} />
+            if has_http_pr {
+              <ui::Spacer in={br} />
+              <Words in={br} text=>{"Awaiting review"} size={sub_sz} weight={500} ink=>{pal(app).text_tertiary} />
+            }
           }}
         />
       }
