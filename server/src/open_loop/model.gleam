@@ -7,6 +7,7 @@ import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import gleam/uri
 
 pub type LoopStage {
   Observing
@@ -283,10 +284,11 @@ pub fn validate_repo(raw: String) -> Result(String, String) {
   }
 }
 
-/// Parse and bind a reported PR URL (and optional PR number) to `repo`:
-/// - `dry-run://<repo>/...` -> explicit dry-run PR (`dry_run = True`, host = `"dry-run"`).
-/// - `https://<host>/<owner>/<name>/pull/<num>` -> verifies `<owner>/<name>` matches `repo`,
-///   extracts `<num>` and lowercase `<host>` (without port), and rejects mismatched explicit `pr_number`.
+/// Parse and bind a reported PR URL (and optional PR number) to `repo` using `gleam/uri`:
+/// - `dry-run://<repo>/...` -> explicit dry-run PR (`dry_run = True`, origin = `"dry-run"`).
+/// - `https://<host>[:port]/<owner>/<name>/pull/<num>` -> rejects userinfo, verifies `<owner>/<name>`
+///   matches `repo`, extracts `<num>` and normalized origin (`scheme://host[:port]`), rejects mismatched
+///   explicit `pr_number`, and returns a canonical display URL built from the validated origin, `repo`, and `<num>`.
 pub fn parse_pr_ref(
   repo: String,
   raw_url: String,
@@ -307,72 +309,84 @@ pub fn parse_pr_ref(
       }
     }
     False ->
-      case
-        string.starts_with(trimmed, "https://")
-        || string.starts_with(trimmed, "http://")
-      {
-        False ->
-          Error("pr_url must start with https://, http://, or dry-run://")
-        True -> {
-          let without_scheme = case string.split_once(trimmed, "://") {
-            Ok(#(_, r)) -> r
-            Error(_) -> ""
-          }
-          let clean = case string.split_once(without_scheme, "?") {
-            Ok(#(p, _)) -> p
-            Error(_) -> without_scheme
-          }
-          let clean2 = case string.split_once(clean, "#") {
-            Ok(#(p, _)) -> p
-            Error(_) -> clean
-          }
-          let parts =
-            string.split(clean2, "/")
-            |> list.filter(fn(s) { s != "" })
-          case parts {
-            [raw_host, owner, name, "pull", num_str, ..] -> {
-              let host_lc = string.lowercase(raw_host)
-              let url_host = case string.split_once(host_lc, ":") {
-                Ok(#(h, _)) -> h
-                Error(_) -> host_lc
-              }
-              let url_repo = owner <> "/" <> name
-              case string.lowercase(url_repo) == string.lowercase(repo) {
-                False ->
-                  Error(
-                    "pr_url repository ("
-                    <> url_repo
-                    <> ") does not match loop repo ("
-                    <> repo
-                    <> ")",
-                  )
-                True ->
-                  case int.parse(num_str) {
-                    Ok(parsed_num) if parsed_num > 0 ->
-                      case pr_number_opt {
-                        Some(explicit) if explicit != parsed_num ->
-                          Error(
-                            "pr_number ("
-                            <> int.to_string(explicit)
-                            <> ") does not match pr_url (#"
-                            <> int.to_string(parsed_num)
-                            <> ")",
-                          )
-                        _ -> Ok(#(trimmed, Some(parsed_num), False, url_host))
-                      }
-                    _ ->
-                      Error(
-                        "pr_url must end with a positive pull request number",
-                      )
+      case uri.parse(trimmed) {
+        Error(_) -> Error("pr_url is not a valid URI")
+        Ok(u) ->
+          case u.scheme, u.userinfo, u.host {
+            _, Some(_), _ -> Error("pr_url must not contain userinfo")
+            Some(scheme), None, Some(host)
+              if { scheme == "https" || scheme == "http" } && host != ""
+            -> {
+              let scheme_lc = string.lowercase(scheme)
+              let host_lc = string.lowercase(host)
+              let port_suffix = case u.port {
+                Some(p)
+                  if !{
+                    { scheme_lc == "https" && p == 443 }
+                    || { scheme_lc == "http" && p == 80 }
                   }
+                -> ":" <> int.to_string(p)
+                _ -> ""
+              }
+              let origin = scheme_lc <> "://" <> host_lc <> port_suffix
+              let parts =
+                string.split(u.path, "/")
+                |> list.filter(fn(s) { s != "" })
+              case parts {
+                [owner, name, "pull", num_str] -> {
+                  let url_repo = owner <> "/" <> name
+                  case string.lowercase(url_repo) == string.lowercase(repo) {
+                    False ->
+                      Error(
+                        "pr_url repository ("
+                        <> url_repo
+                        <> ") does not match loop repo ("
+                        <> repo
+                        <> ")",
+                      )
+                    True ->
+                      case int.parse(num_str) {
+                        Ok(parsed_num) if parsed_num > 0 ->
+                          case pr_number_opt {
+                            Some(explicit) if explicit != parsed_num ->
+                              Error(
+                                "pr_number ("
+                                <> int.to_string(explicit)
+                                <> ") does not match pr_url (#"
+                                <> int.to_string(parsed_num)
+                                <> ")",
+                              )
+                            _ -> {
+                              let canonical_url =
+                                origin
+                                <> "/"
+                                <> repo
+                                <> "/pull/"
+                                <> int.to_string(parsed_num)
+                              Ok(#(
+                                canonical_url,
+                                Some(parsed_num),
+                                False,
+                                origin,
+                              ))
+                            }
+                          }
+                        _ ->
+                          Error(
+                            "pr_url must end with a positive pull request number",
+                          )
+                      }
+                  }
+                }
+                _ ->
+                  Error(
+                    "pr_url must match https://<host>/<owner>/<repo>/pull/<number>",
+                  )
               }
             }
-            _ ->
-              Error(
-                "pr_url must match https://<host>/<owner>/<repo>/pull/<number>",
-              )
+            _, _, _ ->
+              Error("pr_url must start with https://, http://, or dry-run://")
           }
-        }
       }
   }
 }

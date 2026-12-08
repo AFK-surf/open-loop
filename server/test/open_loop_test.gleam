@@ -224,18 +224,28 @@ pub fn metric_verdict_and_validators_test() {
   assert model.validate_commit_sha("A1B2c3d") == Ok("a1b2c3d")
   assert model.validate_commit_sha("not-hex!") != Ok("not-hex!")
 
-  // PR URL / host / repo / number binding (P1-1)
+  // PR URL / origin / userinfo / repo / number binding (P1-1 & P2-1)
   assert model.parse_pr_ref(
       "acme/storefront",
-      "https://github.com/acme/storefront/pull/42",
+      "https://github.com/acme/storefront/pull/42?tab=files#diff",
       None,
     )
     == Ok(#(
       "https://github.com/acme/storefront/pull/42",
       Some(42),
       False,
-      "github.com",
+      "https://github.com",
     ))
+  assert case
+    model.parse_pr_ref(
+      "acme/storefront",
+      "https://evil@github.com/acme/storefront/pull/42",
+      Some(42),
+    )
+  {
+    Error(_) -> True
+    Ok(_) -> False
+  }
   assert model.parse_pr_ref(
       "acme/storefront",
       "https://github.com/other/repo/pull/42",
@@ -245,7 +255,7 @@ pub fn metric_verdict_and_validators_test() {
       "https://github.com/other/repo/pull/42",
       Some(42),
       False,
-      "github.com",
+      "https://github.com",
     ))
   assert model.parse_pr_ref(
       "acme/storefront",
@@ -256,7 +266,7 @@ pub fn metric_verdict_and_validators_test() {
       "https://github.com/acme/storefront/pull/42",
       Some(99),
       False,
-      "github.com",
+      "https://github.com",
     ))
   assert model.parse_pr_ref(
       "acme/storefront",
@@ -1099,6 +1109,167 @@ pub fn github_pr_binding_checks_and_reentrant_approval_test() {
       json_headers(),
     )
   assert wrong_branch.status == 409
+}
+
+pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
+  // 1. Paginated GitHub check-runs: page 1 green, page 2 failed MUST return ChecksFailed (P1-1)
+  //    AND empty check-runs + 0 statuses MUST return ChecksPending unless allow_no_ci=True!
+  let sha_paged = "1111111222222233333334444444555555566666"
+  let sha_empty = "aaaaaaa1111111bbbbbbb2222222ccccccc33333"
+  let gh_handler = fn(req: request.Request(mist.Connection)) {
+    let q = option.unwrap(req.query, "")
+    case req.method, request.path_segments(req) {
+      ghttp.Get, ["repos", "acme", "web", "commits", sha, "check-runs"]
+        if sha == sha_paged
+      ->
+        case string.contains(q, "page=2") {
+          False ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"total_count\":2,\"check_runs\":[{\"name\":\"lint\",\"status\":\"completed\",\"conclusion\":\"success\"}]}",
+              )),
+            )
+          True ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"total_count\":2,\"check_runs\":[{\"name\":\"e2e\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}",
+              )),
+            )
+        }
+      ghttp.Get, ["repos", "acme", "web", "commits", sha, "check-runs"]
+        if sha == sha_empty
+      ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"total_count\":0,\"check_runs\":[]}",
+          )),
+        )
+      ghttp.Get, ["repos", "acme", "web", "commits", _, "status"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"pending\",\"total_count\":0}",
+          )),
+        )
+      _, _ ->
+        response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    }
+  }
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(gh_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let base = "http://127.0.0.1:" <> int.to_string(port)
+  let strict_prov = vcs.github_provider("ghp_t", base)
+  let no_ci_prov = vcs.github_provider_with_options("ghp_t", base, True)
+
+  assert case strict_prov.get_checks_status("acme/web", sha_paged) {
+    Ok(vcs.ChecksFailed(msg)) -> string.contains(msg, "e2e")
+    _ -> False
+  }
+  assert case strict_prov.get_checks_status("acme/web", sha_empty) {
+    Ok(vcs.ChecksPending(_)) -> True
+    _ -> False
+  }
+  assert no_ci_prov.get_checks_status("acme/web", sha_empty)
+    == Ok(vcs.ChecksPassed)
+
+  // 2. Crash recovery + closed-PR retired solution + AwaitingPrReview reconfirm (P1-2, P1-3, P1-4)
+  let #(ctx, _tmp) = start_test_ctx(None)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Recovery Test\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Try A\",\"rationale\":\"r\",\"expected_impact\":\"-50\"}",
+      json_headers(),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Plan A\",\"summary\":\"s\",\"verification_plan\":\"v\"}",
+      json_headers(),
+    )
+  let adv1 =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  let assert Ok(run_id) =
+    json.parse(
+      simulate.read_body(adv1),
+      decode.at(["run", "id"], decode.string),
+    )
+
+  // Wait for async BuildDispatched to settle before directly mutating store to simulate crash (P1-3)
+  process.sleep(50)
+  let assert Ok(runs0) = store.list_runs(ctx.store, loop_id)
+  let assert Ok(r0) = list.find(runs0, fn(r) { r.id == run_id })
+  let assert Ok(_) =
+    store.put_run(
+      ctx.store,
+      model.BuildRun(
+        ..r0,
+        status: "dry_run_ready",
+        pr_url: Some("dry-run://acme/web/pull/9"),
+        pr_number: Some(9),
+      ),
+    )
+  let rec_pr =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert rec_pr.status == 200
+  assert string.contains(simulate.read_body(rec_pr), "recovered_reported_pr")
+
+  // Re-confirm head_sha on the SAME PR while in AwaitingPrReview succeeds (P1-4)
+  let reconfirm =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"dry-run://acme/web/pull/9\",\"pr_number\":9,\"head_sha\":\"abcdef1234567\",\"test_summary\":\"CI fixed\"}",
+      json_headers(),
+    )
+  assert reconfirm.status == 200
+
+  // Simulate crash right after `put_run(merged)` while loop is still AwaitingPrReview (P1-3)
+  let assert Ok(runs1) = store.list_runs(ctx.store, loop_id)
+  let assert Ok(r1) = list.find(runs1, fn(r) { r.id == run_id })
+  let assert Ok(_) =
+    store.put_run(
+      ctx.store,
+      model.BuildRun(
+        ..r1,
+        status: "merged",
+        log_excerpt: "merged:abcdef1234567",
+      ),
+    )
+  let rec_merge =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert rec_merge.status == 200
+  assert string.contains(simulate.read_body(rec_merge), "recovered_pr_merge")
+  assert string.contains(simulate.read_body(rec_merge), "\"reflecting\"")
 }
 
 // --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------

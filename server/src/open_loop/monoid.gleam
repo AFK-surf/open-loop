@@ -41,34 +41,71 @@ pub fn local_client() -> MonoidClient {
 }
 
 type SessionMsg {
-  GetSession(reply: Subject(#(Bool, Option(String), Int)))
-  SetSession(initialized: Bool, session_id: Option(String))
-  ResetSession
+  EnsureSession(
+    mcp_url: String,
+    token: Option(String),
+    reply: Subject(Result(#(Option(String), Int, Int), String)),
+  )
+  ResetIfGen(stale_gen: Int)
 }
 
 type SessionState {
-  SessionState(initialized: Bool, session_id: Option(String), next_id: Int)
+  SessionState(
+    initialized: Bool,
+    session_id: Option(String),
+    gen: Int,
+    next_id: Int,
+  )
 }
 
 fn start_session_actor() -> Subject(SessionMsg) {
   let assert Ok(started) =
-    actor.new(SessionState(initialized: False, session_id: None, next_id: 1))
+    actor.new(SessionState(
+      initialized: False,
+      session_id: None,
+      gen: 0,
+      next_id: 1,
+    ))
     |> actor.on_message(fn(state: SessionState, msg: SessionMsg) {
       case msg {
-        GetSession(reply) -> {
-          process.send(reply, #(
-            state.initialized,
-            state.session_id,
-            state.next_id,
-          ))
-          actor.continue(SessionState(..state, next_id: state.next_id + 1))
-        }
-        SetSession(initialized, session_id) ->
-          actor.continue(SessionState(..state, initialized:, session_id:))
-        ResetSession ->
-          actor.continue(
-            SessionState(..state, initialized: False, session_id: None),
-          )
+        EnsureSession(mcp_url, token, reply) ->
+          case state.initialized {
+            True -> {
+              process.send(
+                reply,
+                Ok(#(state.session_id, state.gen, state.next_id)),
+              )
+              actor.continue(SessionState(..state, next_id: state.next_id + 1))
+            }
+            False -> {
+              let init_id = state.next_id
+              case initialize_mcp_session(mcp_url, token, init_id) {
+                Ok(new_sid) -> {
+                  let new_gen = state.gen + 1
+                  let req_id = init_id + 1
+                  process.send(reply, Ok(#(new_sid, new_gen, req_id)))
+                  actor.continue(SessionState(
+                    initialized: True,
+                    session_id: new_sid,
+                    gen: new_gen,
+                    next_id: req_id + 1,
+                  ))
+                }
+                Error(err) -> {
+                  process.send(reply, Error(err))
+                  actor.continue(SessionState(..state, next_id: init_id + 1))
+                }
+              }
+            }
+          }
+        ResetIfGen(stale_gen) ->
+          case state.gen == stale_gen {
+            True ->
+              actor.continue(
+                SessionState(..state, initialized: False, session_id: None),
+              )
+            False -> actor.continue(state)
+          }
       }
     })
     |> actor.start
@@ -334,11 +371,9 @@ fn call_mcp_tool(
   tool_name: String,
   arguments: List(#(String, Json)),
 ) -> Result(String, String) {
-  use #(sid, req_id) <- result.try(ensure_initialized_session(
-    session,
-    mcp_url,
-    token,
-  ))
+  use #(sid, gen, req_id) <- result.try(
+    process.call(session, 25_000, EnsureSession(mcp_url:, token:, reply: _)),
+  )
   let body = mcp_tool_call_json(req_id, tool_name, arguments)
   case send_mcp_http(mcp_url, token, sid, body, Some(req_id)) {
     Ok(#(payload, _)) ->
@@ -347,30 +382,36 @@ fn call_mcp_tool(
         Error(err_msg) ->
           case is_session_reset_error(err_msg) {
             True ->
-              retry_after_reinit(session, mcp_url, token, tool_name, arguments)
+              retry_after_reinit(
+                session,
+                gen,
+                mcp_url,
+                token,
+                tool_name,
+                arguments,
+              )
             False -> Error(err_msg)
           }
       }
     Error(HttpRejected(status, _))
       if status == 400 || status == 404 || status == 406
-    -> retry_after_reinit(session, mcp_url, token, tool_name, arguments)
+    -> retry_after_reinit(session, gen, mcp_url, token, tool_name, arguments)
     Error(err) -> Error(format_mcp_http_err(err))
   }
 }
 
 fn retry_after_reinit(
   session: Subject(SessionMsg),
+  stale_gen: Int,
   mcp_url: String,
   token: Option(String),
   tool_name: String,
   arguments: List(#(String, Json)),
 ) -> Result(String, String) {
-  process.send(session, ResetSession)
-  use #(sid, req_id) <- result.try(ensure_initialized_session(
-    session,
-    mcp_url,
-    token,
-  ))
+  process.send(session, ResetIfGen(stale_gen))
+  use #(sid, _gen, req_id) <- result.try(
+    process.call(session, 25_000, EnsureSession(mcp_url:, token:, reply: _)),
+  )
   let body = mcp_tool_call_json(req_id, tool_name, arguments)
   case send_mcp_http(mcp_url, token, sid, body, Some(req_id)) {
     Ok(#(payload, _)) -> validate_rpc_result(payload, req_id)
@@ -383,23 +424,6 @@ fn is_session_reset_error(msg: String) -> Bool {
   string.contains(lc, "not initialized")
   || string.contains(lc, "uninitialized")
   || string.contains(lc, "session")
-}
-
-fn ensure_initialized_session(
-  session: Subject(SessionMsg),
-  mcp_url: String,
-  token: Option(String),
-) -> Result(#(Option(String), Int), String) {
-  let #(initialized, sid, req_id) = process.call(session, 5000, GetSession)
-  case initialized {
-    True -> Ok(#(sid, req_id))
-    False -> {
-      use new_sid <- result.try(initialize_mcp_session(mcp_url, token, req_id))
-      process.send(session, SetSession(True, new_sid))
-      let #(_, _, next_req_id) = process.call(session, 5000, GetSession)
-      Ok(#(new_sid, next_req_id))
-    }
-  }
 }
 
 fn initialize_mcp_session(

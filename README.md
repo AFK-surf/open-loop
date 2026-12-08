@@ -48,6 +48,7 @@ Then open <http://127.0.0.1:8080>.
 | `OPEN_LOOP_MONOID_TOKEN` | *(unset)* | Optional bearer token for authenticating to `OPEN_LOOP_MONOID_MCP_URL`. |
 | `OPEN_LOOP_GITHUB_TOKEN` | *(unset)* | GitHub token for PR status polling and autonomous squash merges (`PUT /repos/{owner}/{repo}/pulls/{n}/merge`). Runs in deterministic dry-run merge mode when unset. |
 | `OPEN_LOOP_GITHUB_API_BASE` | `https://api.github.com` | GitHub REST API v3 base URL (for GitHub Enterprise or mock testing). |
+| `OPEN_LOOP_ALLOW_NO_CI` | `false` | When `true`, allows GitHub auto-merge when a PR has zero check runs and zero commit statuses (by default, at least one green check/status is required). |
 
 ## Development
 

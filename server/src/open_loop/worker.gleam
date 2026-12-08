@@ -351,9 +351,13 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           signal_ids,
         )
       process.send(reply, res)
-      actor.continue(
-        State(..state, last_prompt_key: None, prompt_in_flight: None),
-      )
+      case res {
+        Ok(_) ->
+          actor.continue(
+            State(..state, last_prompt_key: None, prompt_in_flight: None),
+          )
+        Error(_) -> actor.continue(state)
+      }
     }
     SelectSuggestion(suggestion_id, reply) -> {
       let #(next_state, res) = do_select_suggestion(state, suggestion_id)
@@ -380,9 +384,13 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           verification_plan,
         )
       process.send(reply, res)
-      actor.continue(
-        State(..state, last_prompt_key: None, prompt_in_flight: None),
-      )
+      case res {
+        Ok(_) ->
+          actor.continue(
+            State(..state, last_prompt_key: None, prompt_in_flight: None),
+          )
+        Error(_) -> actor.continue(state)
+      }
     }
     ApproveSolution(solution_id, reply) -> {
       let #(next_state, res) = do_approve_solution(state, solution_id)
@@ -409,9 +417,13 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           log_excerpt,
         )
       process.send(reply, res)
-      actor.continue(
-        State(..state, last_prompt_key: None, prompt_in_flight: None),
-      )
+      case res {
+        Ok(_) ->
+          actor.continue(
+            State(..state, last_prompt_key: None, prompt_in_flight: None),
+          )
+        Error(_) -> actor.continue(state)
+      }
     }
     RecordMerge(run_id, commit_sha, reply) -> {
       let #(next_state, res) = do_record_merge(state, run_id, commit_sha)
@@ -421,9 +433,13 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     CreateReflection(learning, next_action, metric_after, reply) -> {
       let res = do_create_reflection(state, learning, next_action, metric_after)
       process.send(reply, res)
-      actor.continue(
-        State(..state, last_prompt_key: None, prompt_in_flight: None),
-      )
+      case res {
+        Ok(_) ->
+          actor.continue(
+            State(..state, last_prompt_key: None, prompt_in_flight: None),
+          )
+        Error(_) -> actor.continue(state)
+      }
     }
     Pause(reply) -> {
       let #(next_state, res) = do_pause(state)
@@ -1101,90 +1117,134 @@ fn step_building_check(
         |> list.reverse
         |> list.find(fn(r) { r.status == "running" && r.cycle == loop.cycle })
         |> option.from_result
+      // Crash recovery (P1-3): if `do_report_pr` already persisted `pr_opened` / `dry_run_ready`
+      // on the current-cycle run before `save_loop(AwaitingPrReview)` completed, finish that transition
+      // instead of dropping the real PR back to Observing.
+      let reported_pr_run = case active_run {
+        Some(_) -> None
+        None ->
+          runs
+          |> list.reverse
+          |> list.find(fn(r) {
+            r.cycle == loop.cycle
+            && { r.status == "pr_opened" || r.status == "dry_run_ready" }
+            && option.is_some(r.pr_url)
+          })
+          |> option.from_result
+      }
 
-      // Recover pre-upgrade legacy builds or runs without any addressable Monoid chat
-      // ONLY after confirming store read succeeded and no active run/chat exists.
-      case loop.monoid_chat, active_run {
-        None, _ | _, None -> {
-          let reason = "recovered interrupted build without active Monoid chat"
-          case active_run {
-            Some(r) -> {
-              let interrupted =
-                BuildRun(
-                  ..r,
-                  status: "interrupted",
-                  test_summary: reason,
-                  finished_at_ms: Some(now),
-                )
-              let _ = store.put_run(state.deps.store, interrupted)
-              Nil
-            }
-            None -> Nil
+      case reported_pr_run {
+        Some(BuildRun(pr_url: Some(url), pr_number:, ..) as pr_run) -> {
+          let res = {
+            use awaiting_loop <- result.try(
+              model.transition(loop, PrOpened(url), now)
+              |> result.map_error(WorkerConflict),
+            )
+            let with_num = Loop(..awaiting_loop, active_pr_number: pr_number)
+            use saved <- result.try(save_loop(state, with_num))
+            publish_loop(state, "run.opened", saved, now)
+            Ok(AdvanceOutcome(
+              loop: saved,
+              action: "recovered_reported_pr",
+              suggestion: None,
+              solution: None,
+              run: Some(pr_run),
+              reflection: None,
+            ))
           }
-          case model.transition(loop, BuildFailed(reason), now) {
-            Ok(recovered) ->
-              case save_loop(state, recovered) {
-                Ok(saved) -> #(
-                  State(..state, last_prompt_key: None, prompt_in_flight: None),
+          #(State(..state, last_prompt_key: None, prompt_in_flight: None), res)
+        }
+        _ ->
+          // Recover pre-upgrade legacy builds or runs without any addressable Monoid chat
+          // ONLY after confirming store read succeeded and no active/reported run exists.
+          case loop.monoid_chat, active_run {
+            None, _ | _, None -> {
+              let reason =
+                "recovered interrupted build without active Monoid chat"
+              case active_run {
+                Some(r) -> {
+                  let interrupted =
+                    BuildRun(
+                      ..r,
+                      status: "interrupted",
+                      test_summary: reason,
+                      finished_at_ms: Some(now),
+                    )
+                  let _ = store.put_run(state.deps.store, interrupted)
+                  Nil
+                }
+                None -> Nil
+              }
+              case model.transition(loop, BuildFailed(reason), now) {
+                Ok(recovered) ->
+                  case save_loop(state, recovered) {
+                    Ok(saved) -> #(
+                      State(
+                        ..state,
+                        last_prompt_key: None,
+                        prompt_in_flight: None,
+                      ),
+                      Ok(AdvanceOutcome(
+                        loop: saved,
+                        action: "recovered_orphaned_build",
+                        suggestion: None,
+                        solution: None,
+                        run: None,
+                        reflection: None,
+                      )),
+                    )
+                    Error(e) -> #(state, Error(e))
+                  }
+                Error(e) -> #(state, Error(WorkerConflict(e)))
+              }
+            }
+            Some(chat_ref), Some(run) -> {
+              // If the server restarted after persisting Building but before `send_turn` completed,
+              // `log_excerpt` is still `"dispatching"`: re-dispatch build_prompt idempotently.
+              let should_dispatch =
+                run.log_excerpt == "dispatching" || force_prompt
+              case should_dispatch {
+                False -> #(
+                  state,
                   Ok(AdvanceOutcome(
-                    loop: saved,
-                    action: "recovered_orphaned_build",
+                    loop:,
+                    action: "awaiting_monoid_pr",
                     suggestion: None,
                     solution: None,
-                    run: None,
+                    run: Some(run),
                     reflection: None,
                   )),
                 )
-                Error(e) -> #(state, Error(e))
-              }
-            Error(e) -> #(state, Error(WorkerConflict(e)))
-          }
-        }
-        Some(chat_ref), Some(run) -> {
-          // If the server restarted after persisting Building but before `send_turn` completed,
-          // `log_excerpt` is still `"dispatching"`: re-dispatch build_prompt idempotently.
-          let should_dispatch = run.log_excerpt == "dispatching" || force_prompt
-          case should_dispatch {
-            False -> #(
-              state,
-              Ok(AdvanceOutcome(
-                loop:,
-                action: "awaiting_monoid_pr",
-                suggestion: None,
-                solution: None,
-                run: Some(run),
-                reflection: None,
-              )),
-            )
-            True ->
-              case
-                store.list_solutions(state.deps.store, state.loop_id)
-                |> result.map_error(map_store_err)
-              {
-                Error(e) -> #(state, Error(e))
-                Ok(solutions) -> {
-                  let next_state = case
-                    list.find(solutions, fn(s) { s.id == run.solution_id })
+                True ->
+                  case
+                    store.list_solutions(state.deps.store, state.loop_id)
+                    |> result.map_error(map_store_err)
                   {
-                    Ok(sol) ->
-                      dispatch_build_async(state, loop, sol, run, chat_ref)
-                    Error(_) -> state
+                    Error(e) -> #(state, Error(e))
+                    Ok(solutions) -> {
+                      let next_state = case
+                        list.find(solutions, fn(s) { s.id == run.solution_id })
+                      {
+                        Ok(sol) ->
+                          dispatch_build_async(state, loop, sol, run, chat_ref)
+                        Error(_) -> state
+                      }
+                      #(
+                        next_state,
+                        Ok(AdvanceOutcome(
+                          loop:,
+                          action: "awaiting_monoid_pr",
+                          suggestion: None,
+                          solution: None,
+                          run: Some(run),
+                          reflection: None,
+                        )),
+                      )
+                    }
                   }
-                  #(
-                    next_state,
-                    Ok(AdvanceOutcome(
-                      loop:,
-                      action: "awaiting_monoid_pr",
-                      suggestion: None,
-                      solution: None,
-                      run: Some(run),
-                      reflection: None,
-                    )),
-                  )
-                }
               }
+            }
           }
-        }
       }
     }
   }
@@ -1218,27 +1278,38 @@ fn dispatch_build_async(
   }
 }
 
+fn has_finished_run(runs: List(BuildRun), cycle: Int, sol_id: String) -> Bool {
+  list.any(runs, fn(r) {
+    r.cycle == cycle && r.solution_id == sol_id && r.status != "running"
+  })
+}
+
 fn step_approve_top_solution(
   state: State,
   loop: Loop,
 ) -> #(State, Result(AdvanceOutcome, WorkerError)) {
   case
     store.list_solutions(state.deps.store, state.loop_id)
+    |> result.map_error(map_store_err),
+    store.list_runs(state.deps.store, state.loop_id)
     |> result.map_error(map_store_err)
   {
-    Error(e) -> #(state, Error(e))
-    Ok(solutions) -> {
-      // Re-entrant crash recovery: if a previous approval already marked a current-cycle
-      // solution `"approved"` before persisting Building, resume approving that same solution first.
-      let already_approved =
+    Error(e), _ | _, Error(e) -> #(state, Error(e))
+    Ok(solutions), Ok(runs) -> {
+      // Re-entrant crash recovery ONLY for an approval interrupted mid-write
+      // (approved in current cycle with NO finished/closed/failed attempt yet).
+      // Retired approved solutions from closed PRs / failed builds stay excluded so new proposals win!
+      let interrupted_approved =
         list.filter(solutions, fn(s) {
-          s.cycle == loop.cycle && s.status == "approved"
+          s.cycle == loop.cycle
+          && s.status == "approved"
+          && !has_finished_run(runs, loop.cycle, s.id)
         })
       let proposed =
         list.filter(solutions, fn(s) {
           s.cycle == loop.cycle && s.status == "proposed"
         })
-      let candidate = case list.last(already_approved) {
+      let candidate = case list.last(interrupted_approved) {
         Ok(sol) -> Ok(sol)
         Error(_) -> list.last(proposed)
       }
@@ -1289,16 +1360,23 @@ fn do_approve_solution(
       store.list_solutions(state.deps.store, state.loop_id)
       |> result.map_error(map_store_err),
     )
+    use existing_runs <- result.try(
+      store.list_runs(state.deps.store, state.loop_id)
+      |> result.map_error(map_store_err),
+    )
     use sol <- result.try(
       list.find(solutions, fn(s) { s.id == solution_id })
       |> result.replace_error(WorkerNotFound(
         "solution not found: " <> solution_id,
       )),
     )
+    let is_reentrant_approved =
+      sol.status == "approved"
+      && !has_finished_run(existing_runs, loop.cycle, sol.id)
     use _ <- result.try(
       case
         sol.cycle == loop.cycle
-        && { sol.status == "proposed" || sol.status == "approved" }
+        && { sol.status == "proposed" || is_reentrant_approved }
       {
         True -> Ok(Nil)
         False ->
@@ -1318,10 +1396,6 @@ fn do_approve_solution(
     use building_loop <- result.try(
       model.transition(loop, SolutionApproved, now)
       |> result.map_error(WorkerConflict),
-    )
-    use existing_runs <- result.try(
-      store.list_runs(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_err),
     )
     let existing_run =
       existing_runs
@@ -1418,14 +1492,16 @@ fn do_report_pr(
   log_excerpt: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
   use loop <- result.try(load_loop(state))
-  use _ <- result.try(case loop.stage {
-    Building -> Ok(Nil)
+  // Allow initial report in Building OR re-confirming newly verified head_sha on the SAME active PR in AwaitingPrReview (P1-4).
+  use is_reconfirm <- result.try(case loop.stage {
+    Building -> Ok(False)
+    AwaitingPrReview -> Ok(True)
     other ->
       Error(WorkerConflict(
         "cannot report PR in stage " <> model.stage_to_string(other),
       ))
   })
-  use #(canonical_url, canonical_num, is_dry_run, url_host) <- result.try(
+  use #(canonical_url, canonical_num, is_dry_run, url_origin) <- result.try(
     model.parse_pr_ref(loop.repo, pr_url, pr_number)
     |> result.map_error(WorkerInvalid),
   )
@@ -1444,31 +1520,49 @@ fn do_report_pr(
     list.find(runs, fn(r) { r.id == run_id })
     |> result.replace_error(WorkerNotFound("build run not found: " <> run_id)),
   )
-  use _ <- result.try(case run.status == "running" && run.cycle == loop.cycle {
-    True -> Ok(Nil)
+  use _ <- result.try(case is_reconfirm {
     False ->
-      Error(WorkerConflict(
-        "build run is not running for current cycle (status="
-        <> run.status
-        <> ")",
-      ))
+      case run.status == "running" && run.cycle == loop.cycle {
+        True -> Ok(Nil)
+        False ->
+          Error(WorkerConflict(
+            "build run is not running for current cycle (status="
+            <> run.status
+            <> ")",
+          ))
+      }
+    True ->
+      case
+        run.cycle == loop.cycle
+        && { run.status == "pr_opened" || run.status == "dry_run_ready" }
+        && run.pr_url == loop.active_pr_url
+        && run.pr_number == loop.active_pr_number
+        && Some(canonical_url) == loop.active_pr_url
+        && canonical_num == loop.active_pr_number
+      {
+        True -> Ok(Nil)
+        False ->
+          Error(WorkerConflict(
+            "can only re-confirm verified head_sha for the same active run and PR",
+          ))
+      }
   })
-  // When live GitHub VCS is configured, bind provider host, PR number, head branch, base branch,
-  // and verified head_sha immediately at report time so a different PR or updated commit cannot slip in.
+  // When live GitHub VCS is configured, bind provider origin, PR number, head branch, base branch,
+  // and verified head_sha immediately at report/reconfirm time so a different PR or unverified commit cannot slip in.
   use bound_head_sha <- result.try(case state.deps.vcs.name, is_dry_run {
     "github", True ->
       Error(WorkerInvalid(
         "dry-run:// PR URLs are not allowed when OPEN_LOOP_GITHUB_TOKEN is configured",
       ))
     "github", False -> {
-      use _ <- result.try(case url_host == state.deps.vcs.web_host {
+      use _ <- result.try(case url_origin == state.deps.vcs.web_origin {
         True -> Ok(Nil)
         False ->
           Error(WorkerInvalid(
-            "pr_url host '"
-            <> url_host
-            <> "' does not match configured GitHub host '"
-            <> state.deps.vcs.web_host
+            "pr_url origin '"
+            <> url_origin
+            <> "' does not match configured GitHub origin '"
+            <> state.deps.vcs.web_origin
             <> "'",
           ))
       })
@@ -1541,7 +1635,7 @@ fn do_report_pr(
               ))
           }
         }
-        PrMerged(_) ->
+        PrMerged(..) ->
           Error(WorkerConflict(
             "GitHub PR #" <> int.to_string(pr_num) <> " is already merged",
           ))
@@ -1565,7 +1659,11 @@ fn do_report_pr(
       pr_url: Some(canonical_url),
       pr_number: canonical_num,
       test_summary: case string.trim(test_summary) {
-        "" -> "PR opened by Monoid chat agent"
+        "" ->
+          case is_reconfirm {
+            True -> run.test_summary
+            False -> "PR opened by Monoid chat agent"
+          }
         s -> s
       },
       status: run_status,
@@ -1575,16 +1673,24 @@ fn do_report_pr(
   use saved_run <- result.try(
     store.put_run(state.deps.store, done_run) |> result.map_error(map_store_err),
   )
-  use awaiting_loop <- result.try(
-    model.transition(loop, PrOpened(canonical_url), finished)
-    |> result.map_error(WorkerConflict),
-  )
-  let with_num = Loop(..awaiting_loop, active_pr_number: canonical_num)
-  use saved_loop <- result.try(save_loop(state, with_num))
+  use saved_loop <- result.try(case is_reconfirm {
+    True -> Ok(loop)
+    False -> {
+      use awaiting_loop <- result.try(
+        model.transition(loop, PrOpened(canonical_url), finished)
+        |> result.map_error(WorkerConflict),
+      )
+      let with_num = Loop(..awaiting_loop, active_pr_number: canonical_num)
+      save_loop(state, with_num)
+    }
+  })
   events.publish(
     state.deps.hub,
     Event(
-      kind: "run.opened",
+      kind: case is_reconfirm {
+        True -> "run.updated"
+        False -> "run.opened"
+      },
       loop_id: state.loop_id,
       payload: model.build_run_to_json(saved_run),
       at_ms: finished,
@@ -1654,6 +1760,7 @@ fn on_build_dispatch_failed(
 fn mark_active_run_merged(
   state: State,
   loop: Loop,
+  sha: String,
   now: Int,
 ) -> Result(Option(BuildRun), WorkerError) {
   use runs <- result.try(
@@ -1663,13 +1770,22 @@ fn mark_active_run_merged(
   case
     list.find(list.reverse(runs), fn(r) {
       r.cycle == loop.cycle
-      && { r.status == "pr_opened" || r.status == "dry_run_ready" }
+      && {
+        r.status == "pr_opened"
+        || r.status == "dry_run_ready"
+        || r.status == "merged"
+      }
       && r.pr_number == loop.active_pr_number
     })
   {
     Ok(run) -> {
       let merged_run =
-        BuildRun(..run, status: "merged", finished_at_ms: Some(now))
+        BuildRun(
+          ..run,
+          status: "merged",
+          finished_at_ms: Some(now),
+          log_excerpt: "merged:" <> sha,
+        )
       use saved <- result.try(
         store.put_run(state.deps.store, merged_run)
         |> result.map_error(map_store_err),
@@ -1691,7 +1807,7 @@ fn finish_pr_merge(
       model.transition(loop, LoopPrMerged(sha), now)
       |> result.map_error(WorkerConflict),
     )
-    use merged_run <- result.try(mark_active_run_merged(state, loop, now))
+    use merged_run <- result.try(mark_active_run_merged(state, loop, sha, now))
     use saved <- result.try(save_loop(state, next))
     publish_loop(state, "loop.pr_merged", saved, now)
     Ok(#(saved, merged_run))
@@ -1729,9 +1845,9 @@ type GitHubPrCheckResult {
   GhPending(reason: String)
 }
 
-/// Shared strict PR verification used by BOTH autonomous auto-merge and one-click merge.
-/// Verifies: provider web host, active build run, verified head_sha binding, non-draft,
-/// matching head.ref == run.branch, matching base.ref == loop.base_branch, and green checks.
+/// Shared strict PR verification used by BOTH autonomous auto-merge, one-click merge, and external merge recording.
+/// Verifies: provider origin, active build run, verified head_sha binding, non-draft,
+/// matching head.ref == run.branch, matching base.ref == loop.base_branch, and paginated green checks.
 fn verify_github_pr_for_merge(
   state: State,
   loop: Loop,
@@ -1742,7 +1858,7 @@ fn verify_github_pr_for_merge(
     Some(u) -> Ok(u)
     None -> Error(WorkerConflict("active pull request URL is missing"))
   })
-  use #(_, parsed_num, is_dry, url_host) <- result.try(
+  use #(_, parsed_num, is_dry, url_origin) <- result.try(
     model.parse_pr_ref(loop.repo, raw_url, Some(pr_num))
     |> result.map_error(WorkerConflict),
   )
@@ -1750,12 +1866,12 @@ fn verify_github_pr_for_merge(
     case
       !is_dry
       && parsed_num == Some(pr_num)
-      && url_host == state.deps.vcs.web_host
+      && url_origin == state.deps.vcs.web_origin
     {
       True -> Ok(Nil)
       False ->
         Error(WorkerConflict(
-          "active pull request URL does not match configured GitHub host/PR",
+          "active pull request URL does not match configured GitHub origin/PR",
         ))
     },
   )
@@ -1771,7 +1887,60 @@ fn verify_github_pr_for_merge(
     |> result.map_error(WorkerInternal),
   )
   case status {
-    PrMerged(real_sha) -> Ok(GhAlreadyMerged(string.lowercase(real_sha)))
+    PrMerged(commit_sha: real_sha, head_sha: merged_head, head_ref:, base_ref:) -> {
+      use _ <- result.try(case base_ref {
+        Some(b) if b == loop.base_branch -> Ok(Nil)
+        Some(b) ->
+          Error(WorkerConflict(
+            "merged PR #"
+            <> int.to_string(pr_num)
+            <> " targeted base branch '"
+            <> b
+            <> "', expected '"
+            <> loop.base_branch
+            <> "'",
+          ))
+        None ->
+          Error(WorkerConflict(
+            "merged PR #" <> int.to_string(pr_num) <> " is missing base.ref",
+          ))
+      })
+      use _ <- result.try(case head_ref {
+        Some(h) if h == run.branch -> Ok(Nil)
+        Some(h) ->
+          Error(WorkerConflict(
+            "merged PR #"
+            <> int.to_string(pr_num)
+            <> " head branch '"
+            <> h
+            <> "' does not match build branch '"
+            <> run.branch
+            <> "'",
+          ))
+        None ->
+          Error(WorkerConflict(
+            "merged PR #" <> int.to_string(pr_num) <> " is missing head.ref",
+          ))
+      })
+      use _ <- result.try(case merged_head {
+        Some(s) if s == verified_sha -> Ok(Nil)
+        Some(s) ->
+          Error(WorkerConflict(
+            "merged PR #"
+            <> int.to_string(pr_num)
+            <> " head SHA '"
+            <> s
+            <> "' differs from verified '"
+            <> verified_sha
+            <> "'; re-verify via run_report_pr before reflecting",
+          ))
+        None ->
+          Error(WorkerConflict(
+            "merged PR #" <> int.to_string(pr_num) <> " is missing head.sha",
+          ))
+      })
+      Ok(GhAlreadyMerged(string.lowercase(real_sha)))
+    }
     PrClosed -> Ok(GhClosed)
     PrOpen(head_sha: live_sha, head_ref:, base_ref:, draft:) ->
       case draft {
@@ -1854,16 +2023,36 @@ fn find_active_pr_run(
     store.list_runs(state.deps.store, state.loop_id)
     |> result.map_error(map_store_err),
   )
+  // Include `"merged"` so a crash between `put_run(merged)` and `save_loop(Reflecting)` recovers cleanly (P1-3).
   runs
   |> list.reverse
   |> list.find(fn(r) {
     r.cycle == loop.cycle
-    && { r.status == "pr_opened" || r.status == "dry_run_ready" }
+    && {
+      r.status == "pr_opened"
+      || r.status == "dry_run_ready"
+      || r.status == "merged"
+    }
     && r.pr_number == loop.active_pr_number
   })
   |> result.replace_error(WorkerConflict(
     "no active build run matches current open pull request",
   ))
+}
+
+fn recover_persisted_merge_sha(run: BuildRun) -> Option(String) {
+  case
+    run.status == "merged" && string.starts_with(run.log_excerpt, "merged:")
+  {
+    True -> {
+      let sha = string.drop_start(run.log_excerpt, 7)
+      case model.validate_commit_sha(sha) {
+        Ok(valid) -> Some(valid)
+        Error(_) -> None
+      }
+    }
+    False -> None
+  }
 }
 
 fn step_poll_pr(
@@ -1970,6 +2159,9 @@ fn step_poll_pr(
             }
             Ok(GhClosed) -> {
               let res = {
+                let closed_run =
+                  BuildRun(..run, status: "closed", finished_at_ms: Some(now))
+                let _ = store.put_run(state.deps.store, closed_run)
                 use next <- result.try(
                   model.transition(loop, PrClosedWithoutMerge, now)
                   |> result.map_error(WorkerConflict),
@@ -1981,7 +2173,7 @@ fn step_poll_pr(
                   action: "pr_closed_without_merge",
                   suggestion: None,
                   solution: None,
-                  run: None,
+                  run: Some(closed_run),
                   reflection: None,
                 ))
               }
@@ -1990,20 +2182,60 @@ fn step_poll_pr(
             Error(e) -> #(state, Error(e))
           }
       }
-    // Never fabricate a dry-run merge for a real https:// PR when OPEN_LOOP_GITHUB_TOKEN is unset!
-    "dry_run", _, False -> #(
-      state,
-      Ok(AdvanceOutcome(
-        loop:,
-        action: "awaiting_github_token_or_merge_sha",
-        suggestion: None,
-        solution: None,
-        run: None,
-        reflection: None,
-      )),
-    )
-    // Explicit dry-run:// PR: allow autonomous dry-run merge ONLY with dry-run VCS.
-    "dry_run", _, True -> try_merge_with_sha(None)
+    // Crash recovery for dry-run / manual merges where `run=merged` was persisted before `save_loop(Reflecting)`:
+    "dry_run", _, _ ->
+      case find_active_pr_run(state, loop) {
+        Ok(run) ->
+          case recover_persisted_merge_sha(run) {
+            Some(sha) -> {
+              let #(next_state, merged_res) =
+                finish_pr_merge(state, loop, sha, now)
+              #(
+                next_state,
+                result.map(merged_res, fn(pair) {
+                  AdvanceOutcome(
+                    loop: pair.0,
+                    action: "recovered_pr_merge",
+                    suggestion: None,
+                    solution: None,
+                    run: pair.1,
+                    reflection: None,
+                  )
+                }),
+              )
+            }
+            None ->
+              case is_dry_run_pr(loop) {
+                True -> try_merge_with_sha(None)
+                False -> #(
+                  state,
+                  Ok(AdvanceOutcome(
+                    loop:,
+                    action: "awaiting_github_token_or_merge_sha",
+                    suggestion: None,
+                    solution: None,
+                    run: None,
+                    reflection: None,
+                  )),
+                )
+              }
+          }
+        Error(_) ->
+          case is_dry_run_pr(loop) {
+            True -> try_merge_with_sha(None)
+            False -> #(
+              state,
+              Ok(AdvanceOutcome(
+                loop:,
+                action: "awaiting_github_token_or_merge_sha",
+                suggestion: None,
+                solution: None,
+                run: None,
+                reflection: None,
+              )),
+            )
+          }
+      }
     _, _, True -> #(
       state,
       Error(WorkerConflict(
@@ -2039,7 +2271,11 @@ fn do_record_merge(
     use _ <- result.try(
       case
         run.cycle == loop.cycle
-        && { run.status == "pr_opened" || run.status == "dry_run_ready" }
+        && {
+          run.status == "pr_opened"
+          || run.status == "dry_run_ready"
+          || run.status == "merged"
+        }
         && run.pr_number == loop.active_pr_number
       {
         True -> Ok(Nil)
@@ -2136,32 +2372,36 @@ fn do_record_merge(
           model.validate_commit_sha(raw) |> result.map_error(WorkerInvalid),
         )
         case state.deps.vcs.name, loop.active_pr_number, dry_pr {
-          "github", Some(pr_num), False ->
-            case state.deps.vcs.get_pr_status(loop.repo, pr_num) {
-              Ok(PrMerged(real_sha)) -> {
-                let real_lc = string.lowercase(real_sha)
-                case string.starts_with(real_lc, commit_sha) {
-                  True -> Ok(real_lc)
+          "github", Some(pr_num), False -> {
+            use check <- result.try(verify_github_pr_for_merge(
+              state,
+              loop,
+              run,
+              pr_num,
+            ))
+            case check {
+              GhAlreadyMerged(real_sha) ->
+                case string.starts_with(real_sha, commit_sha) {
+                  True -> Ok(real_sha)
                   False ->
                     Error(WorkerConflict(
                       "commit_sha does not match GitHub merge_commit_sha",
                     ))
                 }
-              }
-              Ok(PrOpen(..)) ->
+              GhReadyToMerge(_) | GhPending(_) ->
                 Error(WorkerConflict(
                   "GitHub PR #"
                   <> int.to_string(pr_num)
                   <> " is still open; omit commit_sha to merge directly or merge on GitHub first",
                 ))
-              Ok(PrClosed) ->
+              GhClosed ->
                 Error(WorkerConflict(
                   "GitHub PR #"
                   <> int.to_string(pr_num)
                   <> " was closed without merge",
                 ))
-              Error(reason) -> Error(WorkerInternal(reason))
             }
+          }
           "github", None, False ->
             Error(WorkerConflict("active GitHub PR number is missing"))
           _, _, _ -> Ok(commit_sha)
@@ -2174,7 +2414,12 @@ fn do_record_merge(
       |> result.map_error(WorkerConflict),
     )
     let merged_run =
-      BuildRun(..run, status: "merged", finished_at_ms: Some(now))
+      BuildRun(
+        ..run,
+        status: "merged",
+        finished_at_ms: Some(now),
+        log_excerpt: "merged:" <> verified_sha,
+      )
     use _ <- result.try(
       store.put_run(state.deps.store, merged_run)
       |> result.map_error(map_store_err),

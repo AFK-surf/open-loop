@@ -81,12 +81,17 @@ fn start_server() -> Nil {
     None -> monoid.local_client()
   }
 
+  let allow_no_ci = case opt_env("OPEN_LOOP_ALLOW_NO_CI") {
+    Some("true") | Some("1") | Some("TRUE") -> True
+    _ -> False
+  }
   let vcs_provider = case opt_env("OPEN_LOOP_GITHUB_TOKEN") {
     Some(tok) ->
-      vcs.github_provider(
+      vcs.github_provider_with_options(
         tok,
         opt_env("OPEN_LOOP_GITHUB_API_BASE")
           |> option.unwrap("https://api.github.com"),
+        allow_no_ci,
       )
     None -> vcs.dry_run_vcs_provider()
   }
