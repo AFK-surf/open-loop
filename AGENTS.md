@@ -17,7 +17,7 @@
 4. **Invar Componentized Control-Plane UI Discipline (`ui/packages/loop_ui/src/look.pion`)**:
    - All UI elements MUST be built through the centralized component library in `ui/packages/loop_ui/src/look.pion` (`Palette`, `Words`, `SectionLabel`, `DsBrandMark`, `DsStageGlyph`, `DsButton`, `DsIconButton`, `DsCodeChip`, `DsExternalLink`, `DsField`, `DsNavItem`, `MobileListRow`, `DsSegmentedFilter`, `DsTimelineEntry`, `DsPropRow`, `DsPipelineList`, `DsChart`, `DsErrorBanner`, `HLine`, `VLine`) plus `packages/lg` mobile-native chrome & overlays (`lg::PageShell`, `lg::BackButton`, `lg::BarPillGroup`, `lg::Sheet`, `lg::Icon`, `lg::provide_dark_by`). Never scatter ad-hoc colors, font sizes, or off-scale spacing inside `shell.pion`.
    - Adaptive platform architecture:
-     - **Desktop (`>= 820px`)**: Neutral 3-pane workspace (`bg_secondary` sidebar + single full-height `0.5px`-bordered `bg_primary` sheet with centered `720px` causal activity timeline + `240px` right Properties rail); 3 Inter sizes (`12 / 14 / 16`, weights `400 / 500` only); spacing scale `0 / 2 / 4 / 8 / 10 / 12 / 16 / 20` (+ `24 / 32` page gutters); `0.5px` borders + `Shadow::Xs`; monochrome primary CTAs, zero colored pill/dot spam or `·` chains.
+     - **Desktop (`>= 1030px` 3-pane / `820..1029px` 2-pane)**: Neutral workspace (`bg_secondary` sidebar + single full-height `0.5px`-bordered `bg_primary` sheet with centered `720px` causal activity timeline + `240px` right Properties rail, stacked inline below Activity at `820..1029px`); 3 Inter sizes (`12 / 14 / 16`, weights `400 / 500` only); spacing scale `0 / 2 / 4 / 8 / 10 / 12 / 16 / 20` (+ `24 / 32` page gutters); `0.5px` borders + `Shadow::Xs`; monochrome primary CTAs, zero colored pill/dot spam or `·` chains.
      - **Mobile Native (`< 820px`)**: Native iOS HIG shell (`lg::PageShell` floating Liquid Glass navigation bar, `lg::BackButton`, `lg::BarPillGroup`, `InsetGrouped` list with `ChevronRight` and `>= 44pt` touch targets, `13 / 16 / 20` phone type scale, safe-area bottom breathing room).
    - Zero hand-rolled `paint::Glass::liquid` in application code (enforced in CI).
    - Every UI view and overlay MUST pass `lg::assert_apple_ui(t, label=...)` (covering layout stability, scrollable hygiene, and `ui_craft_audit` in light & dark modes on desktop and mobile).
@@ -32,8 +32,8 @@
    - `GLEAM_VERSION`: `1.19.2`
    - `REBAR3_VERSION`: `3.27.3`
    - `BEAMC_VERSION`: `v2026.12.10`
-   - `PION_REV`: `47991b90fcee067447c6a115c15d9e007bdbd326`
-   - `INVAR_REV`: `2cd945cfd4c8a951eccafe1a1f37641c0a59b484`
+   - `PION_REV`: `21936fb8a44937e58a7c48c5f96984f3fd935cb0`
+   - `INVAR_REV`: `5071a6dd8036b35993a17650be5a4f1db0e81a6c`
 
 ## 2. Fast Verification Commands
 

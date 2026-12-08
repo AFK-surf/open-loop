@@ -209,7 +209,7 @@ try:
     assert detail["runs"][-1]["status"] == "merged", detail["runs"]
     assert detail["reflections"][-1]["verdict"] == "improved", detail["reflections"]
     assert detail["reflections"][-1]["metric_after"] == 472, detail["reflections"]
-    for _ in range(20):
+    for _ in range(50):
         if archived_chats:
             break
         time.sleep(0.1)

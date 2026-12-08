@@ -110,3 +110,26 @@ test "loop switching clears stale detail immediately, tabs render cleanly, and c
   lg::assert_apple_ui(t, label="open_loop_signals_tab")
   t.dispose()
 }
+
+test "synchronous boot drain populates loops and detail before Frame 1 build_app" {
+  let seed = loop_core::showcase_loops()
+  let boot_worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    match cmd {
+      ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
+      ApiCmd::FetchDetail(id) => emit(ApiEvent::DetailLoaded(loop_core::showcase_detail(id)))
+      _ => ()
+    }
+  })
+  let boot_app = App::new(boot_worker, live_mode=true)
+  let transport = Transport::new()
+  boot_app.refresh()
+  boot_app.drain_ready(transport)
+  debug_assert(boot_app.selected_id.untracked() == seed[0].id, "expected first loop selected before build_app")
+  debug_assert(boot_app.current_detail_untracked() is Some(_), "expected detail loaded before build_app")
+
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, boot_app) }, w=1280.0, h=820.0, theme=lg::ui_theme)
+  t.frames(1)
+  debug_assert(has_text(t, "Checkout Conversion Rate"), "Frame 1 must render populated loop title")
+  debug_assert(!has_text(t, "Loading loop telemetry"), "Frame 1 must not show loading telemetry placeholder")
+  t.dispose()
+}

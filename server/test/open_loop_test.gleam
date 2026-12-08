@@ -1380,6 +1380,110 @@ pub fn github_vcs_auto_merge_roundtrip_test() {
   assert string.contains(reason, "pending")
 }
 
+pub fn web_asset_compression_and_etag_negotiation_test() {
+  let tmp_dir = "/tmp/open_loop_assets_" <> random_hex(6)
+  let assert Ok(Nil) = ensure_dir_erl(tmp_dir)
+  let raw_wasm = string.repeat("open-loop-wasm-payload-0123456789", 16)
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/app.wasm", raw_wasm)
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/tiny.js", "v2();")
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/inter.woff2", "font-bytes")
+
+  // Compressible >= 256B asset serves on-demand gzip derived directly from canonical raw bytes
+  let assert Ok(#(ct_gz, etag_gz, cc_gz, enc_gz, body_gz)) =
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "gzip, deflate, br")
+  assert ct_gz == "application/wasm"
+  assert enc_gz == "gzip"
+  assert cc_gz == "no-cache"
+  assert string.ends_with(etag_gz, "-gz\"")
+  assert bit_array_size_erl(body_gz) < bit_array_size_erl(<<raw_wasm:utf8>>)
+  assert gunzip_erl(body_gz) == <<raw_wasm:utf8>>
+
+  // gzip;q=0 falls back to identity with distinct ETag
+  let assert Ok(#(_, etag_id, _, enc_id, body_id)) =
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "gzip;q=0")
+  assert enc_id == ""
+  assert etag_id != etag_gz
+  assert body_id == <<raw_wasm:utf8>>
+
+  // higher explicit identity q selects identity over lower-q gzip (RFC 9110 §12.5.3)
+  let assert Ok(#(_, _, _, enc_id_pref, body_id_pref)) =
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "gzip;q=0.1, identity;q=1")
+  assert enc_id_pref == ""
+  assert body_id_pref == <<raw_wasm:utf8>>
+
+  // wildcard with identity;q=0 selects gzip for compressible assets and 406 when only raw exists
+  let assert Ok(#(_, _, _, enc_star, _)) =
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "*;q=1, identity;q=0")
+  assert enc_star == "gzip"
+  assert web_asset_from_dir_erl(tmp_dir, "/tiny.js", "*;q=1, identity;q=0")
+    == Error(http.NotAcceptable)
+  assert web_asset_from_dir_erl(tmp_dir, "/inter.woff2", "*;q=1, identity;q=0")
+    == Error(http.NotAcceptable)
+  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm", "*;q=0")
+    == Error(http.NotAcceptable)
+  assert web_asset_from_dir_erl(tmp_dir, "/missing.wasm", "*;q=0")
+    == Error(http.NotFound)
+
+  // Dotfiles are blocked with NotFound; sibling .gz on disk is never served as a stale version
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/tiny.js.gz", "stale-v1")
+  let assert Ok(#(_, _, _, enc_tiny, body_tiny)) =
+    web_asset_from_dir_erl(tmp_dir, "/tiny.js", "gzip")
+  assert enc_tiny == ""
+  assert body_tiny == <<"v2();":utf8>>
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/.hidden.json", "{}")
+  assert web_asset_from_dir_erl(tmp_dir, "/.hidden.json", "")
+    == Error(http.NotFound)
+
+  // Unfingerprinted inter.woff2 uses no-cache for safe revalidation across upgrades
+  let assert Ok(#(ct_font, _, cc_font, enc_font, _)) =
+    web_asset_from_dir_erl(tmp_dir, "/inter.woff2", "br, gzip")
+  assert ct_font == "font/woff2"
+  assert enc_font == ""
+  assert cc_font == "no-cache"
+
+  // HTTP handler emits Vary: accept-encoding, parses quoted If-None-Match & *, and returns 406 on *;q=0
+  let #(ctx, data_dir) = start_test_ctx(None)
+  let r1 =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> http.handle_wisp(ctx)
+  assert r1.status == 200
+  let assert Ok(vary) = response.get_header(r1, "vary")
+  assert vary == "accept-encoding"
+  let assert Ok(etag) = response.get_header(r1, "etag")
+  let r_quoted_star =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> request.set_header("if-none-match", "\"a,*,b\"")
+    |> http.handle_wisp(ctx)
+  assert r_quoted_star.status == 200
+  let r2 =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> request.set_header("if-none-match", "\"a,b\", \"end\\\", W/" <> etag)
+    |> http.handle_wisp(ctx)
+  assert r2.status == 304
+  let assert Ok(vary304) = response.get_header(r2, "vary")
+  assert vary304 == "accept-encoding"
+  let r_star =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> request.set_header("if-none-match", "*")
+    |> http.handle_wisp(ctx)
+  assert r_star.status == 304
+  let r_406 =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> request.set_header("accept-encoding", "*;q=0")
+    |> http.handle_wisp(ctx)
+  assert r_406.status == 406
+  let assert Ok(vary406) = response.get_header(r_406, "vary")
+  assert vary406 == "accept-encoding"
+
+  let _ = remove_dir_erl(tmp_dir)
+  let _ = remove_dir_erl(data_dir)
+}
+
 fn wait_for_event_prefix(
   sub: process.Subject(String),
   prefix: String,
@@ -1406,6 +1510,28 @@ fn free_port() -> Int {
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
+
+@external(erlang, "open_loop_ffi", "ensure_dir")
+fn ensure_dir_erl(dir: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_ffi", "write_atomic")
+fn write_atomic_erl(path: String, content: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_ffi", "remove_dir_recursive")
+fn remove_dir_erl(dir: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_ffi", "web_asset_from_dir")
+fn web_asset_from_dir_erl(
+  dir: String,
+  path: String,
+  accept_encoding: String,
+) -> Result(#(String, String, String, String, BitArray), http.AssetError)
+
+@external(erlang, "erlang", "byte_size")
+fn bit_array_size_erl(bits: BitArray) -> Int
+
+@external(erlang, "zlib", "gunzip")
+fn gunzip_erl(bits: BitArray) -> BitArray
 
 @external(erlang, "gleam@bit_array", "to_string")
 fn bit_array_to_string(bits: BitArray) -> Result(String, Nil)

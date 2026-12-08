@@ -332,34 +332,102 @@ fn check_json_content_type(req: wisp.Request) -> Result(Nil, wisp.Response) {
   }
 }
 
+pub type AssetError {
+  NotFound
+  NotAcceptable
+}
+
 fn serve_web(req: wisp.Request) -> wisp.Response {
   let asset_path = case req.path {
     "/" | "" -> "/index.html"
     other -> other
   }
-  let asset = case web_asset(asset_path) {
+  let accept_encoding =
+    request.get_header(req, "accept-encoding") |> result.unwrap("")
+  let asset = case web_asset(asset_path, accept_encoding) {
     Ok(found) -> Ok(found)
-    Error(_) ->
+    Error(NotAcceptable) -> Error(NotAcceptable)
+    Error(NotFound) ->
       case string.contains(asset_path, ".") {
-        True -> Error(Nil)
-        False -> web_asset("/index.html")
+        True -> Error(NotFound)
+        False -> web_asset("/index.html", accept_encoding)
       }
   }
   case asset {
-    Error(_) -> json_error(404, "not_found", "asset not found")
-    Ok(#(content_type, etag, cache_control, bytes)) ->
-      case request.get_header(req, "if-none-match") {
-        Ok(given) if given == etag ->
+    Error(NotFound) -> json_error(404, "not_found", "asset not found")
+    Error(NotAcceptable) ->
+      json_error(406, "not_acceptable", "no acceptable content encoding")
+      |> response.set_header("vary", "accept-encoding")
+    Ok(#(content_type, etag, cache_control, content_encoding, bytes)) -> {
+      let matches_etag = case request.get_header(req, "if-none-match") {
+        Ok(given) -> if_none_match_matches(given, etag)
+        Error(_) -> False
+      }
+      let base = case matches_etag {
+        True ->
           wisp.response(304)
           |> response.set_header("etag", etag)
           |> response.set_header("cache-control", cache_control)
-        _ ->
+          |> response.set_header("vary", "accept-encoding")
+        False ->
           response.new(200)
           |> response.set_header("content-type", content_type)
           |> response.set_header("etag", etag)
           |> response.set_header("cache-control", cache_control)
+          |> response.set_header("vary", "accept-encoding")
           |> response.set_body(wisp.Bytes(bytes_tree.from_bit_array(bytes)))
       }
+      case content_encoding {
+        "" -> base
+        enc -> response.set_header(base, "content-encoding", enc)
+      }
+    }
+  }
+}
+
+fn if_none_match_matches(header: String, etag: String) -> Bool {
+  let trimmed = string.trim(header)
+  case trimmed == "*" {
+    True -> True
+    False -> {
+      let target = strip_weak_prefix(string.trim(etag))
+      parse_etag_list(trimmed)
+      |> list.any(fn(tag) { strip_weak_prefix(tag) == target })
+    }
+  }
+}
+
+fn parse_etag_list(raw: String) -> List(String) {
+  split_etag_graphemes(string.to_graphemes(raw), False, [], [])
+}
+
+fn split_etag_graphemes(
+  chars: List(String),
+  in_quote: Bool,
+  cur: List(String),
+  acc: List(String),
+) -> List(String) {
+  case chars {
+    [] -> finish_etag_token(cur, acc)
+    ["\"", ..rest] -> split_etag_graphemes(rest, !in_quote, ["\"", ..cur], acc)
+    [",", ..rest] if !in_quote ->
+      split_etag_graphemes(rest, False, [], finish_etag_token(cur, acc))
+    [ch, ..rest] -> split_etag_graphemes(rest, in_quote, [ch, ..cur], acc)
+  }
+}
+
+fn finish_etag_token(cur: List(String), acc: List(String)) -> List(String) {
+  let tok = cur |> list.reverse |> string.concat |> string.trim
+  case tok {
+    "" -> acc
+    _ -> [tok, ..acc]
+  }
+}
+
+fn strip_weak_prefix(tag: String) -> String {
+  case string.starts_with(tag, "W/") {
+    True -> string.drop_start(tag, 2)
+    False -> tag
   }
 }
 
@@ -393,4 +461,7 @@ fn json_error(status: Int, code: String, message: String) -> wisp.Response {
 }
 
 @external(erlang, "open_loop_ffi", "web_asset")
-fn web_asset(path: String) -> Result(#(String, String, String, BitArray), Nil)
+fn web_asset(
+  path: String,
+  accept_encoding: String,
+) -> Result(#(String, String, String, String, BitArray), AssetError)

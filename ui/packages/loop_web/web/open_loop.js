@@ -1,12 +1,28 @@
-// Open Loop browser bridge: handles /api/v1/* fetch (with optional Bearer token)
-// and authenticated /api/v1/events SSE streaming for the Invar wasm32 app.
+// Open Loop browser bridge: handles /api/v1/* fetch (with optional Bearer token),
+// parallel boot prefetch for /api/v1/loops (+ first loop detail) with synchronous
+// Frame-1 handoff when already settled, initial theme sync matching web/index.html,
+// and authenticated /api/v1/events SSE streaming with post-connect reconciliation.
 (() => {
   const H = window.__mbhost;
   if (!H) return;
   const TOKEN_KEY = 'open_loop_token';
+  const PREFETCH_TTL_MS = 10000;
   const answers = [];
+  const prefetched = new Map();
+  let bootPrefetchUsed = false;
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const push = (msg) => { answers.push(msg); ready(); };
+
+  const initialDark = () => {
+    try {
+      const cls = document.documentElement.className;
+      if (cls === 'd') return '1';
+      if (cls === 'l') return '0';
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? '1' : '0';
+    } catch (_) {
+      return '0';
+    }
+  };
 
   const readToken = () => {
     try { return (window.sessionStorage && window.sessionStorage.getItem(TOKEN_KEY)) || ''; }
@@ -14,6 +30,8 @@
   };
   const writeToken = (tok) => {
     const clean = String(tok || '').trim();
+    prefetched.clear();
+    bootPrefetchUsed = false;
     try {
       if (window.sessionStorage) {
         if (clean) window.sessionStorage.setItem(TOKEN_KEY, clean);
@@ -21,12 +39,54 @@
       }
     } catch (_) {}
   };
-  const authHeaders = (hasBody) => {
+  const authHeaders = (hasBody, tokenOverride) => {
     const headers = {};
     if (hasBody) headers['content-type'] = 'application/json';
-    const tok = readToken();
+    const tok = tokenOverride !== undefined ? tokenOverride : readToken();
     if (tok) headers['authorization'] = `Bearer ${tok}`;
     return headers;
+  };
+
+  const fetchResponse = (method, path, body, tokenSnapshot) => {
+    const hasBody = body !== undefined && body !== null && body !== '';
+    const init = {
+      method: method || 'GET',
+      credentials: 'same-origin',
+      headers: authHeaders(hasBody, tokenSnapshot),
+      body: hasBody ? body : undefined,
+    };
+    return fetch(path, init)
+      .then(async (r) => ({ status: r.status, body: await r.text() }))
+      .catch((e) => ({ status: 0, body: JSON.stringify({ code: 'offline', message: String(e) }) }));
+  };
+
+  const trackPrefetch = (path, tok) => {
+    const entry = { token: tok, ts: Date.now(), resolved: null, promise: null };
+    entry.promise = fetchResponse('GET', path, '', tok).then((res) => {
+      entry.resolved = res;
+      return res;
+    });
+    prefetched.set(path, entry);
+    return entry;
+  };
+
+  // Start fetching initial loop list (+ first loop detail) immediately in parallel
+  // with WASM compilation so Frame 1 renders populated data synchronously when ready.
+  const startBootPrefetch = () => {
+    if (typeof fetch !== 'function' || location.protocol === 'file:') return;
+    const tok = readToken();
+    const loopsEntry = trackPrefetch('/api/v1/loops', tok);
+    loopsEntry.promise.then((res) => {
+      if (res.status !== 200 || tok !== readToken()) return;
+      try {
+        const parsed = JSON.parse(res.body);
+        const first = parsed && Array.isArray(parsed.loops) ? parsed.loops[0] : null;
+        if (!first || typeof first.id !== 'string' || !first.id) return;
+        const detailPath = `/api/v1/loops/${encodeURIComponent(first.id)}`;
+        if (prefetched.has(detailPath)) return;
+        trackPrefetch(detailPath, tok);
+      } catch (_) {}
+    }).catch(() => {});
   };
 
   const openExternal = (raw) => {
@@ -37,16 +97,23 @@
   };
 
   const request = ({ id, method, path, body }) => {
-    const hasBody = body !== undefined && body !== null && body !== '';
-    const init = {
-      method: method || 'GET',
-      credentials: 'same-origin',
-      headers: authHeaders(hasBody),
-      body: hasBody ? body : undefined,
-    };
-    fetch(path, init)
-      .then(async (r) => push({ id, status: r.status, body: await r.text() }))
-      .catch((e) => push({ id, status: 0, body: JSON.stringify({ code: 'offline', message: String(e) }) }));
+    const verb = (method || 'GET').toUpperCase();
+    if (verb !== 'GET') {
+      prefetched.clear();
+    } else if (prefetched.has(path)) {
+      const entry = prefetched.get(path);
+      prefetched.delete(path);
+      if (entry && entry.token === readToken() && (Date.now() - entry.ts) <= PREFETCH_TTL_MS) {
+        bootPrefetchUsed = true;
+        if (entry.resolved !== null) {
+          push({ id, status: entry.resolved.status, body: entry.resolved.body });
+        } else {
+          entry.promise.then((res) => push({ id, status: res.status, body: res.body }));
+        }
+        return;
+      }
+    }
+    fetchResponse(verb, path, body).then((res) => push({ id, status: res.status, body: res.body }));
   };
 
   let sseAbort = null;
@@ -82,6 +149,11 @@
       }
       if (hasConnectedOnce) {
         push({ sse: '{}', event: 'reconnected' });
+      } else if (bootPrefetchUsed) {
+        // Reconcile any mutations that landed between boot prefetch and SSE open.
+        prefetched.clear();
+        bootPrefetchUsed = false;
+        push({ sse: '{}', event: 'connected' });
       }
       hasConnectedOnce = true;
       const reader = resp.body.getReader();
@@ -122,6 +194,7 @@
       if (name === 'open_loop.answers') return answers.length ? JSON.stringify(answers.splice(0)) : '';
       if (name === 'open_loop.origin') return location.origin;
       if (name === 'open_loop.has_token') return readToken() ? '1' : '';
+      if (name === 'open_loop.initial_dark') return initialDark();
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
@@ -132,4 +205,6 @@
       if (prior.tell) prior.tell(name, arg);
     },
   };
+
+  startBootPrefetch();
 })();
