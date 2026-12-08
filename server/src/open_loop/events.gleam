@@ -6,7 +6,9 @@ import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
+import gleam/otp/supervision
 import mist
 
 pub type Event {
@@ -35,20 +37,44 @@ type State {
   State(epoch: String, seq: Int, subscribers: List(Subscriber))
 }
 
-pub fn start() -> Result(actor.Started(Hub), actor.StartError) {
+pub fn from_name(name: process.Name(Message)) -> Hub {
+  Hub(subject: process.named_subject(name))
+}
+
+fn start_with_name(
+  name: Option(process.Name(Message)),
+) -> Result(actor.Started(Hub), actor.StartError) {
   let epoch = random_hex(6)
-  actor.new_with_initialiser(1000, fn(self) {
-    let selector =
-      process.new_selector()
-      |> process.select(self)
-      |> process.select_monitors(Gone)
-    actor.initialised(State(epoch:, seq: 0, subscribers: []))
-    |> actor.selecting(selector)
-    |> actor.returning(Hub(self))
-    |> Ok
-  })
-  |> actor.on_message(handle)
-  |> actor.start
+  let builder =
+    actor.new_with_initialiser(1000, fn(self) {
+      let selector =
+        process.new_selector()
+        |> process.select(self)
+        |> process.select_monitors(Gone)
+      let handle = case name {
+        Some(n) -> from_name(n)
+        None -> Hub(self)
+      }
+      actor.initialised(State(epoch:, seq: 0, subscribers: []))
+      |> actor.selecting(selector)
+      |> actor.returning(handle)
+      |> Ok
+    })
+    |> actor.on_message(handle)
+  case name {
+    Some(n) -> builder |> actor.named(n) |> actor.start
+    None -> builder |> actor.start
+  }
+}
+
+pub fn start() -> Result(actor.Started(Hub), actor.StartError) {
+  start_with_name(None)
+}
+
+pub fn supervised(
+  name: process.Name(Message),
+) -> supervision.ChildSpecification(Hub) {
+  supervision.worker(fn() { start_with_name(Some(name)) })
 }
 
 pub fn publish(hub: Hub, event: Event) -> Nil {

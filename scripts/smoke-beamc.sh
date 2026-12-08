@@ -82,11 +82,15 @@ oapi = json.loads(oapi_raw)
 assert st == 200 and oapi["openapi"] == "3.1.0", oapi
 assert "/api/v1/loops" in oapi["paths"], oapi["paths"].keys()
 
+# Anti-DNS-rebinding guard: non-loopback Host header must be rejected with 403
+st, _, _ = req("GET", "/api/v1/loops", headers={"host": "evil.example.com"})
+assert st == 403, f"expected 403 for non-loopback Host header, got {st}"
+
 # CSRF simple-request guard: text/plain POST must be rejected with 415
 st, _, _ = req("POST", "/api/v1/loops", '{"name":"x"}', headers={"content-type": "text/plain"})
 assert st == 415, f"expected 415 for text/plain POST, got {st}"
 
-# REST CRUD via ops.gleam
+# REST CRUD + full 4-stage pipeline to converged via ops.gleam
 st, _, created_raw = req("POST", "/api/v1/loops", {
     "name": "Checkout p95 Latency",
     "repo": "acme/storefront",
@@ -94,6 +98,7 @@ st, _, created_raw = req("POST", "/api/v1/loops", {
     "metric_name": "checkout_p95_ms",
     "target_value": 250,
     "baseline_value": 480,
+    "sandbox_driver": "local",
 })
 assert st == 201, f"create loop status={st} body={created_raw}"
 loop = json.loads(created_raw)["loop"]
@@ -103,6 +108,63 @@ assert loop["stage"] == "observing", loop
 st, _, listed_raw = req("GET", "/api/v1/loops")
 listed = json.loads(listed_raw)["loops"]
 assert any(item["id"] == loop_id for item in listed), listed
+
+# Stage 1: Signal -> Suggestion
+st, _, _ = req("POST", f"/api/v1/loops/{loop_id}/signals", {
+    "source": "probe",
+    "summary": "checkout p95 latency at 490ms",
+    "metric_value": 490,
+    "severity": "warn",
+})
+assert st == 201, f"signal ingest status={st}"
+
+st, _, adv1_raw = req("POST", f"/api/v1/loops/{loop_id}/advance", {})
+adv1 = json.loads(adv1_raw)
+assert st == 200 and adv1["loop"]["stage"] == "suggesting", adv1
+sug_id = adv1["suggestion"]["id"]
+
+# Stage 2: Select Suggestion -> Solution Plan
+st, _, sel_raw = req("POST", f"/api/v1/loops/{loop_id}/suggestions/{sug_id}/select", {})
+sel = json.loads(sel_raw)
+assert st == 200 and sel["loop"]["stage"] == "planning", sel
+sol_id = sel["solution"]["id"]
+
+# Stage 3: Approve Solution -> Async Sandbox Build -> Dry-Run PR Ref (NEVER auto-merged)
+st, _, app_raw = req("POST", f"/api/v1/loops/{loop_id}/solutions/{sol_id}/approve", {})
+app = json.loads(app_raw)
+assert st == 202 and app["loop"]["stage"] == "building" and app["run"]["status"] == "running", app
+run_id = app["run"]["id"]
+
+for _ in range(50):
+    st, _, detail_raw = req("GET", f"/api/v1/loops/{loop_id}")
+    detail = json.loads(detail_raw)
+    if detail["loop"]["stage"] == "awaiting_pr_review":
+        break
+    time.sleep(0.05)
+else:
+    sys.exit(f"smoke-beamc: async build did not reach awaiting_pr_review: {detail}")
+
+assert detail["loop"]["active_pr_url"].startswith("dry-run://"), detail["loop"]
+assert any(r["id"] == run_id and r["status"] == "dry_run_ready" for r in detail["runs"]), detail["runs"]
+
+# Stage 4: Human Merge Recorded + Post-merge Metric -> Reflect -> Converged
+st, _, mrg_raw = req("POST", f"/api/v1/loops/{loop_id}/runs/{run_id}/merged", {"commit_sha": "a1b2c3d"})
+mrg = json.loads(mrg_raw)
+assert st == 200 and mrg["loop"]["stage"] == "reflecting", mrg
+
+st, _, _ = req("POST", f"/api/v1/loops/{loop_id}/signals", {
+    "source": "probe",
+    "summary": "post-merge checkout p95 dropped to 210ms",
+    "metric_value": 210,
+    "severity": "info",
+})
+assert st == 201
+
+st, _, ref_raw = req("POST", f"/api/v1/loops/{loop_id}/advance", {})
+ref = json.loads(ref_raw)
+assert st == 200 and ref["loop"]["stage"] == "converged", ref
+assert ref["reflection"]["merge_commit_sha"] == "a1b2c3d", ref
+assert ref["reflection"]["verdict"] == "improved", ref
 
 # Streamable HTTP MCP full client handshake
 st, _, _ = req("GET", "/mcp")
@@ -120,7 +182,17 @@ assert st == 200 and json.loads(ping_raw)["result"] == {}
 st, _, tools_raw = req("POST", "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
 tools = json.loads(tools_raw)["result"]["tools"]
 tool_names = {t["name"] for t in tools}
-assert {"loop_list", "loop_create", "loop_get", "signal_ingest"}.issubset(tool_names), tool_names
+assert {
+    "loop_list",
+    "loop_create",
+    "loop_get",
+    "loop_advance",
+    "signal_ingest",
+    "suggestion_select",
+    "solution_approve",
+    "run_record_merge",
+    "reflection_list",
+}.issubset(tool_names), tool_names
 
 st, _, call_raw = req("POST", "/mcp", {
     "jsonrpc": "2.0",
@@ -130,7 +202,7 @@ st, _, call_raw = req("POST", "/mcp", {
 })
 call_res = json.loads(call_raw)
 assert st == 200 and not call_res["result"].get("isError"), call_res
-print("smoke-beamc: HTTP + embedded web + ETag 304 + CSRF + OpenAPI + REST + MCP handshake ok")
+print("smoke-beamc: DNS-rebinding + 4-stage loop + embedded web + ETag 304 + CSRF + OpenAPI + MCP ok")
 PY
 
 kill -TERM "$SERVER_PID"

@@ -1,11 +1,7 @@
-// Pure 4-stage Open Loop state machine, safety invariants, and metric evaluator.
+// Pure read-only UI projection types, wire decoders, and metric progress helpers.
 //
-// Invariants (designed for #verify compatibility — integer timestamps, no closures, no IO):
-//   1. Building NEVER transitions directly to Reflecting or Converged (no auto-merge).
-//   2. AwaitingPrReview enters Reflecting ONLY on explicit HumanMergedPr with non-blank SHA.
-//   3. Pause preserves `paused_from` and Resume restores the exact prior stage.
-//   4. Planning cannot enter Building while an active PR already exists.
-//   5. Cycle count never exceeds max_cycles.
+// SSOT rule: All loop state transitions live exclusively on the server in
+// `server/src/open_loop/model.gleam`. The UI never duplicates state-machine transitions.
 
 import "json"
 
@@ -18,20 +14,6 @@ pub enum LoopStage {
   Reflecting
   Converged
   Paused
-}
-
-pub enum LoopEvent {
-  SignalsReady
-  SuggestionSelected
-  SolutionApproved
-  PrOpened(String)
-  BuildFailed(String)
-  HumanMergedPr(String)
-  PrClosedWithoutMerge
-  GoalConverged
-  ContinueNextCycle
-  PauseRequested
-  ResumeRequested
 }
 
 pub enum MetricVerdict {
@@ -93,94 +75,6 @@ pub fn pipeline_step(stage : LoopStage) -> Int {
     LoopStage::Building | LoopStage::AwaitingPrReview => 2
     LoopStage::Reflecting | LoopStage::Converged => 3
     LoopStage::Paused => 0
-  }
-}
-
-fn is_blank(s : String) -> Bool {
-  s.trim() == ""
-}
-
-///| Pure state transition enforcing human-in-the-loop PR safety, pause preservation, and cycle bounds.
-pub fn transition(loop_item : LoopItem, ev : LoopEvent, now_ms : Int64) -> Result[LoopItem, String] {
-  match (loop_item.stage, ev) {
-    (LoopStage::Paused, LoopEvent::PauseRequested) => Err("already paused")
-    (LoopStage::Converged, LoopEvent::PauseRequested) => Err("cannot pause converged loop")
-    (prior, LoopEvent::PauseRequested) => Ok({
-      ..loop_item,
-      stage: LoopStage::Paused,
-      paused_from: Some(prior),
-      updated_at_ms: now_ms,
-    })
-    (LoopStage::Paused, LoopEvent::ResumeRequested) => {
-      let restored = match loop_item.paused_from {
-        Some(s) => s
-        None => LoopStage::Observing
-      }
-      Ok({ ..loop_item, stage: restored, paused_from: None, updated_at_ms: now_ms })
-    }
-    (LoopStage::Observing, LoopEvent::SignalsReady) => Ok({
-      ..loop_item,
-      stage: LoopStage::Suggesting,
-      updated_at_ms: now_ms,
-    })
-    (LoopStage::Suggesting, LoopEvent::SuggestionSelected) => Ok({
-      ..loop_item,
-      stage: LoopStage::Planning,
-      updated_at_ms: now_ms,
-    })
-    (LoopStage::Planning, LoopEvent::SolutionApproved) =>
-    match loop_item.active_pr_url {
-      Some(_) => Err("active PR already open")
-      None => Ok({ ..loop_item, stage: LoopStage::Building, updated_at_ms: now_ms })
-    }
-    (LoopStage::Building, LoopEvent::PrOpened(url)) =>
-    if is_blank(url) {
-      Err("pr_url must not be empty")
-    } else {
-      Ok({
-        ..loop_item,
-        stage: LoopStage::AwaitingPrReview,
-        active_pr_url: Some(url.trim()),
-        updated_at_ms: now_ms,
-      })
-    }
-    (LoopStage::Building, LoopEvent::BuildFailed(_)) => Ok({
-      ..loop_item,
-      stage: LoopStage::Observing,
-      active_pr_url: None,
-      updated_at_ms: now_ms,
-    })
-    (LoopStage::AwaitingPrReview, LoopEvent::HumanMergedPr(sha)) =>
-    if is_blank(sha) {
-      Err("merge commit sha must not be empty")
-    } else {
-      Ok({ ..loop_item, stage: LoopStage::Reflecting, updated_at_ms: now_ms })
-    }
-    (LoopStage::AwaitingPrReview, LoopEvent::PrClosedWithoutMerge) => Ok({
-      ..loop_item,
-      stage: LoopStage::Observing,
-      active_pr_url: None,
-      updated_at_ms: now_ms,
-    })
-    (LoopStage::Reflecting, LoopEvent::GoalConverged) => Ok({
-      ..loop_item,
-      stage: LoopStage::Converged,
-      active_pr_url: None,
-      updated_at_ms: now_ms,
-    })
-    (LoopStage::Reflecting, LoopEvent::ContinueNextCycle) =>
-    if loop_item.cycle >= loop_item.max_cycles {
-      Err("max_cycles reached")
-    } else {
-      Ok({
-        ..loop_item,
-        stage: LoopStage::Observing,
-        cycle: loop_item.cycle + 1L,
-        active_pr_url: None,
-        updated_at_ms: now_ms,
-      })
-    }
-    _ => Err("invalid transition")
   }
 }
 
