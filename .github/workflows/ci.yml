@@ -110,21 +110,21 @@ jobs:
         run: bash scripts/ci-lanes.sh
 
       - name: Save OTP, Gleam and rebar3
-        if: steps.beam.outputs.cache-hit != 'true'
+        if: always() && steps.beam.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/.setup-beam
           key: ${{ steps.beam.outputs.cache-primary-key }}
 
       - name: Save beamc
-        if: steps.beamc.outputs.cache-hit != 'true'
+        if: always() && steps.beamc.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/open-loop/beamc-*
           key: ${{ steps.beamc.outputs.cache-primary-key }}
 
       - name: Save OTP source
-        if: steps.otp-src.outputs.cache-hit != 'true'
+        if: always() && steps.otp-src.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/open-loop/otp-src-*

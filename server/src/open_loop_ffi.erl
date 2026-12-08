@@ -9,7 +9,8 @@
     read_file/1,
     write_atomic/2,
     list_json_files/1,
-    delete_file/1
+    delete_file/1,
+    remove_dir_recursive/1
 ]).
 
 plain_arguments() ->
@@ -50,7 +51,7 @@ write_atomic(Path, Content) ->
         ok ->
             Suffix = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(6), lowercase)),
             Tmp = PathStr ++ ".tmp." ++ Suffix,
-            case file:write_file(Tmp, Content) of
+            case write_and_sync(Tmp, Content) of
                 ok ->
                     case file:rename(Tmp, PathStr) of
                         ok -> {ok, nil};
@@ -64,6 +65,19 @@ write_atomic(Path, Content) ->
             end;
         {error, Reason} ->
             {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
+    end.
+
+write_and_sync(Tmp, Content) ->
+    case file:open(Tmp, [write, binary, raw]) of
+        {ok, Fd} ->
+            Res = case file:write(Fd, Content) of
+                ok -> file:sync(Fd);
+                Err -> Err
+            end,
+            _ = file:close(Fd),
+            Res;
+        Err ->
+            Err
     end.
 
 list_json_files(Dir) ->
@@ -81,6 +95,13 @@ list_json_files(Dir) ->
 
 delete_file(Path) ->
     case file:delete(unicode:characters_to_list(Path)) of
+        ok -> {ok, nil};
+        {error, enoent} -> {ok, nil};
+        {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
+    end.
+
+remove_dir_recursive(Dir) ->
+    case file:del_dir_r(unicode:characters_to_list(Dir)) of
         ok -> {ok, nil};
         {error, enoent} -> {ok, nil};
         {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}

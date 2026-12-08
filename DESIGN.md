@@ -22,7 +22,7 @@ Unlike one-shot coding assistants that stop when a pull request is opened, Open 
   - `ui/packages/loop_core`: Pure Pion 4-stage loop state machine (`Observing → Suggesting → Planning → Building → AwaitingPR → Reflecting → Converged | Paused`), metric evaluator, and JSON protocol codecs. Designed for `#verify` compatibility: no closures or `World`, integer timestamps/basis-points, and mechanical enforcement of the no-auto-merge and single-active-build invariants.
   - `ui/packages/loop_ui`: Invar Apple dual-layer UI using `packages/lg` exclusively — solid paper surfaces (`lg::SurfaceCard` / `lg::SurfaceSection`) for signals, metric sparklines, solution tradeoffs, PR diffs, and reflection verdicts; floating Liquid Glass navigation and action capsules (`lg::PageShell`, `lg::BarPillGroup`, `lg::LiquidButton`) above scrolling content. Zero hand-rolled `Glass::liquid`, verified by `lg::assert_apple_ui`.
   - `ui/packages/loop_web`: `wasm32` + WebGL2 browser entry point + thin `open_loop.js` bridge (`/api/v1/*` fetch + `/api/v1/events` SSE).
-  - `ui/packages/loop_shots`: Native offscreen PNG verification via `film::picture` (Apple Metal / Linux EGL+GLES3).
+  - `ui/packages/loop_shots` *(Phase 2)*: Native offscreen PNG verification via `film::picture` (Apple Metal / Linux EGL+GLES3).
 
 ## 3. Repository Layout
 
@@ -83,7 +83,8 @@ Reflecting ◀──(human merged PR & deployed)── AwaitingPR ◀──(PR o
   1. `Building` can only transition to `AwaitingPR` (with a PR URL/number) or back to `Observing` on failure — never directly to `Merged` or `Reflecting`.
   2. `AwaitingPR` can only transition to `Reflecting` upon explicit `HumanMergedPr` evidence.
   3. At most one active `BuildRun` per loop at any time.
-  4. Cycle count and spend never exceed `max_cycles` / `budget_cents` caps.
+  4. Cycle count never exceeds `max_cycles` (with optional spend caps in Phase 1).
+  5. Pause preserves `paused_from` and Resume restores the exact prior stage (no orphaned PRs or duplicate builds).
 
 ## 5. Phased Execution Roadmap
 

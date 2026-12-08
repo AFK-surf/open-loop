@@ -8,8 +8,6 @@ import "ui"
 
 pub enum ApiCmd {
   FetchLoops
-  PauseLoop(String)
-  ResumeLoop(String)
 }
 
 pub enum ApiEvent {
@@ -38,8 +36,6 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
   self.next_id.v = id + 1
   let (method, path) = match cmd {
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops")
-    ApiCmd::PauseLoop(loop_id) => ("POST", "/api/v1/loops/\{loop_id}/pause")
-    ApiCmd::ResumeLoop(loop_id) => ("POST", "/api/v1/loops/\{loop_id}/resume")
   }
   self.pending.set(id, emit)
   let payload = "{\"id\":\{id},\"method\":\"\{method}\",\"path\":\"\{path}\"}"
@@ -73,7 +69,7 @@ pub fn Transport::poll(self : Transport) -> Unit {
                     if status >= 200 && status < 300 {
                       match loop_core::decode_loops_response(body) {
                         Ok(loops) => emit(ApiEvent::LoopsLoaded(loops))
-                        Err(_) => emit(ApiEvent::SseRefresh)
+                        Err(msg) => emit(ApiEvent::RequestFailed("decode error: \{msg}"))
                       }
                     } else {
                       emit(ApiEvent::RequestFailed("HTTP \{status}"))
@@ -97,22 +93,28 @@ pub struct App {
   pub worker : ui::Worker[ApiCmd, ApiEvent]
   pub loops_data : signals::Ref[Array[loop_core::LoopItem]]
   pub loops_rev : signals::Signal[Int]
-  pub selected_id : signals::Signal[String]
   pub dark : signals::Signal[Bool]
   pub status_line : signals::Signal[String]
   pub live_mode : Bool
 }
 
-pub fn App::new(worker : ui::Worker[ApiCmd, ApiEvent], live_mode~ : Bool = true) -> App {
-  let seed = loop_core::showcase_loops()
-  let first_id = if seed.length() > 0 { seed[0].id } else { "" }
+pub fn App::new(
+  worker : ui::Worker[ApiCmd, ApiEvent],
+  live_mode~ : Bool = true,
+  initial_loops~ : Array[loop_core::LoopItem] = [],
+) -> App {
+  let seed = if live_mode { [] } else { initial_loops }
+  let initial_status = if live_mode {
+    "Connecting · L4ES sandbox · Human PR gate active"
+  } else {
+    "Ready · L4ES sandbox · Human PR gate active"
+  }
   let app = App::{
     worker: worker,
     loops_data: signals::ref_new(seed),
     loops_rev: signals::signal(1),
-    selected_id: signals::signal(first_id),
     dark: signals::signal(false),
-    status_line: signals::signal("Ready · L4ES sandbox · Human PR gate active"),
+    status_line: signals::signal(initial_status),
     live_mode: live_mode,
   }
   worker.bind(fn(ev : ApiEvent) -> Unit { app.on_event(ev) })
@@ -126,6 +128,11 @@ pub fn App::loop_ids(self : App) -> Array[String] {
     out.push(item.id)
   }
   out
+}
+
+pub fn App::has_loops(self : App) -> Bool {
+  let _ = self.loops_rev.get()
+  self.loops_data.v.length() > 0
 }
 
 pub fn App::find_loop(self : App, id : String) -> Option[loop_core::LoopItem] {
@@ -157,28 +164,28 @@ pub fn App::toggle_dark(self : App) -> Unit {
 pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
   match ev {
     ApiEvent::LoopsLoaded(items) => {
+      self.loops_data.v = items
+      self.loops_rev.set(self.loops_rev.untracked() + 1)
       if items.length() > 0 {
-        self.loops_data.v = items
-        self.loops_rev.set(self.loops_rev.untracked() + 1)
-        if self.selected_id.untracked() == "" {
-          self.selected_id.set(items[0].id)
-        }
         self.status_line.set("\{items.length()} active loops · L4ES sandbox · No auto-merge")
       } else {
-        self.status_line.set("No loops yet · Create via API or MCP (/mcp)")
+        self.status_line.set("No loops configured yet · Create via REST /api/v1/loops or MCP /mcp")
       }
     }
-    ApiEvent::RequestFailed(msg) => self.status_line.set("Offline preview (\{msg})")
+    ApiEvent::RequestFailed(msg) => {
+      self.loops_data.v = []
+      self.loops_rev.set(self.loops_rev.untracked() + 1)
+      self.status_line.set("Unable to load loops (\{msg})")
+    }
     ApiEvent::SseRefresh => self.refresh()
   }
 }
 
-pub fn mock_app() -> App {
+pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()) -> App {
   let worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
     match cmd {
-      ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(loop_core::showcase_loops()))
-      ApiCmd::PauseLoop(_) | ApiCmd::ResumeLoop(_) => emit(ApiEvent::LoopsLoaded(loop_core::showcase_loops()))
+      ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
     }
   })
-  App::new(worker, live_mode=false)
+  App::new(worker, live_mode=false, initial_loops=seed)
 }

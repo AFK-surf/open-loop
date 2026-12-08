@@ -1,8 +1,9 @@
-//// Core domain model, L4ES sandbox configuration, and state-machine invariants.
+//// Core domain model, L4ES sandbox configuration, input validation, and state-machine invariants.
 
 import gleam/dynamic/decode.{type Decoder}
 import gleam/int
 import gleam/json.{type Json}
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 
@@ -55,6 +56,7 @@ pub type Loop {
     repo: String,
     template: LoopTemplate,
     stage: LoopStage,
+    paused_from: Option(LoopStage),
     metric_name: String,
     target_value: Int,
     baseline_value: Int,
@@ -139,6 +141,84 @@ pub fn default_sandbox() -> SandboxConfig {
   )
 }
 
+/// Strictly validate `owner/name` repository format (no traversal, whitespace, or shell metacharacters).
+pub fn validate_repo(raw: String) -> Result(String, String) {
+  let trimmed = string.trim(raw)
+  case string.split(trimmed, "/") {
+    [owner, name] ->
+      case
+        is_safe_slug(owner, 64)
+        && is_safe_slug(name, 100)
+        && owner != "."
+        && owner != ".."
+        && name != "."
+        && name != ".."
+      {
+        True -> Ok(trimmed)
+        False -> Error("repo must match owner/name with [A-Za-z0-9._-] only")
+      }
+    _ -> Error("repo must be in owner/name format")
+  }
+}
+
+/// Strictly validate L4ES SSH front-door target template `{name}.<workspace>@<host>`.
+pub fn validate_l4es_target(raw: String) -> Result(String, String) {
+  let trimmed = string.trim(raw)
+  case string.length(trimmed) <= 160 && string.starts_with(trimmed, "{name}.") {
+    False -> Error("l4es_target must start with '{name}.' and be <= 160 chars")
+    True -> {
+      let rest = string.drop_start(trimmed, 7)
+      case string.split(rest, "@") {
+        [workspace, host] ->
+          case
+            is_safe_slug(workspace, 64)
+            && is_safe_hostname(host)
+            && !string.contains(host, "..")
+          {
+            True -> Ok(trimmed)
+            False ->
+              Error(
+                "l4es_target must match {name}.<workspace>@<host> with safe characters only",
+              )
+          }
+        _ -> Error("l4es_target must match {name}.<workspace>@<host>")
+      }
+    }
+  }
+}
+
+fn is_safe_slug(s: String, max_len: Int) -> Bool {
+  let len = string.length(s)
+  len > 0
+  && len <= max_len
+  && list.all(string.to_utf_codepoints(s), fn(cp) {
+    let n = string.utf_codepoint_to_int(cp)
+    { n >= 48 && n <= 57 }
+    || { n >= 65 && n <= 90 }
+    || { n >= 97 && n <= 122 }
+    || n == 45
+    || n == 46
+    || n == 95
+  })
+}
+
+fn is_safe_hostname(s: String) -> Bool {
+  let len = string.length(s)
+  len > 0
+  && len <= 128
+  && !string.starts_with(s, "-")
+  && !string.starts_with(s, ".")
+  && !string.ends_with(s, ".")
+  && list.all(string.to_utf_codepoints(s), fn(cp) {
+    let n = string.utf_codepoint_to_int(cp)
+    { n >= 48 && n <= 57 }
+    || { n >= 65 && n <= 90 }
+    || { n >= 97 && n <= 122 }
+    || n == 45
+    || n == 46
+  })
+}
+
 pub fn stage_to_string(stage: LoopStage) -> String {
   case stage {
     Observing -> "observing"
@@ -190,7 +270,8 @@ pub fn template_from_string(s: String) -> Result(LoopTemplate, String) {
 /// Core state transition enforcing the hard safety invariants:
 ///   1. Building NEVER transitions directly to Reflecting or Converged (no auto-merge).
 ///   2. AwaitingPrReview enters Reflecting ONLY on explicit HumanMergedPr.
-///   3. Cycle count never exceeds max_cycles.
+///   3. Pause preserves `paused_from` and Resume restores the exact prior stage (no orphaned PRs or duplicate builds).
+///   4. Cycle count never exceeds max_cycles.
 pub fn transition(
   loop: Loop,
   event: LoopEvent,
@@ -201,10 +282,22 @@ pub fn transition(
       case loop.stage {
         Paused -> Error("loop is already paused")
         Converged -> Error("cannot pause a converged loop")
-        _ -> Ok(Loop(..loop, stage: Paused, updated_at_ms: now_ms))
+        prior ->
+          Ok(
+            Loop(
+              ..loop,
+              stage: Paused,
+              paused_from: Some(prior),
+              updated_at_ms: now_ms,
+            ),
+          )
       }
-    Paused, ResumeRequested ->
-      Ok(Loop(..loop, stage: Observing, updated_at_ms: now_ms))
+    Paused, ResumeRequested -> {
+      let restored = option.unwrap(loop.paused_from, Observing)
+      Ok(
+        Loop(..loop, stage: restored, paused_from: None, updated_at_ms: now_ms),
+      )
+    }
     Observing, SignalsReady ->
       Ok(Loop(..loop, stage: Suggesting, updated_at_ms: now_ms))
     Suggesting, SuggestionSelected ->
@@ -307,6 +400,10 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("repo", json.string(l.repo)),
     #("template", json.string(template_to_string(l.template))),
     #("stage", json.string(stage_to_string(l.stage))),
+    #(
+      "paused_from",
+      json.nullable(l.paused_from, fn(s) { json.string(stage_to_string(s)) }),
+    ),
     #("metric_name", json.string(l.metric_name)),
     #("target_value", json.int(l.target_value)),
     #("baseline_value", json.int(l.baseline_value)),
@@ -326,6 +423,11 @@ pub fn loop_decoder() -> Decoder(Loop) {
   use repo <- decode.field("repo", decode.string)
   use template_raw <- decode.field("template", decode.string)
   use stage_raw <- decode.field("stage", decode.string)
+  use paused_from_raw <- decode.optional_field(
+    "paused_from",
+    None,
+    decode.optional(decode.string),
+  )
   use metric_name <- decode.field("metric_name", decode.string)
   use target_value <- decode.field("target_value", decode.int)
   use baseline_value <- decode.field("baseline_value", decode.int)
@@ -339,14 +441,27 @@ pub fn loop_decoder() -> Decoder(Loop) {
   use sandbox <- decode.field("sandbox", sandbox_decoder())
   use created_at_ms <- decode.field("created_at_ms", decode.int)
   use updated_at_ms <- decode.field("updated_at_ms", decode.int)
-  case template_from_string(template_raw), stage_from_string(stage_raw) {
-    Ok(template), Ok(stage) ->
+  let paused_from_res = case paused_from_raw {
+    None -> Ok(None)
+    Some(s) ->
+      case stage_from_string(s) {
+        Ok(st) -> Ok(Some(st))
+        Error(e) -> Error(e)
+      }
+  }
+  case
+    template_from_string(template_raw),
+    stage_from_string(stage_raw),
+    paused_from_res
+  {
+    Ok(template), Ok(stage), Ok(paused_from) ->
       decode.success(Loop(
         id:,
         name:,
         repo:,
         template:,
         stage:,
+        paused_from:,
         metric_name:,
         target_value:,
         baseline_value:,
@@ -358,8 +473,9 @@ pub fn loop_decoder() -> Decoder(Loop) {
         created_at_ms:,
         updated_at_ms:,
       ))
-    Error(e), _ -> decode.failure(placeholder_loop(), e)
-    _, Error(e) -> decode.failure(placeholder_loop(), e)
+    Error(e), _, _ -> decode.failure(placeholder_loop(), e)
+    _, Error(e), _ -> decode.failure(placeholder_loop(), e)
+    _, _, Error(e) -> decode.failure(placeholder_loop(), e)
   }
 }
 
@@ -370,6 +486,7 @@ fn placeholder_loop() -> Loop {
     repo: "",
     template: Custom,
     stage: Observing,
+    paused_from: None,
     metric_name: "",
     target_value: 0,
     baseline_value: 0,

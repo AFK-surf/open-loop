@@ -13,7 +13,8 @@ PION = "scripts/pion-env.sh"
 UI = "ui/pion.toml"
 WEB = "ui/packages/loop_web/pion.toml"
 AGENTS = "AGENTS.md"
-FILES = [CI, LANES, BEAMC, BUILD, OTP_SRC, PION, UI, WEB, AGENTS]
+HTTP_GLEAM = "server/src/open_loop/http.gleam"
+FILES = [CI, LANES, BEAMC, BUILD, OTP_SRC, PION, UI, WEB, AGENTS, HTTP_GLEAM]
 
 
 def strip_kills(text: str) -> str:
@@ -84,6 +85,14 @@ def check(files: dict[str, str]) -> list[str]:
         revs = set(re.findall(r'AFK-surf/invar\.git",\s*rev\s*=\s*"([0-9a-f]+)"', files[manifest_name]))
         need(revs == {invar_rev}, f"{manifest_name} invar rev {revs} != {invar_rev}")
 
+    # Route parity guard: http.gleam must dispatch all /api/v1/* business routes via ops.match_route,
+    # allowing only the /api/v1/events SSE stream outside ops.gleam.
+    http_src = files[HTTP_GLEAM]
+    need("ops.match_route(" in http_src, f"{HTTP_GLEAM} must dispatch /api/v1/* through ops.match_route")
+    hand_api_routes = re.findall(r'\["api",\s*"v1",\s*"([^"]+)"', http_src)
+    extra_routes = [r for r in hand_api_routes if r != "events"]
+    need(not extra_routes, f"{HTTP_GLEAM} bypasses ops.gleam with hand-written /api/v1/ routes: {extra_routes}")
+
     return errors
 
 
@@ -96,6 +105,7 @@ def self_test(root: pathlib.Path) -> int:
         ("timeout > 3 rejected", CI, lambda s: s.replace("timeout-minutes: 3", "timeout-minutes: 10")),
         ("pin drift rejected", PION, lambda s: s.replace("export PION_REV=", "export PION_REV=deadbeef")),
         ("cargo rejected", BUILD, lambda s: s + "\ncargo build\n"),
+        ("hand-written api route rejected", HTTP_GLEAM, lambda s: s + '\n    Get, ["api", "v1", "secret"] -> todo\n'),
     ]
     for label, target, fn in muts:
         mut = dict(base)

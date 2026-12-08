@@ -1,9 +1,10 @@
 import "lg"
+import "loop_core"
 import "ui"
 import "view"
 
-fn tester(w : Double, h : Double) -> (ui::Tester, App) {
-  let app = mock_app()
+fn tester(w : Double, h : Double, seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()) -> (ui::Tester, App) {
+  let app = mock_app(seed=seed)
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=w, h=h, theme=lg::ui_theme)
   t.frames(16)
   (t, app)
@@ -19,6 +20,17 @@ test "control plane passes Apple UI gate in light and dark mode on desktop and m
     lg::assert_apple_ui(t, label="open_loop_dark")
     t.dispose()
   }
+}
+
+test "empty state passes Apple UI gate and live mode never seeds fake data" {
+  let live_worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
+  let live_app = App::new(live_worker, live_mode=true)
+  debug_assert(!live_app.has_loops(), "live mode must start empty, never with demo data")
+
+  let (t, app) = tester(1440.0, 900.0, seed=[])
+  debug_assert(!app.has_loops(), "empty seed must render empty state")
+  lg::assert_apple_ui(t, label="open_loop_empty")
+  t.dispose()
 }
 
 test "chrome uses floating liquid glass only in the navigation bar" {

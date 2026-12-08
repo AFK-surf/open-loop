@@ -18,7 +18,7 @@ import open_loop/model.{Loop, Observing, PauseRequested, ResumeRequested, Signal
 import open_loop/store.{type Store}
 
 pub type Context {
-  Context(store: Store, hub: Hub, version: String)
+  Context(store: Store, hub: Hub, version: String, auth_token: Option(String))
 }
 
 pub type ParamType {
@@ -60,10 +60,16 @@ pub type Op {
     mcp_name: String,
     method: Method,
     path: String,
+    success_status: Int,
     summary: String,
     params: List(Param),
     run: fn(Context, Dict(String, Dynamic)) -> Result(OpResult, Failure),
   )
+}
+
+pub type McpReply {
+  McpJson(status: Int, body: Json)
+  McpAccepted
 }
 
 pub fn all() -> List(Op) {
@@ -73,6 +79,7 @@ pub fn all() -> List(Op) {
       mcp_name: "health_get",
       method: Get,
       path: "/api/v1/health",
+      success_status: 200,
       summary: "Return server status, version, and sandbox driver defaults",
       params: [],
       run: run_health,
@@ -82,6 +89,7 @@ pub fn all() -> List(Op) {
       mcp_name: "template_list",
       method: Get,
       path: "/api/v1/templates",
+      success_status: 200,
       summary: "List built-in continuous optimization loop templates",
       params: [],
       run: run_template_list,
@@ -91,6 +99,7 @@ pub fn all() -> List(Op) {
       mcp_name: "loop_list",
       method: Get,
       path: "/api/v1/loops",
+      success_status: 200,
       summary: "List all configured optimization loops",
       params: [],
       run: run_loop_list,
@@ -100,6 +109,7 @@ pub fn all() -> List(Op) {
       mcp_name: "loop_create",
       method: Post,
       path: "/api/v1/loops",
+      success_status: 201,
       summary: "Create a new continuous optimization loop",
       params: [
         Param("name", Body, Str, True, "Human-readable loop name"),
@@ -142,7 +152,8 @@ pub fn all() -> List(Op) {
       mcp_name: "loop_get",
       method: Get,
       path: "/api/v1/loops/{id}",
-      summary: "Fetch a single loop and its recent signals",
+      success_status: 200,
+      summary: "Fetch a single loop and its recent signals (up to 50)",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_get,
     ),
@@ -151,7 +162,8 @@ pub fn all() -> List(Op) {
       mcp_name: "loop_pause",
       method: Post,
       path: "/api/v1/loops/{id}/pause",
-      summary: "Pause an active optimization loop",
+      success_status: 200,
+      summary: "Pause an active optimization loop (preserving prior stage)",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_pause,
     ),
@@ -160,7 +172,8 @@ pub fn all() -> List(Op) {
       mcp_name: "loop_resume",
       method: Post,
       path: "/api/v1/loops/{id}/resume",
-      summary: "Resume a paused optimization loop",
+      success_status: 200,
+      summary: "Resume a paused optimization loop back to its prior stage",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_resume,
     ),
@@ -169,6 +182,7 @@ pub fn all() -> List(Op) {
       mcp_name: "signal_ingest",
       method: Post,
       path: "/api/v1/loops/{id}/signals",
+      success_status: 201,
       summary: "Ingest a live metric or incident signal into a loop",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -177,7 +191,7 @@ pub fn all() -> List(Op) {
           Body,
           Str,
           True,
-          "Signal source (probe, webhook, github, cli, mcp)",
+          "Signal source (probe, webhook, github, cli, mcp, custom)",
         ),
         Param("summary", Body, Str, True, "Concise signal summary"),
         Param(
@@ -202,6 +216,7 @@ pub fn all() -> List(Op) {
       mcp_name: "signal_list",
       method: Get,
       path: "/api/v1/loops/{id}/signals",
+      success_status: 200,
       summary: "List ingested signals for a loop",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_signal_list,
@@ -257,9 +272,12 @@ fn run_loop_create(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  use name <- result.try(req_string(args, "name"))
-  use repo <- result.try(req_string(args, "repo"))
-  use metric_name <- result.try(req_string(args, "metric_name"))
+  use name <- result.try(req_string_bounded(args, "name", 120))
+  use repo_raw <- result.try(req_string_bounded(args, "repo", 160))
+  use repo <- result.try(
+    model.validate_repo(repo_raw) |> result.map_error(InvalidArgument),
+  )
+  use metric_name <- result.try(req_string_bounded(args, "metric_name", 120))
   use target_value <- result.try(req_int(args, "target_value"))
   use baseline_value <- result.try(req_int(args, "baseline_value"))
   let template_str = opt_string(args, "template") |> option.unwrap("custom")
@@ -272,7 +290,13 @@ fn run_loop_create(
     True -> Ok(Nil)
     False -> Error(InvalidArgument("max_cycles must be between 1 and 1000"))
   })
-  let l4es_target = opt_string(args, "l4es_target")
+  use l4es_target <- result.try(case opt_string(args, "l4es_target") {
+    None -> Ok(None)
+    Some(raw) ->
+      model.validate_l4es_target(raw)
+      |> result.map(Some)
+      |> result.map_error(InvalidArgument)
+  })
   let now = now_ms()
   let id = "loop_" <> random_hex(6)
   let default_sbx = model.default_sandbox()
@@ -280,9 +304,10 @@ fn run_loop_create(
     Loop(
       id:,
       name: string.trim(name),
-      repo: string.trim(repo),
+      repo:,
       template:,
       stage: Observing,
+      paused_from: None,
       metric_name: string.trim(metric_name),
       target_value:,
       baseline_value:,
@@ -316,18 +341,23 @@ fn run_loop_get(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  use id <- result.try(req_string(args, "id"))
+  use id <- result.try(req_string_bounded(args, "id", 96))
   use loop <- result.try(
     store.get_loop(ctx.store, id) |> result.map_error(map_store_error),
   )
   use signals <- result.try(
     store.list_signals(ctx.store, id) |> result.map_error(map_store_error),
   )
+  let recent =
+    signals
+    |> list.reverse
+    |> list.take(50)
+    |> list.reverse
   Ok(OpResult(
     status: 200,
     body: json.object([
       #("loop", model.loop_to_json(loop)),
-      #("signals", json.array(signals, model.signal_to_json)),
+      #("signals", json.array(recent, model.signal_to_json)),
     ]),
   ))
 }
@@ -352,16 +382,13 @@ fn transition_loop_op(
   ev: model.LoopEvent,
   event_kind: String,
 ) -> Result(OpResult, Failure) {
-  use id <- result.try(req_string(args, "id"))
-  use loop <- result.try(
-    store.get_loop(ctx.store, id) |> result.map_error(map_store_error),
-  )
+  use id <- result.try(req_string_bounded(args, "id", 96))
   let now = now_ms()
-  use next <- result.try(
-    model.transition(loop, ev, now) |> result.map_error(Conflict),
-  )
   use saved <- result.try(
-    store.put_loop(ctx.store, next) |> result.map_error(map_store_error),
+    store.update_loop(ctx.store, id, fn(loop) {
+      model.transition(loop, ev, now)
+    })
+    |> result.map_error(map_store_error),
   )
   events.publish(
     ctx.hub,
@@ -382,34 +409,49 @@ fn run_signal_ingest(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  use loop_id <- result.try(req_string(args, "id"))
-  use loop <- result.try(
-    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
-  )
-  use source <- result.try(req_string(args, "source"))
-  use summary <- result.try(req_string(args, "summary"))
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use source_raw <- result.try(req_string_bounded(args, "source", 32))
+  let source = string.lowercase(string.trim(source_raw))
+  use _ <- result.try(case source {
+    "probe" | "webhook" | "github" | "cli" | "mcp" | "custom" -> Ok(Nil)
+    other ->
+      Error(InvalidArgument(
+        "invalid signal source '"
+        <> other
+        <> "'; expected probe|webhook|github|cli|mcp|custom",
+      ))
+  })
+  use summary <- result.try(req_string_bounded(args, "summary", 500))
   let metric_value = opt_int(args, "metric_value")
-  let severity = opt_string(args, "severity") |> option.unwrap("info")
+  let severity =
+    opt_string(args, "severity")
+    |> option.unwrap("info")
+    |> string.lowercase
+  use _ <- result.try(case severity {
+    "info" | "warn" | "critical" -> Ok(Nil)
+    other ->
+      Error(InvalidArgument(
+        "invalid severity '" <> other <> "'; expected info|warn|critical",
+      ))
+  })
   let now = now_ms()
   let signal =
     Signal(
       id: "sig_" <> int.to_string(now) <> "_" <> random_hex(4),
       loop_id:,
-      source: string.trim(source),
+      source:,
       summary: string.trim(summary),
       metric_value:,
-      severity: string.trim(severity),
+      severity:,
       created_at_ms: now,
     )
-  use saved_signal <- result.try(
-    store.put_signal(ctx.store, signal) |> result.map_error(map_store_error),
-  )
-  let updated_loop = case metric_value {
-    Some(v) -> Loop(..loop, current_value: v, updated_at_ms: now)
-    None -> Loop(..loop, updated_at_ms: now)
-  }
-  use _ <- result.try(
-    store.put_loop(ctx.store, updated_loop)
+  use #(saved_signal, updated_loop) <- result.try(
+    store.ingest_signal(ctx.store, signal, fn(loop) {
+      case metric_value {
+        Some(v) -> Loop(..loop, current_value: v, updated_at_ms: now)
+        None -> Loop(..loop, updated_at_ms: now)
+      }
+    })
     |> result.map_error(map_store_error),
   )
   events.publish(
@@ -434,7 +476,7 @@ fn run_signal_list(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  use loop_id <- result.try(req_string(args, "id"))
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(
     store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
   )
@@ -510,7 +552,10 @@ fn op_openapi(op: Op) -> Json {
     #(
       "responses",
       json.object([
-        #("200", json.object([#("description", json.string("OK"))])),
+        #(
+          int.to_string(op.success_status),
+          json.object([#("description", json.string("OK"))]),
+        ),
       ]),
     ),
   ]
@@ -539,7 +584,7 @@ fn op_openapi(op: Op) -> Json {
   }
 }
 
-// --- MCP JSON-RPC 2.0 mechanical projection ----------------------------------
+// --- MCP Streamable HTTP JSON-RPC 2.0 mechanical projection ------------------
 
 pub fn mcp_tools_json() -> Json {
   json.array(all(), fn(op) {
@@ -551,7 +596,7 @@ pub fn mcp_tools_json() -> Json {
   })
 }
 
-pub fn handle_mcp_request(ctx: Context, body: String) -> #(Int, Json) {
+pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
   let req_decoder = {
     use id <- decode.optional_field("id", None, decode.optional(decode.dynamic))
     use method <- decode.field("method", decode.string)
@@ -563,32 +608,44 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> #(Int, Json) {
     decode.success(#(id, method, params))
   }
   case json.parse(body, req_decoder) {
-    Error(_) -> #(
-      400,
-      rpc_error(None, -32_700, "Parse error: invalid JSON-RPC request"),
-    )
-    Ok(#(id, "initialize", _)) -> #(
-      200,
-      rpc_ok(
-        id,
-        json.object([
-          #("protocolVersion", json.string("2025-03-26")),
-          #("capabilities", json.object([#("tools", json.object([]))])),
-          #(
-            "serverInfo",
-            json.object([
-              #("name", json.string("open-loop")),
-              #("version", json.string(ctx.version)),
-            ]),
-          ),
-        ]),
-      ),
-    )
-    Ok(#(id, "tools/list", _)) -> #(
-      200,
-      rpc_ok(id, json.object([#("tools", mcp_tools_json())])),
-    )
-    Ok(#(id, "tools/call", params)) -> {
+    Error(_) ->
+      McpJson(
+        400,
+        rpc_error(None, -32_700, "Parse error: invalid JSON-RPC request"),
+      )
+    // JSON-RPC 2.0 notifications (no id, e.g. notifications/initialized) return 202 with empty body.
+    Ok(#(None, method, _)) ->
+      case string.starts_with(method, "notifications/") {
+        True -> McpAccepted
+        False -> McpAccepted
+      }
+    Ok(#(Some(id_val), "initialize", _)) ->
+      McpJson(
+        200,
+        rpc_ok(
+          Some(id_val),
+          json.object([
+            #("protocolVersion", json.string("2025-03-26")),
+            #("capabilities", json.object([#("tools", json.object([]))])),
+            #(
+              "serverInfo",
+              json.object([
+                #("name", json.string("open-loop")),
+                #("version", json.string(ctx.version)),
+              ]),
+            ),
+          ]),
+        ),
+      )
+    Ok(#(Some(id_val), "ping", _)) ->
+      McpJson(200, rpc_ok(Some(id_val), json.object([])))
+    Ok(#(Some(id_val), "tools/list", _)) ->
+      McpJson(
+        200,
+        rpc_ok(Some(id_val), json.object([#("tools", mcp_tools_json())])),
+      )
+    Ok(#(Some(id_val), "tools/call", params)) -> {
+      let id = Some(id_val)
       let name =
         dict.get(params, "name")
         |> result.try(fn(v) {
@@ -602,42 +659,49 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> #(Int, Json) {
         })
         |> result.unwrap(dict.new())
       case name {
-        Error(_) -> #(
-          200,
-          rpc_error(id, -32_602, "tools/call requires string parameter 'name'"),
-        )
+        Error(_) ->
+          McpJson(
+            200,
+            rpc_error(
+              id,
+              -32_602,
+              "tools/call requires string parameter 'name'",
+            ),
+          )
         Ok(tool_name) ->
           case list.find(all(), fn(op) { op.mcp_name == tool_name }) {
-            Error(_) -> #(
-              200,
-              rpc_error(id, -32_601, "Unknown MCP tool: " <> tool_name),
-            )
+            Error(_) ->
+              McpJson(
+                200,
+                rpc_error(id, -32_601, "Unknown MCP tool: " <> tool_name),
+              )
             Ok(op) ->
               case op.run(ctx, arguments) {
-                Ok(res) -> #(
-                  200,
-                  rpc_ok(
-                    id,
-                    json.object([
-                      #(
-                        "content",
-                        json.array(
-                          [
-                            json.object([
-                              #("type", json.string("text")),
-                              #("text", json.string(json.to_string(res.body))),
-                            ]),
-                          ],
-                          fn(x) { x },
+                Ok(res) ->
+                  McpJson(
+                    200,
+                    rpc_ok(
+                      id,
+                      json.object([
+                        #(
+                          "content",
+                          json.array(
+                            [
+                              json.object([
+                                #("type", json.string("text")),
+                                #("text", json.string(json.to_string(res.body))),
+                              ]),
+                            ],
+                            fn(x) { x },
+                          ),
                         ),
-                      ),
-                      #("isError", json.bool(False)),
-                    ]),
-                  ),
-                )
+                        #("isError", json.bool(False)),
+                      ]),
+                    ),
+                  )
                 Error(err) -> {
                   let #(_, code, msg) = failure_info(err)
-                  #(
+                  McpJson(
                     200,
                     rpc_ok(
                       id,
@@ -673,10 +737,11 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> #(Int, Json) {
           }
       }
     }
-    Ok(#(id, other, _)) -> #(
-      200,
-      rpc_error(id, -32_601, "Method not found: " <> other),
-    )
+    Ok(#(Some(id_val), other, _)) ->
+      McpJson(
+        200,
+        rpc_error(Some(id_val), -32_601, "Method not found: " <> other),
+      )
   }
 }
 
@@ -778,24 +843,36 @@ fn map_store_error(e: store.StoreError) -> Failure {
   case e {
     store.NotFound -> NotFound("resource not found")
     store.InvalidId(id) -> InvalidArgument("invalid identifier: " <> id)
+    store.Conflict(msg) -> Conflict(msg)
     store.IoError(msg) -> InternalError("storage error: " <> msg)
     store.DecodeError(msg) -> InternalError("corrupt record: " <> msg)
   }
 }
 
-fn req_string(
+fn req_string_bounded(
   args: Dict(String, Dynamic),
   key: String,
+  max_len: Int,
 ) -> Result(String, Failure) {
   case dict.get(args, key) {
     Error(_) -> Error(InvalidArgument("missing required field: " <> key))
     Ok(d) ->
       case decode.run(d, decode.string) {
-        Ok(s) ->
-          case string.trim(s) {
-            "" -> Error(InvalidArgument("field must not be empty: " <> key))
-            _ -> Ok(s)
+        Ok(s) -> {
+          let trimmed = string.trim(s)
+          case trimmed == "", string.length(trimmed) > max_len {
+            True, _ ->
+              Error(InvalidArgument("field must not be empty: " <> key))
+            _, True ->
+              Error(InvalidArgument(
+                "field exceeds max length ("
+                <> int.to_string(max_len)
+                <> "): "
+                <> key,
+              ))
+            False, False -> Ok(trimmed)
           }
+        }
         Error(_) -> Error(InvalidArgument("field must be a string: " <> key))
       }
   }

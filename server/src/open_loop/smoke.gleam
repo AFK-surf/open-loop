@@ -22,6 +22,7 @@ pub fn run(version: String) -> Bool {
       repo: "acme/web",
       template: Custom,
       stage: Building,
+      paused_from: None,
       metric_name: "p95_ms",
       target_value: 200,
       baseline_value: 400,
@@ -33,7 +34,6 @@ pub fn run(version: String) -> Bool {
       created_at_ms: 1000,
       updated_at_ms: 1000,
     )
-  // Hard invariant: Building cannot jump directly to GoalConverged or HumanMergedPr
   let no_auto_merge = case
     model.transition(base, GoalConverged, 2000),
     model.transition(base, HumanMergedPr("abc"), 2000),

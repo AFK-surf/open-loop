@@ -1,10 +1,11 @@
-test "state machine enforces human PR approval and max_cycles" {
+test "state machine enforces human PR approval, pause preservation, and max_cycles" {
   let l0 : LoopItem = {
     id: "loop_1",
     name: "Checkout p95",
     repo: "acme/store",
     template: "latency",
     stage: LoopStage::Observing,
+    paused_from: None,
     metric_name: "p95_ms",
     target_value: 200L,
     baseline_value: 500L,
@@ -38,14 +39,35 @@ test "state machine enforces human PR approval and max_cycles" {
     Err(_) => ()
     Ok(_) => debug_assert(false, "Building must not jump to Converged")
   }
+  // Whitespace-only PR URL rejected
+  match transition(l3, LoopEvent::PrOpened("   "), 1004L) {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "blank pr_url must be rejected")
+  }
   let l4 = match transition(l3, LoopEvent::PrOpened("https://github.com/acme/store/pull/7"), 1005L) {
     Ok(v) => v
     Err(e) => { debug_assert(false, e); l3 }
   }
   debug_assert(l4.stage == LoopStage::AwaitingPrReview, "expected AwaitingPrReview")
-  let l5 = match transition(l4, LoopEvent::HumanMergedPr("deadbeef"), 1006L) {
+  // Pause/Resume from AwaitingPrReview preserves stage and PR URL
+  let l4_paused = match transition(l4, LoopEvent::PauseRequested, 1005L) {
     Ok(v) => v
     Err(e) => { debug_assert(false, e); l4 }
+  }
+  debug_assert(l4_paused.stage == LoopStage::Paused, "expected Paused")
+  let l4_resumed = match transition(l4_paused, LoopEvent::ResumeRequested, 1005L) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); l4_paused }
+  }
+  debug_assert(l4_resumed.stage == LoopStage::AwaitingPrReview, "must restore AwaitingPrReview")
+  // Whitespace-only merge SHA rejected
+  match transition(l4_resumed, LoopEvent::HumanMergedPr("   "), 1005L) {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "blank commit sha must be rejected")
+  }
+  let l5 = match transition(l4_resumed, LoopEvent::HumanMergedPr("deadbeef"), 1006L) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); l4_resumed }
   }
   debug_assert(l5.stage == LoopStage::Reflecting, "expected Reflecting")
   let l6 = match transition(l5, LoopEvent::ContinueNextCycle, 1007L) {
@@ -67,8 +89,8 @@ test "metric verdict and progress handle lower-is-better and higher-is-better" {
   debug_assert(progress_percent(500L, 180L, 200L) == 100, "capped at 100")
 }
 
-test "decode_loops_response parses server JSON" {
-  let raw = "{\"loops\":[{\"id\":\"loop_a\",\"name\":\"API p95\",\"repo\":\"acme/api\",\"template\":\"latency\",\"stage\":\"awaiting_pr_review\",\"metric_name\":\"p95_ms\",\"target_value\":150,\"baseline_value\":400,\"current_value\":220,\"cycle\":2,\"max_cycles\":8,\"active_pr_url\":\"https://github.com/acme/api/pull/9\",\"sandbox\":{\"driver\":\"l4es\"},\"updated_at_ms\":1234}]}"
+test "decode_loops_response parses server JSON and rejects unknown stage" {
+  let raw = "{\"loops\":[{\"id\":\"loop_a\",\"name\":\"API p95\",\"repo\":\"acme/api\",\"template\":\"latency\",\"stage\":\"awaiting_pr_review\",\"paused_from\":null,\"metric_name\":\"p95_ms\",\"target_value\":150,\"baseline_value\":400,\"current_value\":220,\"cycle\":2,\"max_cycles\":8,\"active_pr_url\":\"https://github.com/acme/api/pull/9\",\"sandbox\":{\"driver\":\"l4es\"},\"updated_at_ms\":1234}]}"
   match decode_loops_response(raw) {
     Ok(items) => {
       debug_assert(items.length() == 1, "expected 1 loop")
@@ -76,5 +98,10 @@ test "decode_loops_response parses server JSON" {
       debug_assert(items[0].sandbox_driver == "l4es", "expected l4es driver")
     }
     Err(e) => debug_assert(false, e)
+  }
+  let bad = "{\"loops\":[{\"id\":\"loop_b\",\"stage\":\"bogus_stage\"}]}"
+  match decode_loops_response(bad) {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "unknown stage must fail decoding")
   }
 }

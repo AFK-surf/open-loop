@@ -63,17 +63,41 @@ pub fn build_app(root : view::View, app : App) -> Unit {
           color=>{lg::surface_in(root).ink_secondary}
           text="ACTIVE LOOPS"
         />
-        <ui::Col gap={12.0}>
-          {fn(list_box : view::View) -> Unit {
-            list_box.each(
-              fn() { app.loop_ids() },
-              fn(id : String) { id },
-              fn(slot : view::View, id_sig : signals::Signal[String]) -> Unit {
-                build_loop_card(slot, root, app, id_sig)
-              },
-            )
-          }}
-        </ui::Col>
+        {fn(area : view::View) -> Unit {
+          area.pick(
+            fn() { app.has_loops() },
+            fn(v : view::View, populated : Bool) -> Unit {
+              if populated {
+                <ui::Col in={v} gap={12.0}>
+                  {fn(list_box : view::View) -> Unit {
+                    list_box.each(
+                      fn() { app.loop_ids() },
+                      fn(id : String) { id },
+                      fn(slot : view::View, id_sig : signals::Signal[String]) -> Unit {
+                        build_loop_card(slot, root, app, id_sig)
+                      },
+                    )
+                  }}
+                </ui::Col>
+              } else {
+                <lg::SurfaceCard in={v} pad={16.0} gap={6.0} label="Empty State">
+                  <ui::Text
+                    size={15.0}
+                    weight={600}
+                    color=>{lg::surface_in(root).ink}
+                    text="No loops configured yet"
+                  />
+                  <ui::Text
+                    size={13.0}
+                    color=>{lg::surface_in(root).ink_secondary}
+                    text="Create your first loop via POST /api/v1/loops or the MCP tool loop_create at /mcp."
+                  />
+                </lg::SurfaceCard>
+              }
+            },
+            at_once=true,
+          )
+        }}
       </ui::Col>
     </ui::Col>
   </lg::PageShell>

@@ -23,6 +23,11 @@
     if (es) es.close();
     if (typeof EventSource !== 'function') return;
     es = new EventSource('/api/v1/events', { withCredentials: true });
+    let opened = false;
+    es.onopen = () => {
+      if (opened) push({ sse: '{}', event: 'resumed' });
+      opened = true;
+    };
     for (const ev of ['loop.created', 'loop.paused', 'loop.resumed', 'signal.ingested']) {
       es.addEventListener(ev, (m) => push({ sse: String(m.data), event: ev }));
     }
