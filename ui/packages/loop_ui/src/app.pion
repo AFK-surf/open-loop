@@ -220,19 +220,21 @@ pub fn Transport::poll(self : Transport) -> Bool {
                     if !stale {
                       if status >= 200 && status < 300 {
                         match req.kind {
-                          PendingKind::ExpectLoops => {
-                            self.applied_loops_id.v = req_id
-                            match loop_core::decode_loops_response(body) {
-                              Ok(loops) => (req.emit)(ApiEvent::LoopsLoaded(loops))
-                              Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                          PendingKind::ExpectLoops =>
+                          match loop_core::decode_loops_response(body) {
+                            Ok(loops) => {
+                              self.applied_loops_id.v = req_id
+                              (req.emit)(ApiEvent::LoopsLoaded(loops))
                             }
+                            Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
                           }
-                          PendingKind::ExpectDetail => {
-                            self.applied_detail_id.v = req_id
-                            match loop_core::decode_loop_detail(body) {
-                              Ok(detail) => (req.emit)(ApiEvent::DetailLoaded(detail))
-                              Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                          PendingKind::ExpectDetail =>
+                          match loop_core::decode_loop_detail(body) {
+                            Ok(detail) => {
+                              self.applied_detail_id.v = req_id
+                              (req.emit)(ApiEvent::DetailLoaded(detail))
                             }
+                            Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
                           }
                           PendingKind::ExpectMutation(ok_msg, close_create) =>
                           (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))

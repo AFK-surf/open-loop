@@ -1471,7 +1471,7 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   let r2 =
     simulate.request(ghttp.Get, "/")
     |> request.set_header("host", "127.0.0.1")
-    |> request.set_header("if-none-match", "\"a,b\", W/" <> etag)
+    |> request.set_header("if-none-match", "\"a,b\", \"end\\\\\", W/" <> etag)
     |> http.handle_wisp(ctx)
   assert r2.status == 304
   let assert Ok(vary304) = response.get_header(r2, "vary")

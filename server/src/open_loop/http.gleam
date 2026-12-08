@@ -398,28 +398,21 @@ fn if_none_match_matches(header: String, etag: String) -> Bool {
 }
 
 fn parse_etag_list(raw: String) -> List(String) {
-  split_etag_graphemes(string.to_graphemes(raw), False, False, [], [])
+  split_etag_graphemes(string.to_graphemes(raw), False, [], [])
 }
 
 fn split_etag_graphemes(
   chars: List(String),
   in_quote: Bool,
-  escaped: Bool,
   cur: List(String),
   acc: List(String),
 ) -> List(String) {
   case chars {
     [] -> finish_etag_token(cur, acc)
-    [ch, ..rest] if escaped ->
-      split_etag_graphemes(rest, in_quote, False, [ch, ..cur], acc)
-    ["\\", ..rest] if in_quote ->
-      split_etag_graphemes(rest, True, True, ["\\", ..cur], acc)
-    ["\"", ..rest] ->
-      split_etag_graphemes(rest, !in_quote, False, ["\"", ..cur], acc)
+    ["\"", ..rest] -> split_etag_graphemes(rest, !in_quote, ["\"", ..cur], acc)
     [",", ..rest] if !in_quote ->
-      split_etag_graphemes(rest, False, False, [], finish_etag_token(cur, acc))
-    [ch, ..rest] ->
-      split_etag_graphemes(rest, in_quote, False, [ch, ..cur], acc)
+      split_etag_graphemes(rest, False, [], finish_etag_token(cur, acc))
+    [ch, ..rest] -> split_etag_graphemes(rest, in_quote, [ch, ..cur], acc)
   }
 }
 

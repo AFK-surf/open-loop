@@ -41,10 +41,13 @@ open(p, "w", encoding="utf-8").write(html)
 PY
 
 # Pre-compress compressible web assets for Accept-Encoding negotiation (br > gzip > identity).
+# Only touch pre-compressed siblings of web asset extensions so caller archives (e.g. *.tar.gz) stay intact.
 has_brotli=0
 if command -v brotli > /dev/null 2>&1; then has_brotli=1; fi
 shopt -s nullglob
-rm -f "$OUT"/*.gz "$OUT"/*.br
+for ext in wasm js mjs html svg json css; do
+  rm -f "$OUT"/*."$ext".gz "$OUT"/*."$ext".br
+done
 for f in "$OUT"/*.wasm "$OUT"/*.js "$OUT"/*.mjs "$OUT"/*.html "$OUT"/*.svg "$OUT"/*.json "$OUT"/*.css; do
   raw_sz=$(wc -c < "$f")
   [ "$raw_sz" -ge 256 ] || continue
