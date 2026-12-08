@@ -46,56 +46,110 @@ type SessionMsg {
     token: Option(String),
     reply: Subject(Result(#(Option(String), Int, Int), String)),
   )
+  InitCompleted(outcome: Result(Option(String), String))
   ResetIfGen(stale_gen: Int)
 }
 
 type SessionState {
   SessionState(
     initialized: Bool,
+    initializing: Bool,
+    waiters: List(Subject(Result(#(Option(String), Int, Int), String))),
     session_id: Option(String),
     gen: Int,
     next_id: Int,
+    self: Subject(SessionMsg),
   )
 }
 
 fn start_session_actor() -> Subject(SessionMsg) {
   let assert Ok(started) =
-    actor.new(SessionState(
-      initialized: False,
-      session_id: None,
-      gen: 0,
-      next_id: 1,
-    ))
+    actor.new_with_initialiser(5000, fn(self) {
+      Ok(
+        actor.initialised(SessionState(
+          initialized: False,
+          initializing: False,
+          waiters: [],
+          session_id: None,
+          gen: 0,
+          next_id: 1,
+          self:,
+        ))
+        |> actor.returning(self),
+      )
+    })
     |> actor.on_message(fn(state: SessionState, msg: SessionMsg) {
       case msg {
         EnsureSession(mcp_url, token, reply) ->
-          case state.initialized {
-            True -> {
+          case state.initialized, state.initializing {
+            True, _ -> {
               process.send(
                 reply,
                 Ok(#(state.session_id, state.gen, state.next_id)),
               )
               actor.continue(SessionState(..state, next_id: state.next_id + 1))
             }
-            False -> {
+            False, True ->
+              // Single-flight: attach to in-flight handshake without blocking the actor mailbox.
+              actor.continue(
+                SessionState(..state, waiters: [reply, ..state.waiters]),
+              )
+            False, False -> {
               let init_id = state.next_id
-              case initialize_mcp_session(mcp_url, token, init_id) {
-                Ok(new_sid) -> {
-                  let new_gen = state.gen + 1
-                  let req_id = init_id + 1
-                  process.send(reply, Ok(#(new_sid, new_gen, req_id)))
-                  actor.continue(SessionState(
-                    initialized: True,
-                    session_id: new_sid,
-                    gen: new_gen,
-                    next_id: req_id + 1,
-                  ))
-                }
-                Error(err) -> {
-                  process.send(reply, Error(err))
-                  actor.continue(SessionState(..state, next_id: init_id + 1))
-                }
-              }
+              let self = state.self
+              let _ =
+                process.spawn_unlinked(fn() {
+                  let outcome =
+                    safe_call(
+                      fn() { initialize_mcp_session(mcp_url, token, init_id) },
+                      fn(err) {
+                        Error("Monoid MCP initialize crashed: " <> err)
+                      },
+                    )
+                  process.send(self, InitCompleted(outcome))
+                })
+              actor.continue(
+                SessionState(
+                  ..state,
+                  initializing: True,
+                  waiters: [reply, ..state.waiters],
+                  next_id: init_id + 1,
+                ),
+              )
+            }
+          }
+        InitCompleted(outcome) ->
+          case outcome {
+            Ok(new_sid) -> {
+              let new_gen = state.gen + 1
+              let final_next_id =
+                list.fold(list.reverse(state.waiters), state.next_id, fn(id, w) {
+                  process.send(w, Ok(#(new_sid, new_gen, id)))
+                  id + 1
+                })
+              actor.continue(
+                SessionState(
+                  ..state,
+                  initialized: True,
+                  initializing: False,
+                  waiters: [],
+                  session_id: new_sid,
+                  gen: new_gen,
+                  next_id: final_next_id,
+                ),
+              )
+            }
+            Error(err) -> {
+              list.each(state.waiters, fn(w) { process.send(w, Error(err)) })
+              actor.continue(
+                SessionState(
+                  ..state,
+                  initialized: False,
+                  initializing: False,
+                  waiters: [],
+                  session_id: None,
+                ),
+              )
             }
           }
         ResetIfGen(stale_gen) ->
@@ -110,6 +164,19 @@ fn start_session_actor() -> Subject(SessionMsg) {
     })
     |> actor.start
   started.data
+}
+
+fn await_session(
+  session: Subject(SessionMsg),
+  mcp_url: String,
+  token: Option(String),
+) -> Result(#(Option(String), Int, Int), String) {
+  let reply = process.new_subject()
+  process.send(session, EnsureSession(mcp_url:, token:, reply:))
+  case process.receive(reply, 50_000) {
+    Ok(res) -> res
+    Error(_) -> Error("Monoid MCP session handshake timed out")
+  }
 }
 
 /// Real Monoid Streamable HTTP MCP client (`POST <mcp_url>`, JSON-RPC 2.0).
@@ -371,9 +438,7 @@ fn call_mcp_tool(
   tool_name: String,
   arguments: List(#(String, Json)),
 ) -> Result(String, String) {
-  use #(sid, gen, req_id) <- result.try(
-    process.call(session, 25_000, EnsureSession(mcp_url:, token:, reply: _)),
-  )
+  use #(sid, gen, req_id) <- result.try(await_session(session, mcp_url, token))
   let body = mcp_tool_call_json(req_id, tool_name, arguments)
   case send_mcp_http(mcp_url, token, sid, body, Some(req_id)) {
     Ok(#(payload, _)) ->
@@ -409,9 +474,7 @@ fn retry_after_reinit(
   arguments: List(#(String, Json)),
 ) -> Result(String, String) {
   process.send(session, ResetIfGen(stale_gen))
-  use #(sid, _gen, req_id) <- result.try(
-    process.call(session, 25_000, EnsureSession(mcp_url:, token:, reply: _)),
-  )
+  use #(sid, _gen, req_id) <- result.try(await_session(session, mcp_url, token))
   let body = mcp_tool_call_json(req_id, tool_name, arguments)
   case send_mcp_http(mcp_url, token, sid, body, Some(req_id)) {
     Ok(#(payload, _)) -> validate_rpc_result(payload, req_id)
@@ -683,3 +746,6 @@ fn find_url_token(text: String) -> Option(String) {
   })
   |> option.from_result
 }
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn safe_call(fun: fn() -> a, on_err: fn(String) -> a) -> a

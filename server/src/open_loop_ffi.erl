@@ -10,7 +10,8 @@
     write_atomic/2,
     list_json_files/1,
     delete_file/1,
-    remove_dir_recursive/1
+    remove_dir_recursive/1,
+    safe_call/2
 ]).
 
 plain_arguments() ->
@@ -105,6 +106,14 @@ remove_dir_recursive(Dir) ->
         ok -> {ok, nil};
         {error, enoent} -> {ok, nil};
         {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
+    end.
+
+safe_call(Fun, OnErr) ->
+    try
+        Fun()
+    catch
+        Class:Reason ->
+            OnErr(iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])))
     end.
 
 web_asset(<<"/", Path/binary>>) ->

@@ -177,14 +177,19 @@ pub fn github_provider_with_options(
             Ok(ChecksPending("commit status checks are pending"))
           True, "success" -> Ok(ChecksPassed)
           True, other -> Ok(ChecksFailed("commit status is " <> other))
-          False, _ ->
-            case list.is_empty(all_runs) && !allow_no_ci {
-              True ->
+          False, _ -> {
+            let has_success_run =
+              list.any(all_runs, fn(r) {
+                r.status == "completed" && r.conclusion == Some("success")
+              })
+            case has_success_run || allow_no_ci {
+              True -> Ok(ChecksPassed)
+              False ->
                 Ok(ChecksPending(
-                  "no CI check runs or commit statuses reported yet (set OPEN_LOOP_ALLOW_NO_CI=true for repos without CI)",
+                  "no successful CI check run or commit status reported yet (set OPEN_LOOP_ALLOW_NO_CI=true for repos without CI)",
                 ))
-              False -> Ok(ChecksPassed)
             }
+          }
         }
       }
     }
@@ -355,16 +360,13 @@ pub fn github_provider_with_options(
           Ok(MergeSucceeded(string.lowercase(sha)))
         }
         405 | 409 ->
-          case get_status(repo, pr_num) {
-            Ok(PrMerged(commit_sha: sha, ..)) ->
-              Ok(MergeSucceeded(string.lowercase(sha)))
-            _ ->
-              Ok(MergePending(
-                "GitHub PR #"
-                <> int.to_string(pr_num)
-                <> " checks or mergeability still pending",
-              ))
-          }
+          // Never bypass PR head/branch verification inside merge_pr: return MergePending so
+          // the unified verify_github_pr_for_merge path inspects live PR state on the next check.
+          Ok(MergePending(
+            "GitHub PR #"
+            <> int.to_string(pr_num)
+            <> " checks or mergeability still pending",
+          ))
         other -> {
           logging.log(
             logging.Warning,
@@ -456,8 +458,11 @@ fn fetch_all_check_runs(
   let combined = list.append(acc, page_runs)
   let page_len = list.length(page_runs)
   let combined_len = list.length(combined)
-  let has_more =
-    page_len >= 100 || { total_count > combined_len && page_len > 0 }
+  // Distinguish exact completion (e.g. 1,000 items on page 10 when total_count == 1000) from truncation.
+  let has_more = case total_count > 0 {
+    True -> combined_len < total_count && page_len > 0
+    False -> page_len >= 100
+  }
   case has_more && page < 10 {
     True -> fetch_all_check_runs(gh_get, base, repo, sha, page + 1, combined)
     False ->

@@ -146,6 +146,7 @@ pub type BuildRun {
     monoid_chat: Option(String),
     branch: String,
     head_sha: Option(String),
+    merge_commit_sha: Option(String),
     pr_url: Option(String),
     pr_number: Option(Int),
     metric_before: Int,
@@ -1046,6 +1047,7 @@ pub fn build_run_to_json(r: BuildRun) -> Json {
     #("monoid_chat", json.nullable(r.monoid_chat, json.string)),
     #("branch", json.string(r.branch)),
     #("head_sha", json.nullable(r.head_sha, json.string)),
+    #("merge_commit_sha", json.nullable(r.merge_commit_sha, json.string)),
     #("pr_url", json.nullable(r.pr_url, json.string)),
     #("pr_number", json.nullable(r.pr_number, json.int)),
     #("metric_before", json.int(r.metric_before)),
@@ -1073,6 +1075,11 @@ pub fn build_run_decoder() -> Decoder(BuildRun) {
     None,
     decode.optional(decode.string),
   )
+  use merge_commit_sha <- decode.optional_field(
+    "merge_commit_sha",
+    None,
+    decode.optional(decode.string),
+  )
   use pr_url <- decode.field("pr_url", decode.optional(decode.string))
   use pr_number <- decode.field("pr_number", decode.optional(decode.int))
   use metric_before <- decode.optional_field("metric_before", 0, decode.int)
@@ -1092,6 +1099,7 @@ pub fn build_run_decoder() -> Decoder(BuildRun) {
     monoid_chat:,
     branch:,
     head_sha:,
+    merge_commit_sha:,
     pr_url:,
     pr_number:,
     metric_before:,

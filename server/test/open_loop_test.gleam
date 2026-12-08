@@ -1253,7 +1253,8 @@ pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
     )
   assert reconfirm.status == 200
 
-  // Simulate crash right after `put_run(merged)` while loop is still AwaitingPrReview (P1-3)
+  // Simulate crash right after `put_run(merged)` while loop is still AwaitingPrReview (P1-3 & P2-3)
+  // Notice `log_excerpt` is preserved untouched because merge_commit_sha has its own field!
   let assert Ok(runs1) = store.list_runs(ctx.store, loop_id)
   let assert Ok(r1) = list.find(runs1, fn(r) { r.id == run_id })
   let assert Ok(_) =
@@ -1262,14 +1263,17 @@ pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
       model.BuildRun(
         ..r1,
         status: "merged",
-        log_excerpt: "merged:abcdef1234567",
+        merge_commit_sha: Some("abcdef1234567"),
+        log_excerpt: "agent build log preserved",
       ),
     )
   let rec_merge =
     http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
   assert rec_merge.status == 200
-  assert string.contains(simulate.read_body(rec_merge), "recovered_pr_merge")
-  assert string.contains(simulate.read_body(rec_merge), "\"reflecting\"")
+  let rec_merge_body = simulate.read_body(rec_merge)
+  assert string.contains(rec_merge_body, "recovered_pr_merge")
+  assert string.contains(rec_merge_body, "\"reflecting\"")
+  assert string.contains(rec_merge_body, "agent build log preserved")
 }
 
 // --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------

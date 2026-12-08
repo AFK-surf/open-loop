@@ -597,13 +597,16 @@ fn dispatch_monoid_prompt(
 ) -> State {
   let already_done = state.last_prompt_key == Some(prompt_key)
   let already_inflight = state.prompt_in_flight == Some(prompt_key)
-  case force || { !already_done && !already_inflight } {
+  case !already_inflight && { force || !already_done } {
     True -> {
       let reply_to = state.self
       let deps = state.deps
       let _ =
         process.spawn_unlinked(fn() {
-          let outcome = deps.monoid.send_turn(chat_ref, prompt)
+          let outcome =
+            safe_call(fn() { deps.monoid.send_turn(chat_ref, prompt) }, fn(err) {
+              Error("Monoid send_turn crashed: " <> err)
+            })
           process.send(reply_to, PromptFinished(prompt_key, outcome))
         })
       State(..state, prompt_in_flight: Some(prompt_key))
@@ -1266,8 +1269,15 @@ fn dispatch_build_async(
       let deps = state.deps
       let _ =
         process.spawn_unlinked(fn() {
-          let prompt = monoid.build_prompt(loop, sol, run)
-          case deps.monoid.send_turn(chat_ref, prompt) {
+          let outcome =
+            safe_call(
+              fn() {
+                let prompt = monoid.build_prompt(loop, sol, run)
+                deps.monoid.send_turn(chat_ref, prompt)
+              },
+              fn(err) { Error("Monoid build send_turn crashed: " <> err) },
+            )
+          case outcome {
             Ok(Nil) -> process.send(reply_to, BuildDispatched(run.id))
             Error(err) ->
               process.send(reply_to, BuildDispatchFailed(run.id, err))
@@ -1420,6 +1430,7 @@ fn do_approve_solution(
             monoid_chat: Some(chat_ref),
             branch:,
             head_sha: None,
+            merge_commit_sha: None,
             pr_url: None,
             pr_number: None,
             metric_before: building_loop.current_value,
@@ -1635,10 +1646,73 @@ fn do_report_pr(
               ))
           }
         }
-        PrMerged(..) ->
-          Error(WorkerConflict(
-            "GitHub PR #" <> int.to_string(pr_num) <> " is already merged",
-          ))
+        PrMerged(head_sha: live_sha, head_ref:, base_ref:, ..) ->
+          case is_reconfirm {
+            False ->
+              Error(WorkerConflict(
+                "GitHub PR #" <> int.to_string(pr_num) <> " is already merged",
+              ))
+            True -> {
+              // Allow post-merge re-confirmation on the same active PR/run after verifying branch, base, and exact head SHA.
+              use _ <- result.try(case head_ref {
+                Some(hr) if hr == run.branch -> Ok(Nil)
+                Some(hr) ->
+                  Error(WorkerConflict(
+                    "merged PR #"
+                    <> int.to_string(pr_num)
+                    <> " head branch '"
+                    <> hr
+                    <> "' does not match build branch '"
+                    <> run.branch
+                    <> "'",
+                  ))
+                None ->
+                  Error(WorkerConflict(
+                    "merged PR #"
+                    <> int.to_string(pr_num)
+                    <> " is missing head.ref",
+                  ))
+              })
+              use _ <- result.try(case base_ref {
+                Some(br) if br == loop.base_branch -> Ok(Nil)
+                Some(br) ->
+                  Error(WorkerConflict(
+                    "merged PR #"
+                    <> int.to_string(pr_num)
+                    <> " base branch '"
+                    <> br
+                    <> "' does not match '"
+                    <> loop.base_branch
+                    <> "'",
+                  ))
+                None ->
+                  Error(WorkerConflict(
+                    "merged PR #"
+                    <> int.to_string(pr_num)
+                    <> " is missing base.ref",
+                  ))
+              })
+              case live_sha {
+                Some(s) if s == reported_sha -> Ok(Some(reported_sha))
+                Some(s) ->
+                  Error(WorkerConflict(
+                    "merged PR #"
+                    <> int.to_string(pr_num)
+                    <> " head SHA '"
+                    <> s
+                    <> "' does not match reported verified head_sha '"
+                    <> reported_sha
+                    <> "'",
+                  ))
+                None ->
+                  Error(WorkerConflict(
+                    "merged PR #"
+                    <> int.to_string(pr_num)
+                    <> " is missing head.sha",
+                  ))
+              }
+            }
+          }
         PrClosed ->
           Error(WorkerConflict(
             "GitHub PR #" <> int.to_string(pr_num) <> " is already closed",
@@ -1783,8 +1857,8 @@ fn mark_active_run_merged(
         BuildRun(
           ..run,
           status: "merged",
+          merge_commit_sha: Some(sha),
           finished_at_ms: Some(now),
-          log_excerpt: "merged:" <> sha,
         )
       use saved <- result.try(
         store.put_run(state.deps.store, merged_run)
@@ -2023,7 +2097,7 @@ fn find_active_pr_run(
     store.list_runs(state.deps.store, state.loop_id)
     |> result.map_error(map_store_err),
   )
-  // Include `"merged"` so a crash between `put_run(merged)` and `save_loop(Reflecting)` recovers cleanly (P1-3).
+  // Include `"merged"` and `"closed"` so a crash between `put_run` and `save_loop` recovers cleanly (P1-2 & P1-3).
   runs
   |> list.reverse
   |> list.find(fn(r) {
@@ -2032,6 +2106,7 @@ fn find_active_pr_run(
       r.status == "pr_opened"
       || r.status == "dry_run_ready"
       || r.status == "merged"
+      || r.status == "closed"
     }
     && r.pr_number == loop.active_pr_number
   })
@@ -2041,18 +2116,48 @@ fn find_active_pr_run(
 }
 
 fn recover_persisted_merge_sha(run: BuildRun) -> Option(String) {
-  case
-    run.status == "merged" && string.starts_with(run.log_excerpt, "merged:")
-  {
-    True -> {
-      let sha = string.drop_start(run.log_excerpt, 7)
+  case run.status == "merged", run.merge_commit_sha {
+    True, Some(sha) ->
       case model.validate_commit_sha(sha) {
         Ok(valid) -> Some(valid)
         Error(_) -> None
       }
-    }
-    False -> None
+    _, _ -> None
   }
+}
+
+fn complete_pr_close(
+  state: State,
+  loop: Loop,
+  run: BuildRun,
+  now: Int,
+  action_name: String,
+) -> #(State, Result(AdvanceOutcome, WorkerError)) {
+  let res = {
+    let closed_run =
+      BuildRun(..run, status: "closed", finished_at_ms: Some(now))
+    use saved_run <- result.try(case run.status == "closed" {
+      True -> Ok(run)
+      False ->
+        store.put_run(state.deps.store, closed_run)
+        |> result.map_error(map_store_err)
+    })
+    use next <- result.try(
+      model.transition(loop, PrClosedWithoutMerge, now)
+      |> result.map_error(WorkerConflict),
+    )
+    use saved <- result.try(save_loop(state, next))
+    publish_loop(state, "loop.pr_closed", saved, now)
+    Ok(AdvanceOutcome(
+      loop: saved,
+      action: action_name,
+      suggestion: None,
+      solution: None,
+      run: Some(saved_run),
+      reflection: None,
+    ))
+  }
+  #(state, res)
 }
 
 fn step_poll_pr(
@@ -2121,10 +2226,12 @@ fn step_poll_pr(
     }
   }
   case state.deps.vcs.name, loop.active_pr_number, is_dry_run_pr(loop) {
-    // Real GitHub VCS + real PR number: strictly verify host, branch, verified head_sha, and green checks.
+    // Real GitHub VCS + real PR number: strictly verify origin, branch, verified head_sha, and green checks.
     "github", Some(pr_num), False ->
       case find_active_pr_run(state, loop) {
         Error(e) -> #(state, Error(e))
+        Ok(BuildRun(status: "closed", ..) as closed_run) ->
+          complete_pr_close(state, loop, closed_run, now, "recovered_pr_close")
         Ok(run) ->
           case verify_github_pr_for_merge(state, loop, run, pr_num) {
             Ok(GhReadyToMerge(verified_sha)) ->
@@ -2157,34 +2264,22 @@ fn step_poll_pr(
                 }),
               )
             }
-            Ok(GhClosed) -> {
-              let res = {
-                let closed_run =
-                  BuildRun(..run, status: "closed", finished_at_ms: Some(now))
-                let _ = store.put_run(state.deps.store, closed_run)
-                use next <- result.try(
-                  model.transition(loop, PrClosedWithoutMerge, now)
-                  |> result.map_error(WorkerConflict),
-                )
-                use saved <- result.try(save_loop(state, next))
-                publish_loop(state, "loop.pr_closed", saved, now)
-                Ok(AdvanceOutcome(
-                  loop: saved,
-                  action: "pr_closed_without_merge",
-                  suggestion: None,
-                  solution: None,
-                  run: Some(closed_run),
-                  reflection: None,
-                ))
-              }
-              #(state, res)
-            }
+            Ok(GhClosed) ->
+              complete_pr_close(
+                state,
+                loop,
+                run,
+                now,
+                "pr_closed_without_merge",
+              )
             Error(e) -> #(state, Error(e))
           }
       }
-    // Crash recovery for dry-run / manual merges where `run=merged` was persisted before `save_loop(Reflecting)`:
+    // Crash recovery for dry-run / manual merges or closes where `put_run` succeeded before `save_loop`:
     "dry_run", _, _ ->
       case find_active_pr_run(state, loop) {
+        Ok(BuildRun(status: "closed", ..) as closed_run) ->
+          complete_pr_close(state, loop, closed_run, now, "recovered_pr_close")
         Ok(run) ->
           case recover_persisted_merge_sha(run) {
             Some(sha) -> {
@@ -2417,8 +2512,8 @@ fn do_record_merge(
       BuildRun(
         ..run,
         status: "merged",
+        merge_commit_sha: Some(verified_sha),
         finished_at_ms: Some(now),
-        log_excerpt: "merged:" <> verified_sha,
       )
     use _ <- result.try(
       store.put_run(state.deps.store, merged_run)
@@ -2648,3 +2743,6 @@ fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn safe_call(fun: fn() -> a, on_err: fn(String) -> a) -> a
