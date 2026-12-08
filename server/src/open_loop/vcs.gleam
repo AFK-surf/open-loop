@@ -28,7 +28,7 @@ pub type OpenedPr {
 }
 
 pub type PrStatus {
-  PrOpen
+  PrOpen(head_sha: Option(String), base_ref: Option(String), draft: Bool)
   PrMerged(commit_sha: String)
   PrClosed
 }
@@ -43,7 +43,8 @@ pub type VcsProvider {
     name: String,
     open_pr: fn(OpenPrSpec) -> Result(OpenedPr, String),
     get_pr_status: fn(String, Int) -> Result(PrStatus, String),
-    merge_pr: fn(String, Option(Int), String) -> Result(MergeOutcome, String),
+    merge_pr: fn(String, Option(Int), String, Option(String)) ->
+      Result(MergeOutcome, String),
   )
 }
 
@@ -165,7 +166,7 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
       }
     },
     get_pr_status: get_status,
-    merge_pr: fn(repo, pr_number, commit_title) {
+    merge_pr: fn(repo, pr_number, commit_title, expected_head_sha) {
       use pr_num <- result.try(case pr_number {
         Some(n) -> Ok(n)
         None -> Error("missing GitHub PR number for merge")
@@ -180,13 +181,15 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
       use req0 <- result.try(
         request.to(url) |> result.replace_error("invalid GitHub URL"),
       )
-      let payload =
-        json.to_string(
-          json.object([
-            #("merge_method", json.string("squash")),
-            #("commit_title", json.string(commit_title)),
-          ]),
-        )
+      let base_fields = [
+        #("merge_method", json.string("squash")),
+        #("commit_title", json.string(commit_title)),
+      ]
+      let fields = case expected_head_sha {
+        Some(sha) if sha != "" -> [#("sha", json.string(sha)), ..base_fields]
+        _ -> base_fields
+      }
+      let payload = json.to_string(json.object(fields))
       let req =
         req0
         |> request.set_method(http.Put)
@@ -247,29 +250,43 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
 }
 
 pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
+  let opt_nested_str = fn(field: String) {
+    decode.optional({
+      use v <- decode.optional_field(
+        field,
+        None,
+        decode.optional(decode.string),
+      )
+      decode.success(v)
+    })
+    |> decode.map(option.flatten)
+  }
   let dec = {
     use state <- decode.field("state", decode.string)
     use merged <- decode.optional_field("merged", False, decode.bool)
+    use draft <- decode.optional_field("draft", False, decode.bool)
     use sha <- decode.optional_field(
       "merge_commit_sha",
       None,
       decode.optional(decode.string),
     )
-    decode.success(#(state, merged, sha))
+    use head_sha <- decode.optional_field("head", None, opt_nested_str("sha"))
+    use base_ref <- decode.optional_field("base", None, opt_nested_str("ref"))
+    decode.success(#(state, merged, draft, sha, head_sha, base_ref))
   }
-  use #(state, merged, sha) <- result.try(
+  use #(state, merged, draft, sha, head_sha, base_ref) <- result.try(
     json.parse(body, dec)
     |> result.map_error(fn(_) { "unexpected GitHub PR status JSON" }),
   )
   case merged, sha, string.lowercase(state) {
     True, Some(s), _ if s != "" -> Ok(PrMerged(s))
     False, _, "closed" -> Ok(PrClosed)
-    _, _, _ -> Ok(PrOpen)
+    _, _, _ -> Ok(PrOpen(head_sha:, base_ref:, draft:))
   }
 }
 
 /// Deterministic dry-run VCS provider used when OPEN_LOOP_GITHUB_TOKEN is unset.
-/// Emits `dry-run://` refs and supports fully autonomous auto-merge with a deterministic SHA.
+/// Emits `dry-run://` refs and supports autonomous auto-merge ONLY for explicit `dry-run://` PRs.
 pub fn dry_run_vcs_provider() -> VcsProvider {
   VcsProvider(
     name: "dry_run",
@@ -280,8 +297,10 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
         dry_run: True,
       ))
     },
-    get_pr_status: fn(_repo, _pr_number) { Ok(PrOpen) },
-    merge_pr: fn(repo, _pr_number, commit_title) {
+    get_pr_status: fn(_repo, _pr_number) {
+      Ok(PrOpen(head_sha: None, base_ref: None, draft: False))
+    },
+    merge_pr: fn(repo, _pr_number, commit_title, _expected_sha) {
       let digest =
         crypto.hash(crypto.Sha256, <<{ repo <> ":" <> commit_title }:utf8>>)
       let sha =

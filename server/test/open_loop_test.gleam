@@ -63,8 +63,9 @@ fn sample_loop() -> Loop {
   )
 }
 
-fn start_test_ctx_custom(
+fn start_test_ctx_full(
   auth_token: option.Option(String),
+  allowed_hosts: List(String),
   monoid_client: monoid.MonoidClient,
   vcs_provider: vcs.VcsProvider,
 ) -> #(ops.Context, String) {
@@ -97,9 +98,18 @@ fn start_test_ctx_custom(
       registry: reg,
       version: "0.2.0-test",
       auth_token:,
+      allowed_hosts:,
       monoid_mode: monoid_client.name,
     )
   #(ctx, tmp_dir)
+}
+
+fn start_test_ctx_custom(
+  auth_token: option.Option(String),
+  monoid_client: monoid.MonoidClient,
+  vcs_provider: vcs.VcsProvider,
+) -> #(ops.Context, String) {
+  start_test_ctx_full(auth_token, [], monoid_client, vcs_provider)
 }
 
 fn start_test_ctx(auth_token: option.Option(String)) -> #(ops.Context, String) {
@@ -117,11 +127,16 @@ fn http_req(
   body: String,
   headers: List(#(String, String)),
 ) {
+  let has_host = list.any(headers, fn(h) { string.lowercase(h.0) == "host" })
+  let eff_headers = case has_host {
+    True -> headers
+    False -> [#("host", "127.0.0.1:8080"), ..headers]
+  }
   let req =
     list.fold(
-      headers,
+      eff_headers,
       simulate.request(method, path) |> simulate.string_body(body),
-      fn(r, h) { simulate.header(r, h.0, h.1) },
+      fn(r, h) { request.set_header(r, h.0, h.1) },
     )
   http.handle_wisp(req, ctx)
 }
@@ -208,6 +223,32 @@ pub fn metric_verdict_and_validators_test() {
   assert model.validate_branch_name("-bad") != Ok("-bad")
   assert model.validate_commit_sha("A1B2c3d") == Ok("a1b2c3d")
   assert model.validate_commit_sha("not-hex!") != Ok("not-hex!")
+
+  // PR URL / repo / number binding (P1-1)
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "https://github.com/acme/storefront/pull/42",
+      None,
+    )
+    == Ok(#("https://github.com/acme/storefront/pull/42", Some(42), False))
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "https://github.com/other/repo/pull/42",
+      Some(42),
+    )
+    != Ok(#("https://github.com/other/repo/pull/42", Some(42), False))
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "https://github.com/acme/storefront/pull/42",
+      Some(99),
+    )
+    != Ok(#("https://github.com/acme/storefront/pull/42", Some(99), False))
+  assert model.parse_pr_ref(
+      "acme/storefront",
+      "dry-run://acme/storefront/pull/42",
+      Some(42),
+    )
+    == Ok(#("dry-run://acme/storefront/pull/42", Some(42), True))
 }
 
 // --- 2. Monoid MCP client (1 Loop = 1 Chat, zero sandbox, zero LLM) ----------
@@ -280,6 +321,74 @@ pub fn monoid_mcp_client_live_http_roundtrip_test() {
   let assert Ok(Nil) = client.archive_chat(chat_ref)
   let assert Ok(#(_, body3)) = process.receive(recorder, 2000)
   assert string.contains(body3, "\"chat_archive\"")
+
+  // Strict chat_ref parsing: empty/non-addressable responses must fail (P1-4)
+  let assert Error(_) =
+    monoid.parse_chat_ref(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"\"}]}}",
+    )
+  let assert Error(_) =
+    monoid.parse_chat_ref(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"created\"}]}}",
+    )
+}
+
+pub fn monoid_mcp_stateful_session_and_sse_test() {
+  let handler = fn(req: request.Request(mist.Connection)) {
+    let body = case mist.read_body(req, 65_536) {
+      Ok(r) -> {
+        let assert Ok(s) = bit_array_to_string(r.body)
+        s
+      }
+      Error(_) -> ""
+    }
+    let sid = request.get_header(req, "mcp-session-id")
+    case string.contains(body, "\"initialize\""), sid {
+      True, _ ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_header("mcp-session-id", "sess-99")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-03-26\"}}",
+          )),
+        )
+      False, Ok("sess-99") ->
+        case string.contains(body, "notifications/initialized") {
+          True ->
+            response.new(202)
+            |> response.set_body(mist.Bytes(bytes_tree.new()))
+          False -> {
+            let sse =
+              "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"chat\\\":\\\"https://monoid.example.com/chat/sse-1\\\"}\"}]}}\n\n"
+            response.new(200)
+            |> response.set_header("content-type", "text/event-stream")
+            |> response.set_body(mist.Bytes(bytes_tree.from_string(sse)))
+          }
+        }
+      _, _ ->
+        response.new(400)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string("{\"error\":\"missing session\"}")),
+        )
+    }
+  }
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+
+  let client =
+    monoid.mcp_client(
+      "http://127.0.0.1:" <> int.to_string(port) <> "/mcp",
+      None,
+    )
+  let loop = sample_loop()
+  let assert Ok(chat_ref) = client.ensure_chat(loop, "hello")
+  assert chat_ref == "https://monoid.example.com/chat/sse-1"
 }
 
 // --- 3. Full autonomous 1 Loop = 1 Monoid Chat pipeline + Auto-Merge ---------
@@ -394,13 +503,13 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
     json.parse(adv_build_body, decode.at(["loop", "stage"], decode.string))
   assert b_stage == "building"
 
-  // 7. Monoid Agent reports opened PR via `run_report_pr` -> transitions Building -> AwaitingPrReview
+  // 7. Monoid Agent reports opened dry-run PR via `run_report_pr` -> transitions Building -> AwaitingPrReview
   let pr_resp =
     http_req(
       ctx,
       ghttp.Post,
       "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
-      "{\"pr_url\":\"https://github.com/acme/storefront/pull/42\",\"pr_number\":42,\"test_summary\":\"64 checkout E2E tests passed\"}",
+      "{\"pr_url\":\"dry-run://acme/storefront/pull/42\",\"pr_number\":42,\"test_summary\":\"64 checkout E2E tests passed\"}",
       json_headers(),
     )
   assert pr_resp.status == 200
@@ -501,7 +610,7 @@ pub fn manual_merge_policy_and_one_click_merge_test() {
       ctx,
       ghttp.Post,
       "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
-      "{\"pr_url\":\"https://github.com/acme/gateway/pull/7\",\"pr_number\":7}",
+      "{\"pr_url\":\"dry-run://acme/gateway/pull/7\",\"pr_number\":7}",
       json_headers(),
     )
 
@@ -588,12 +697,153 @@ pub fn http_ergonomics_security_and_mcp_parity_test() {
   assert string.contains(tools_body, "\"reflection_create\"")
   assert !string.contains(tools_body, "sandbox_driver")
   assert !string.contains(tools_body, "probe_url")
+
+  // Strict optional parameter typing (P1-6): wrong types return 400 instead of silently becoming None
+  let bad_opt =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Bad Opts\",\"repo\":\"acme/web\",\"merge_policy\":true}",
+      [
+        #("authorization", "Bearer secret-tok"),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert bad_opt.status == 400
+
+  // Exact 0-byte empty body exemption (P2-2): whitespace-only POST without JSON Content-Type returns 415
+  let ws_csrf =
+    http_req(ctx, ghttp.Post, "/api/v1/loops", "   ", [
+      #("authorization", "Bearer secret-tok"),
+      #("content-type", "text/plain"),
+    ])
+  assert ws_csrf.status == 415
+
+  // Tokenless DNS-rebinding Host boundary + OPEN_LOOP_ALLOWED_HOSTS (P1-3)
+  let #(local_ctx, _tmp2) =
+    start_test_ctx_full(
+      None,
+      ["open-loop.lan"],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let evil_host =
+    http_req(local_ctx, ghttp.Get, "/api/v1/health", "", [
+      #("host", "evil.example.com:8080"),
+    ])
+  assert evil_host.status == 403
+  let allowed_host =
+    http_req(local_ctx, ghttp.Get, "/api/v1/health", "", [
+      #("host", "open-loop.lan:8080"),
+    ])
+  assert allowed_host.status == 200
+}
+
+pub fn dry_run_vcs_refuses_fake_merge_on_real_pr_test() {
+  let #(ctx, _tmp) = start_test_ctx(None)
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Real PR Guard\",\"repo\":\"acme/storefront\",\"metric_name\":\"p95_ms\",\"baseline_value\":100,\"target_value\":50}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Speed up query\",\"rationale\":\"missing index\",\"expected_impact\":\"-50ms\"}",
+      json_headers(),
+    )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/solutions",
+      "{\"title\":\"Add index\",\"summary\":\"create index\",\"verification_plan\":\"bench\"}",
+      json_headers(),
+    )
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  let assert Ok(run_id) =
+    json.parse(simulate.read_body(adv), decode.at(["run", "id"], decode.string))
+
+  // Mismatched repo PR URL is rejected with 400 (P1-1)
+  let bad_pr =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/other/repo/pull/42\"}",
+      json_headers(),
+    )
+  assert bad_pr.status == 400
+
+  // Real https:// PR URL without pr_number extracts #42 automatically
+  let ok_pr =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/storefront/pull/42\"}",
+      json_headers(),
+    )
+  assert ok_pr.status == 200
+
+  // Without OPEN_LOOP_GITHUB_TOKEN, dry-run VCS MUST NOT fabricate a merge (P1-2)
+  let adv_hold =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv_hold.status == 200
+  assert string.contains(
+    simulate.read_body(adv_hold),
+    "awaiting_github_token_or_merge_sha",
+  )
+
+  // One-click merge without commit_sha returns 409 Conflict in dry-run mode on real PR
+  let no_sha_merge =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+      "",
+      [],
+    )
+  assert no_sha_merge.status == 409
+
+  // Wrong-type commit_sha returns 400 (P1-6)
+  let bad_sha_type =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+      "{\"commit_sha\":12345}",
+      json_headers(),
+    )
+  assert bad_sha_type.status == 400
 }
 
 // --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------
 
 pub fn github_vcs_auto_merge_roundtrip_test() {
+  let req_sub = process.new_subject()
   let handler = fn(req: request.Request(mist.Connection)) {
+    let body = case mist.read_body(req, 65_536) {
+      Ok(r) -> {
+        let assert Ok(s) = bit_array_to_string(r.body)
+        s
+      }
+      Error(_) -> ""
+    }
+    process.send(req_sub, body)
     case req.method, request.path_segments(req) {
       ghttp.Put, ["repos", "acme", "web", "pulls", "11", "merge"] ->
         response.new(200)
@@ -625,11 +875,13 @@ pub fn github_vcs_auto_merge_roundtrip_test() {
   let prov =
     vcs.github_provider("ghp_test", "http://127.0.0.1:" <> int.to_string(port))
   let assert Ok(vcs.MergeSucceeded(sha)) =
-    prov.merge_pr("acme/web", Some(11), "Ship PR #11")
+    prov.merge_pr("acme/web", Some(11), "Ship PR #11", Some("deadbeef1234"))
   assert sha == "0123456789abcdef0123456789abcdef01234567"
+  let assert Ok(put_body) = process.receive(req_sub, 1000)
+  assert string.contains(put_body, "\"sha\":\"deadbeef1234\"")
 
   let assert Ok(vcs.MergePending(reason)) =
-    prov.merge_pr("acme/web", Some(12), "Ship PR #12")
+    prov.merge_pr("acme/web", Some(12), "Ship PR #12", None)
   assert string.contains(reason, "pending")
 }
 

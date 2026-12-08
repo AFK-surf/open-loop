@@ -282,6 +282,96 @@ pub fn validate_repo(raw: String) -> Result(String, String) {
   }
 }
 
+/// Parse and bind a reported PR URL (and optional PR number) to `repo`:
+/// - `dry-run://<repo>/...` -> explicit dry-run PR (`dry_run = True`).
+/// - `https://github.com/<owner>/<name>/pull/<num>` -> verifies `<owner>/<name>` matches `repo`,
+///   extracts `<num>`, and rejects mismatched explicit `pr_number`.
+/// - Other `http(s)://.../pull/<num>` (e.g. GitHub Enterprise) -> extracts `<num>` and checks consistency.
+pub fn parse_pr_ref(
+  repo: String,
+  raw_url: String,
+  pr_number_opt: Option(Int),
+) -> Result(#(String, Option(Int), Bool), String) {
+  let trimmed = string.trim(raw_url)
+  case string.starts_with(trimmed, "dry-run://") {
+    True -> {
+      let rest = string.drop_start(trimmed, 10)
+      case
+        string.starts_with(
+          string.lowercase(rest),
+          string.lowercase(repo) <> "/",
+        )
+      {
+        True -> Ok(#(trimmed, pr_number_opt, True))
+        False -> Error("dry-run PR URL must belong to repo " <> repo)
+      }
+    }
+    False ->
+      case
+        string.starts_with(trimmed, "https://")
+        || string.starts_with(trimmed, "http://")
+      {
+        False ->
+          Error("pr_url must start with https://, http://, or dry-run://")
+        True -> {
+          let without_scheme = case string.split_once(trimmed, "://") {
+            Ok(#(_, r)) -> r
+            Error(_) -> ""
+          }
+          let clean = case string.split_once(without_scheme, "?") {
+            Ok(#(p, _)) -> p
+            Error(_) -> without_scheme
+          }
+          let clean2 = case string.split_once(clean, "#") {
+            Ok(#(p, _)) -> p
+            Error(_) -> clean
+          }
+          let parts =
+            string.split(clean2, "/")
+            |> list.filter(fn(s) { s != "" })
+          case parts {
+            [_host, owner, name, "pull", num_str, ..] -> {
+              let url_repo = owner <> "/" <> name
+              case string.lowercase(url_repo) == string.lowercase(repo) {
+                False ->
+                  Error(
+                    "pr_url repository ("
+                    <> url_repo
+                    <> ") does not match loop repo ("
+                    <> repo
+                    <> ")",
+                  )
+                True ->
+                  case int.parse(num_str) {
+                    Ok(parsed_num) if parsed_num > 0 ->
+                      case pr_number_opt {
+                        Some(explicit) if explicit != parsed_num ->
+                          Error(
+                            "pr_number ("
+                            <> int.to_string(explicit)
+                            <> ") does not match pr_url (#"
+                            <> int.to_string(parsed_num)
+                            <> ")",
+                          )
+                        _ -> Ok(#(trimmed, Some(parsed_num), False))
+                      }
+                    _ ->
+                      Error(
+                        "pr_url must end with a positive pull request number",
+                      )
+                  }
+              }
+            }
+            _ ->
+              Error(
+                "pr_url must match https://<host>/<owner>/<repo>/pull/<number>",
+              )
+          }
+        }
+      }
+  }
+}
+
 /// Strictly validate a Git commit SHA (7 to 40 hex characters).
 pub fn validate_commit_sha(raw: String) -> Result(String, String) {
   let trimmed = string.trim(raw)

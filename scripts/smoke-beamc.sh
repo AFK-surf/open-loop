@@ -83,9 +83,13 @@ oapi = json.loads(oapi_raw)
 assert st == 200 and oapi["openapi"] == "3.1.0", oapi
 assert "/api/v1/loops/{id}/runs/{run_id}/pr" in oapi["paths"], oapi["paths"].keys()
 
-# Reverse-proxy / LAN Host header allowed
-st, _, _ = req("GET", "/api/v1/health", headers={"host": "open-loop.lan:8080"})
-assert st == 200, f"expected 200 for LAN Host header, got {st}"
+# Tokenless DNS-rebinding guard: untrusted Host rejected with 403 unless OPEN_LOOP_TOKEN / OPEN_LOOP_ALLOWED_HOSTS set
+st, _, _ = req("GET", "/api/v1/health", headers={"host": "evil.example.com"})
+assert st == 403, f"expected 403 for untrusted Host in tokenless mode, got {st}"
+
+# Whitespace-only non-empty POST without JSON content-type rejected with 415
+st, _, _ = req("POST", "/api/v1/loops", '   ', headers={"content-type": "text/plain"})
+assert st == 415, f"expected 415 for whitespace text/plain POST, got {st}"
 
 # CSRF simple-request guard: non-empty text/plain POST rejected with 415
 st, _, _ = req("POST", "/api/v1/loops", '{"name":"x"}', headers={"content-type": "text/plain"})

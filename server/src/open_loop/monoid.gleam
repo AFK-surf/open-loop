@@ -46,7 +46,7 @@ pub fn mcp_client(mcp_url: String, token: Option(String)) -> MonoidClient {
     ensure_chat: fn(loop, initial_prompt) {
       let body = build_chat_create_rpc(loop, initial_prompt)
       use resp_body <- result.try(post_mcp_rpc(mcp_url, token, body))
-      parse_chat_ref(resp_body, loop.id)
+      parse_chat_ref(resp_body)
     },
     send_turn: fn(chat_ref, prompt) {
       let body = build_session_send_rpc(chat_ref, prompt)
@@ -232,11 +232,71 @@ fn mcp_tool_call_json(
   )
 }
 
+type McpHttpError {
+  InvalidUrl
+  TransportFailed
+  HttpRejected(status: Int, body: String)
+}
+
+fn format_mcp_http_err(err: McpHttpError) -> String {
+  case err {
+    InvalidUrl -> "invalid Monoid MCP URL"
+    TransportFailed -> "Monoid MCP request failed"
+    HttpRejected(status, body) ->
+      "Monoid MCP returned HTTP "
+      <> int.to_string(status)
+      <> ": "
+      <> string.slice(body, 0, 240)
+  }
+}
+
 fn post_mcp_rpc(
   mcp_url: String,
   token: Option(String),
   body: String,
 ) -> Result(String, String) {
+  case send_mcp_http(mcp_url, token, None, body) {
+    Ok(payload) -> validate_rpc_result(payload)
+    // Support stateful Streamable HTTP MCP servers that require initialize + Mcp-Session-Id.
+    Error(HttpRejected(status, _))
+      if status == 400 || status == 404 || status == 406
+    -> {
+      use sid <- result.try(initialize_mcp_session(mcp_url, token))
+      case send_mcp_http(mcp_url, token, sid, body) {
+        Ok(payload) -> validate_rpc_result(payload)
+        Error(err) -> Error(format_mcp_http_err(err))
+      }
+    }
+    Error(err) -> Error(format_mcp_http_err(err))
+  }
+}
+
+fn initialize_mcp_session(
+  mcp_url: String,
+  token: Option(String),
+) -> Result(Option(String), String) {
+  let init_body =
+    json.to_string(
+      json.object([
+        #("jsonrpc", json.string("2.0")),
+        #("id", json.int(0)),
+        #("method", json.string("initialize")),
+        #(
+          "params",
+          json.object([
+            #("protocolVersion", json.string("2025-03-26")),
+            #("capabilities", json.object([])),
+            #(
+              "clientInfo",
+              json.object([
+                #("name", json.string("open-loop")),
+                #("version", json.string("0.2.0")),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+    )
   use req0 <- result.try(
     request.to(mcp_url) |> result.replace_error("invalid Monoid MCP URL"),
   )
@@ -244,11 +304,62 @@ fn post_mcp_rpc(
     req0
     |> request.set_method(http.Post)
     |> request.set_header("content-type", "application/json")
-    |> request.set_header("accept", "application/json")
-    |> request.set_body(body)
+    |> request.set_header("accept", "application/json, text/event-stream")
+    |> request.set_body(init_body)
   let req = case token {
     Some(tok) -> request.set_header(req1, "authorization", "Bearer " <> tok)
     None -> req1
+  }
+  use resp <- result.try(
+    httpc.configure()
+    |> httpc.timeout(15_000)
+    |> httpc.dispatch(req)
+    |> result.replace_error("Monoid MCP initialize failed"),
+  )
+  case resp.status >= 200 && resp.status < 300 {
+    False ->
+      Error(
+        "Monoid MCP initialize returned HTTP " <> int.to_string(resp.status),
+      )
+    True -> {
+      let sid =
+        list.find_map(resp.headers, fn(h) {
+          case string.lowercase(h.0) == "mcp-session-id" {
+            True -> Ok(h.1)
+            False -> Error(Nil)
+          }
+        })
+        |> option.from_result
+      let notif_body =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+      let _ = send_mcp_http(mcp_url, token, sid, notif_body)
+      Ok(sid)
+    }
+  }
+}
+
+fn send_mcp_http(
+  mcp_url: String,
+  token: Option(String),
+  session_id: Option(String),
+  body: String,
+) -> Result(String, McpHttpError) {
+  use req0 <- result.try(
+    request.to(mcp_url) |> result.replace_error(InvalidUrl),
+  )
+  let req1 =
+    req0
+    |> request.set_method(http.Post)
+    |> request.set_header("content-type", "application/json")
+    |> request.set_header("accept", "application/json, text/event-stream")
+    |> request.set_body(body)
+  let req2 = case token {
+    Some(tok) -> request.set_header(req1, "authorization", "Bearer " <> tok)
+    None -> req1
+  }
+  let req = case session_id {
+    Some(sid) -> request.set_header(req2, "mcp-session-id", sid)
+    None -> req2
   }
   use resp <- result.try(
     httpc.configure()
@@ -259,39 +370,82 @@ fn post_mcp_rpc(
         logging.Warning,
         "Monoid MCP transport error: " <> string.inspect(e),
       )
-      "Monoid MCP request failed"
+      TransportFailed
     }),
   )
   case resp.status >= 200 && resp.status < 300 {
-    False ->
-      Error(
-        "Monoid MCP returned HTTP "
-        <> int.to_string(resp.status)
-        <> ": "
-        <> string.slice(resp.body, 0, 240),
-      )
+    False -> Error(HttpRejected(resp.status, resp.body))
     True -> {
-      let err_dec = decode.at(["error", "message"], decode.string)
-      case json.parse(resp.body, err_dec) {
-        Ok(msg) -> Error("Monoid MCP error: " <> msg)
-        Error(_) -> {
-          let tool_err_dec = decode.at(["result", "isError"], decode.bool)
-          case json.parse(resp.body, tool_err_dec) {
-            Ok(True) ->
-              Error("Monoid MCP tool error: " <> extract_text(resp.body))
-            _ -> Ok(resp.body)
-          }
-        }
+      let is_sse =
+        list.any(resp.headers, fn(h) {
+          string.lowercase(h.0) == "content-type"
+          && string.contains(string.lowercase(h.1), "text/event-stream")
+        })
+      case is_sse {
+        True -> Ok(extract_sse_json(resp.body))
+        False -> Ok(resp.body)
       }
     }
   }
 }
 
-/// Extract a Monoid chat link or ref from a JSON-RPC `chat_create` response.
-pub fn parse_chat_ref(
-  resp_body: String,
-  loop_id: String,
-) -> Result(String, String) {
+fn extract_sse_json(raw: String) -> String {
+  raw
+  |> string.split("\n")
+  |> list.filter_map(fn(line) {
+    let trimmed = string.trim(line)
+    case string.starts_with(trimmed, "data:") {
+      True -> {
+        let data = string.trim(string.drop_start(trimmed, 5))
+        case string.starts_with(data, "{") {
+          True -> Ok(data)
+          False -> Error(Nil)
+        }
+      }
+      False -> Error(Nil)
+    }
+  })
+  |> list.last
+  |> result.unwrap("")
+}
+
+fn validate_rpc_result(resp_body: String) -> Result(String, String) {
+  let err_msg_dec = decode.at(["error", "message"], decode.string)
+  case json.parse(resp_body, err_msg_dec) {
+    Ok(msg) -> Error("Monoid MCP error: " <> msg)
+    Error(_) ->
+      case json.parse(resp_body, decode.at(["error"], decode.dynamic)) {
+        Ok(_) -> Error("Monoid MCP returned JSON-RPC error")
+        Error(_) -> {
+          let envelope_dec = {
+            use rpc_v <- decode.field("jsonrpc", decode.string)
+            use _ <- decode.field("result", decode.dynamic)
+            decode.success(rpc_v)
+          }
+          case json.parse(resp_body, envelope_dec) {
+            Ok("2.0") -> {
+              let is_err =
+                json.parse(
+                  resp_body,
+                  decode.at(["result", "isError"], decode.bool),
+                )
+                |> result.unwrap(False)
+              case is_err {
+                True ->
+                  Error("Monoid MCP tool error: " <> extract_text(resp_body))
+                False -> Ok(resp_body)
+              }
+            }
+            _ -> Error("Monoid MCP returned invalid JSON-RPC 2.0 response")
+          }
+        }
+      }
+  }
+}
+
+/// Strictly extract an addressable Monoid chat link or ref from a JSON-RPC `chat_create` response.
+/// Never fabricates a synthetic chat ref on empty or unparseable responses.
+pub fn parse_chat_ref(resp_body: String) -> Result(String, String) {
   let text = extract_text(resp_body)
   let json_ref_dec =
     decode.one_of(decode.at(["chat"], decode.string), or: [
@@ -301,25 +455,31 @@ pub fn parse_chat_ref(
     ])
   case json.parse(text, json_ref_dec) {
     Ok(ref) ->
-      case string.trim(ref) {
-        "" -> Ok("monoid://chat/" <> chat_key(loop_id))
-        trimmed -> Ok(trimmed)
+      case is_addressable_chat_ref(ref) {
+        True -> Ok(string.trim(ref))
+        False -> Error("Monoid chat_create returned non-addressable chat ref")
       }
     Error(_) ->
       case find_url_token(text) {
         Some(url) -> Ok(url)
         None ->
-          case string.trim(text) {
-            "" -> Ok("monoid://chat/" <> chat_key(loop_id))
-            trimmed ->
-              case
-                string.length(trimmed) <= 160 && !string.contains(trimmed, "\n")
-              {
-                True -> Ok(trimmed)
-                False -> Ok("monoid://chat/" <> chat_key(loop_id))
-              }
-          }
+          Error(
+            "Monoid chat_create did not return an addressable chat reference",
+          )
       }
+  }
+}
+
+fn is_addressable_chat_ref(raw: String) -> Bool {
+  let trimmed = string.trim(raw)
+  string.length(trimmed) > 0
+  && string.length(trimmed) <= 240
+  && !string.contains(trimmed, "\n")
+  && {
+    string.starts_with(trimmed, "https://")
+    || string.starts_with(trimmed, "http://")
+    || string.starts_with(trimmed, "CHAT/")
+    || string.starts_with(trimmed, "monoid://")
   }
 }
 

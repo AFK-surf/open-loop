@@ -29,6 +29,7 @@ pub type Context {
     registry: Registry,
     version: String,
     auth_token: Option(String),
+    allowed_hosts: List(String),
     monoid_mode: String,
   )
 }
@@ -582,43 +583,53 @@ fn run_loop_create(
   use repo <- result.try(
     model.validate_repo(repo_raw) |> result.map_error(InvalidArgument),
   )
-  let base_branch_raw = opt_string(args, "base_branch") |> option.unwrap("main")
+  use base_branch_opt <- result.try(opt_string(args, "base_branch"))
+  let base_branch_raw = base_branch_opt |> option.unwrap("main")
   use base_branch <- result.try(
     model.validate_branch_name(base_branch_raw)
     |> result.map_error(InvalidArgument),
   )
   use metric_name <- result.try(req_string_bounded(args, "metric_name", 120))
-  let metric_unit = opt_string(args, "metric_unit") |> option.unwrap("")
+  use metric_unit_opt <- result.try(opt_string(args, "metric_unit"))
+  let metric_unit = metric_unit_opt |> option.unwrap("")
   use target_value <- result.try(req_int(args, "target_value"))
   use baseline_value <- result.try(req_int(args, "baseline_value"))
-  let template_str = opt_string(args, "template") |> option.unwrap("custom")
+  use template_opt <- result.try(opt_string(args, "template"))
+  let template_str = template_opt |> option.unwrap("custom")
   use template <- result.try(
     model.template_from_string(template_str)
     |> result.map_error(InvalidArgument),
   )
-  let max_cycles = opt_int(args, "max_cycles") |> option.unwrap(10)
+  use max_cycles_opt <- result.try(opt_int(args, "max_cycles"))
+  let max_cycles = max_cycles_opt |> option.unwrap(10)
   use _ <- result.try(case max_cycles > 0 && max_cycles <= 1000 {
     True -> Ok(Nil)
     False -> Error(InvalidArgument("max_cycles must be between 1 and 1000"))
   })
-  let cadence_seconds = opt_int(args, "cadence_seconds") |> option.unwrap(0)
+  use cadence_opt <- result.try(opt_int(args, "cadence_seconds"))
+  let cadence_seconds = cadence_opt |> option.unwrap(0)
   use _ <- result.try(case cadence_seconds >= 0 && cadence_seconds <= 86_400 {
     True -> Ok(Nil)
     False ->
       Error(InvalidArgument("cadence_seconds must be between 0 and 86400"))
   })
+  use merge_policy_opt <- result.try(opt_string(args, "merge_policy"))
   use merge_policy <- result.try(
-    opt_string(args, "merge_policy")
+    merge_policy_opt
     |> option.unwrap("auto")
     |> model.merge_policy_from_string
     |> result.map_error(InvalidArgument),
   )
+  use monoid_station <- result.try(opt_string(args, "monoid_station"))
+  use monoid_runtime <- result.try(opt_string(args, "monoid_runtime"))
+  use monoid_model <- result.try(opt_string(args, "monoid_model"))
+  use monoid_preset <- result.try(opt_string(args, "monoid_preset"))
   let monoid_cfg =
     model.MonoidChatConfig(
-      station: opt_string(args, "monoid_station"),
-      runtime: opt_string(args, "monoid_runtime"),
-      model: opt_string(args, "monoid_model"),
-      preset: opt_string(args, "monoid_preset"),
+      station: monoid_station,
+      runtime: monoid_runtime,
+      model: monoid_model,
+      preset: monoid_preset,
     )
   let now = now_ms()
   let id = "loop_" <> random_hex(6)
@@ -778,10 +789,8 @@ fn run_signal_ingest(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  let source =
-    opt_string(args, "source")
-    |> option.unwrap("agent")
-    |> string.lowercase
+  use source_opt <- result.try(opt_string(args, "source"))
+  let source = source_opt |> option.unwrap("agent") |> string.lowercase
   use _ <- result.try(case source {
     "agent" | "webhook" | "github" | "cli" | "mcp" | "custom" -> Ok(Nil)
     other ->
@@ -792,12 +801,10 @@ fn run_signal_ingest(
       ))
   })
   use summary <- result.try(req_string_bounded(args, "summary", 500))
-  let metric_value = opt_int(args, "metric_value")
+  use metric_value <- result.try(opt_int(args, "metric_value"))
   use metrics <- result.try(opt_int_dict(args, "metrics"))
-  let severity =
-    opt_string(args, "severity")
-    |> option.unwrap("info")
-    |> string.lowercase
+  use severity_opt <- result.try(opt_string(args, "severity"))
+  let severity = severity_opt |> option.unwrap("info") |> string.lowercase
   use _ <- result.try(case severity {
     "info" | "warn" | "critical" -> Ok(Nil)
     other ->
@@ -872,7 +879,8 @@ fn run_suggestion_create(
     "expected_impact",
     400,
   ))
-  let confidence_pct = opt_int(args, "confidence_pct") |> option.unwrap(80)
+  use confidence_opt <- result.try(opt_int(args, "confidence_pct"))
+  let confidence_pct = confidence_opt |> option.unwrap(80)
   use signal_ids <- result.try(opt_string_list(args, "signal_ids"))
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
@@ -926,10 +934,11 @@ fn run_solution_create(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  let suggestion_id = opt_string(args, "suggestion_id")
+  use suggestion_id <- result.try(opt_string(args, "suggestion_id"))
   use title <- result.try(req_string_bounded(args, "title", 200))
   use summary <- result.try(req_string_bounded(args, "summary", 1000))
-  let tradeoffs = opt_string(args, "tradeoffs") |> option.unwrap("")
+  use tradeoffs_opt <- result.try(opt_string(args, "tradeoffs"))
+  let tradeoffs = tradeoffs_opt |> option.unwrap("")
   use files_scope <- result.try(opt_string_list(args, "files_scope"))
   use verification_plan <- result.try(req_string_bounded(
     args,
@@ -1028,9 +1037,11 @@ fn run_report_pr(
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
   use pr_url <- result.try(req_string_bounded(args, "pr_url", 400))
-  let pr_number = opt_int(args, "pr_number")
-  let test_summary = opt_string(args, "test_summary") |> option.unwrap("")
-  let log_excerpt = opt_string(args, "log_excerpt") |> option.unwrap("")
+  use pr_number <- result.try(opt_int(args, "pr_number"))
+  use test_summary_opt <- result.try(opt_string(args, "test_summary"))
+  let test_summary = test_summary_opt |> option.unwrap("")
+  use log_excerpt_opt <- result.try(opt_string(args, "log_excerpt"))
+  let log_excerpt = log_excerpt_opt |> option.unwrap("")
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
     |> result.map_error(map_worker_error),
@@ -1054,7 +1065,7 @@ fn run_record_merge(
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
-  let commit_sha = opt_string(args, "commit_sha")
+  use commit_sha <- result.try(opt_string(args, "commit_sha"))
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
     |> result.map_error(map_worker_error),
@@ -1096,7 +1107,7 @@ fn run_reflection_create(
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use learning <- result.try(req_string_bounded(args, "learning", 1000))
   use next_action <- result.try(req_string_bounded(args, "next_action", 500))
-  let metric_after = opt_int(args, "metric_after")
+  use metric_after <- result.try(opt_int(args, "metric_after"))
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
     |> result.map_error(map_worker_error),
@@ -1505,17 +1516,21 @@ fn req_string_bounded(
   }
 }
 
-fn opt_string(args: Dict(String, Dynamic), key: String) -> Option(String) {
+fn opt_string(
+  args: Dict(String, Dynamic),
+  key: String,
+) -> Result(Option(String), Failure) {
   case dict.get(args, key) {
-    Error(_) -> None
+    Error(_) -> Ok(None)
     Ok(d) ->
-      case decode.run(d, decode.string) {
-        Ok(s) ->
+      case decode.run(d, decode.optional(decode.string)) {
+        Ok(None) -> Ok(None)
+        Ok(Some(s)) ->
           case string.trim(s) {
-            "" -> None
-            trimmed -> Some(trimmed)
+            "" -> Ok(None)
+            trimmed -> Ok(Some(trimmed))
           }
-        Error(_) -> None
+        Error(_) -> Error(InvalidArgument("field must be a string: " <> key))
       }
   }
 }
@@ -1531,10 +1546,17 @@ fn req_int(args: Dict(String, Dynamic), key: String) -> Result(Int, Failure) {
   }
 }
 
-fn opt_int(args: Dict(String, Dynamic), key: String) -> Option(Int) {
+fn opt_int(
+  args: Dict(String, Dynamic),
+  key: String,
+) -> Result(Option(Int), Failure) {
   case dict.get(args, key) {
-    Error(_) -> None
-    Ok(d) -> decode.run(d, decode.int) |> option.from_result
+    Error(_) -> Ok(None)
+    Ok(d) ->
+      decode.run(d, decode.optional(decode.int))
+      |> result.replace_error(InvalidArgument(
+        "field must be an integer: " <> key,
+      ))
   }
 }
 
@@ -1545,7 +1567,8 @@ fn opt_int_dict(
   case dict.get(args, key) {
     Error(_) -> Ok(dict.new())
     Ok(d) ->
-      decode.run(d, decode.dict(decode.string, decode.int))
+      decode.run(d, decode.optional(decode.dict(decode.string, decode.int)))
+      |> result.map(fn(o) { option.unwrap(o, dict.new()) })
       |> result.replace_error(InvalidArgument(
         "field must be a map of string to integer: " <> key,
       ))
@@ -1559,7 +1582,8 @@ fn opt_string_list(
   case dict.get(args, key) {
     Error(_) -> Ok([])
     Ok(d) ->
-      decode.run(d, decode.list(decode.string))
+      decode.run(d, decode.optional(decode.list(decode.string)))
+      |> result.map(fn(o) { option.unwrap(o, []) })
       |> result.replace_error(InvalidArgument(
         "field must be a list of strings: " <> key,
       ))

@@ -13,6 +13,7 @@ import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
@@ -30,21 +31,30 @@ pub fn serve(
   let segments = request.path_segments(req)
   case req.method, segments {
     Get, ["api", "v1", "events"] ->
-      case check_auth(req, ctx) {
-        Error(resp) ->
+      case check_host(req, ctx), check_auth(req, ctx) {
+        Error(resp), _ ->
+          mist_json_error(
+            resp.status,
+            "forbidden",
+            "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
+          )
+        Ok(_), Error(resp) ->
           mist_json_error(
             resp.status,
             "unauthorized",
             "missing or invalid bearer token",
           )
-        Ok(_) -> events.stream(req, ctx.hub, 15_000)
+        Ok(_), Ok(_) -> events.stream(req, ctx.hub, 15_000)
       }
     _, _ -> wisp_mist.handler(handle_wisp(_, ctx), secret_key_base)(req)
   }
 }
 
 pub fn handle_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
-  route_wisp(req, ctx)
+  case check_host(req, ctx) {
+    Error(resp) -> resp
+    Ok(_) -> route_wisp(req, ctx)
+  }
 }
 
 fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
@@ -106,15 +116,16 @@ fn dispatch_op(
             _ -> {
               use _ <- guard_same_origin(req)
               use body_str <- wisp.require_string_body(req)
-              case string.trim(body_str) {
+              // Only an exact 0-byte empty body is exempt from Content-Type: application/json.
+              case body_str {
                 "" -> run_matched_op(op, ctx, path_params, dict.new())
-                trimmed ->
+                non_empty ->
                   case check_json_content_type(req) {
                     Error(resp) -> resp
                     Ok(_) ->
                       case
                         json.parse(
-                          trimmed,
+                          non_empty,
                           decode.dict(decode.string, decode.dynamic),
                         )
                       {
@@ -185,6 +196,52 @@ fn guard_origin_and_json(
     Ok(_), Error(resp) -> resp
     Ok(_), Ok(_) -> next(Nil)
   }
+}
+
+fn check_host(req: Request(body), ctx: Context) -> Result(Nil, wisp.Response) {
+  // Authenticated deployments (OPEN_LOOP_TOKEN set) trust any Host header (LAN / Tailscale / reverse proxy).
+  // Tokenless local mode protects against browser DNS-rebinding by allowing loopback + OPEN_LOOP_ALLOWED_HOSTS.
+  case ctx.auth_token {
+    Some(_) -> Ok(Nil)
+    None ->
+      case request.get_header(req, "host") {
+        Error(_) -> Ok(Nil)
+        Ok(raw_host) -> {
+          let host = strip_port(string.lowercase(string.trim(raw_host)))
+          case is_trusted_local_host(host, ctx.allowed_hosts) {
+            True -> Ok(Nil)
+            False ->
+              Error(json_error(
+                403,
+                "forbidden",
+                "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
+              ))
+          }
+        }
+      }
+  }
+}
+
+fn strip_port(host: String) -> String {
+  case string.starts_with(host, "[") {
+    True ->
+      case string.split_once(host, "]") {
+        Ok(#(ipv6, _)) -> ipv6 <> "]"
+        Error(_) -> host
+      }
+    False ->
+      case string.split_once(host, ":") {
+        Ok(#(h, _)) -> h
+        Error(_) -> host
+      }
+  }
+}
+
+fn is_trusted_local_host(host: String, allowed_hosts: List(String)) -> Bool {
+  host == "127.0.0.1"
+  || host == "localhost"
+  || host == "[::1]"
+  || list.any(allowed_hosts, fn(h) { h == host })
 }
 
 fn check_auth(req: Request(body), ctx: Context) -> Result(Nil, wisp.Response) {

@@ -6,6 +6,7 @@ import gleam/crypto
 import gleam/erlang/process
 import gleam/int
 import gleam/io
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/static_supervisor as supervisor
 import gleam/result
@@ -106,6 +107,14 @@ fn start_server() -> Nil {
       monoid: monoid_client,
       vcs: vcs_provider,
     )
+  let allowed_hosts = case opt_env("OPEN_LOOP_ALLOWED_HOSTS") {
+    None -> []
+    Some(raw) ->
+      raw
+      |> string.split(",")
+      |> list.map(fn(s) { string.lowercase(string.trim(s)) })
+      |> list.filter(fn(s) { s != "" })
+  }
   let ctx =
     ops.Context(
       store: st,
@@ -113,6 +122,7 @@ fn start_server() -> Nil {
       registry: reg,
       version: version(),
       auth_token:,
+      allowed_hosts:,
       monoid_mode: monoid_client.name,
     )
   let secret_key_base =

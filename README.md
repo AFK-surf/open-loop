@@ -41,7 +41,8 @@ Then open <http://127.0.0.1:8080>.
 |---|---|---|
 | `OPEN_LOOP_BIND` | `127.0.0.1` | Listen address. Non-loopback bindings require `OPEN_LOOP_TOKEN`. |
 | `OPEN_LOOP_PORT` | `8080` | HTTP / MCP / SSE port. |
-| `OPEN_LOOP_TOKEN` | *(unset)* | Bearer token required for `/api/v1/*` (except `/api/v1/health`), `/mcp`, and `/api/v1/events`. |
+| `OPEN_LOOP_TOKEN` | *(unset)* | Bearer token required for `/api/v1/*` (except `/api/v1/health`), `/mcp`, and `/api/v1/events`. Enables custom LAN/reverse-proxy `Host` headers automatically. |
+| `OPEN_LOOP_ALLOWED_HOSTS` | *(unset)* | Optional comma-separated hostnames trusted in tokenless mode alongside loopback (`127.0.0.1`, `localhost`, `[::1]`). |
 | `OPEN_LOOP_DATA_DIR` | `.open-loop/data` | Local atomic JSON storage directory. |
 | `OPEN_LOOP_MONOID_MCP_URL` | *(unset)* | Monoid Streamable HTTP MCP URL (`chat_create`, `session_send`, `chat_archive`). Uses local chat binding when unset. |
 | `OPEN_LOOP_MONOID_TOKEN` | *(unset)* | Optional bearer token for authenticating to `OPEN_LOOP_MONOID_MCP_URL`. |
