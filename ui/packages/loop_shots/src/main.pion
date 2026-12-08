@@ -6,13 +6,17 @@ import "lg"
 import "loop_ui"
 import "view"
 
-fn render_desktop(path : String, dark : Bool) -> Unit {
+fn render_desktop(path : String, dark : Bool, loop_id : String, tab : Int) -> Unit {
   let app = loop_ui::mock_app()
   app.dark.set(dark)
+  if loop_id != "" {
+    app.select_loop(loop_id)
+  }
+  app.stage_tab.set(tab)
   let _ = film::picture(
     fn(root : view::View) -> Unit { loop_ui::build_app(root, app) },
     path=path,
-    w=1200.0,
+    w=1280.0,
     h=820.0,
     scale=3.0,
     dark=dark,
@@ -35,8 +39,9 @@ fn render_mobile(path : String, show_detail : Bool) -> Unit {
 }
 
 pub fn main() -> Unit {
-  render_desktop("shots/desktop-light-3x.png", false)
-  render_desktop("shots/desktop-dark-3x.png", true)
+  render_desktop("shots/desktop-light-3x.png", false, "", 0)
+  render_desktop("shots/desktop-dark-3x.png", true, "", 0)
+  render_desktop("shots/desktop-reflect-3x.png", false, "loop_demo_security", 3)
   render_mobile("shots/mobile-list-3x.png", false)
   render_mobile("shots/mobile-detail-3x.png", true)
 }

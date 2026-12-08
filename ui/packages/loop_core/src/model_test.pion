@@ -5,8 +5,11 @@ test "metric verdict and progress handle lower-is-better and higher-is-better" {
   debug_assert(progress_percent(500L, 350L, 200L) == 50, "halfway progress")
   debug_assert(progress_percent(500L, 180L, 200L) == 100, "capped at 100")
   debug_assert(cadence_label(0L) == "Manual", "zero cadence is manual")
-  debug_assert(cadence_label(30000L) == "30s", "seconds cadence")
-  debug_assert(cadence_label(300000L) == "5m", "minutes cadence")
+  debug_assert(cadence_label(30000L) == "Every 30s", "seconds cadence")
+  debug_assert(cadence_label(300000L) == "Every 5 min", "minutes cadence")
+  debug_assert(is_http_url("https://github.com/acme/repo/pull/1"), "https is clickable")
+  debug_assert(!is_http_url("dry-run://acme/repo/pull/1"), "dry-run is not clickable")
+  debug_assert(metric_delta_text(480L, 290L) == "−190 from 480", "delta formats negative improvement")
 }
 
 test "decode_loops_response parses server JSON and rejects unknown stage" {

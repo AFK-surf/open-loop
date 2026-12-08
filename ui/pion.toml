@@ -17,6 +17,7 @@ hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a9
 icons = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/icons" }
 lg = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/lg" }
 motion = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/motion" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/paint" }
 signals = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/signals" }
 text = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/text" }
 ui = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/ui" }

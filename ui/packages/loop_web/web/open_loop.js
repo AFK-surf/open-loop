@@ -4,20 +4,6 @@
   const H = window.__mbhost;
   if (!H) return;
   const TOKEN_KEY = 'open_loop_token';
-  const SSE_EVENTS = new Set([
-    'loop.created',
-    'loop.paused',
-    'loop.resumed',
-    'loop.advanced',
-    'loop.pr_merged',
-    'signal.ingested',
-    'suggestion.created',
-    'solution.created',
-    'run.started',
-    'run.opened',
-    'run.failed',
-    'reflection.created',
-  ]);
   const answers = [];
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const push = (msg) => { answers.push(msg); ready(); };
@@ -43,6 +29,13 @@
     return headers;
   };
 
+  const openExternal = (raw) => {
+    const url = String(raw || '').trim();
+    if (url.startsWith('https://') || url.startsWith('http://')) {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
   const request = ({ id, method, path, body }) => {
     const hasBody = body !== undefined && body !== null && body !== '';
     const init = {
@@ -59,6 +52,7 @@
   let sseAbort = null;
   let sseTimer = null;
   let sseGen = 0;
+  let hasConnectedOnce = false;
 
   const stopSse = () => {
     sseGen += 1;
@@ -86,13 +80,17 @@
         if (resp.status !== 401 && resp.status !== 403) scheduleReconnect();
         return;
       }
+      if (hasConnectedOnce) {
+        push({ sse: '{}', event: 'reconnected' });
+      }
+      hasConnectedOnce = true;
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
       let evName = '';
       let dataLines = [];
       const flush = () => {
-        if (evName && SSE_EVENTS.has(evName)) {
+        if (evName && evName !== 'ping' && evName !== 'heartbeat') {
           push({ sse: dataLines.join('\n') || '{}', event: evName });
         }
         evName = '';
@@ -130,6 +128,7 @@
       if (name === 'open_loop.request') { request(JSON.parse(arg)); return; }
       if (name === 'open_loop.subscribe') { subscribe(); return; }
       if (name === 'open_loop.set_token') { writeToken(arg); subscribe(); return; }
+      if (name === 'open_loop.open_url') { openExternal(arg); return; }
       if (prior.tell) prior.tell(name, arg);
     },
   };

@@ -1,0 +1,371 @@
+// Open Loop design primitives: quiet typography ladder, semantic dots, borderless list rows,
+// editorial text tabs, hairline dividers, and single-node View::rects telemetry charts.
+
+import "headless"
+import "lg"
+import "loop_core"
+import "motion"
+import "paint"
+import "ui"
+import "view"
+
+pub let t_hero : Double = 34.0
+pub let t_headline : Double = 17.0
+pub let t_row : Double = 14.0
+pub let t_sub : Double = 12.0
+pub let t_caption : Double = 11.0
+
+pub let card_pad : Double = 12.0
+pub let card_r : Double = 28.0
+pub let inner_r : Double = 14.0
+pub let card_inset : Double = 10.0
+pub let ctrl_h : Double = 32.0
+pub let sidebar_w : Double = 256.0
+pub let content_max_w : Double = 960.0
+
+pub fn tracking_for(size : Double) -> Double {
+  if size >= 26.0 {
+    -0.025
+  } else if size >= 17.0 {
+    -0.012
+  } else if size <= 11.0 {
+    0.01
+  } else {
+    0.0
+  }
+}
+
+pub fn ink2() -> Int64 {
+  lg::surface().ink_secondary
+}
+
+pub fn ink3() -> Int64 {
+  lg::surface().ink_tertiary
+}
+
+pub fn severity_color(s : Int) -> Int64 {
+  let p = lg::surface()
+  if s == 0 {
+    p.positive
+  } else if s == 1 {
+    p.warning
+  } else if s == 2 {
+    p.danger
+  } else {
+    p.accent
+  }
+}
+
+pub fn press_feel(v : view::View) -> Unit {
+  let _ = motion::press_feel(v, hovers=false)
+}
+
+pub fn Words(
+  parent : view::View,
+  text~ : () -> String,
+  size~ : Double = 13.0,
+  weight~ : Int = 400,
+  ink~ : () -> Int64 = fn() { lg::surface().ink },
+  tabular~ : Bool = false,
+  wrap~ : Bool = false,
+  shrinks~ : Bool = false,
+) -> view::View {
+  parent.box(fn(v : view::View) -> Unit {
+    let look = view::WordsLook::of(
+      size,
+      weight=weight,
+      wrap=wrap,
+      tracking=view::Spacing::Ems(tracking_for(size)),
+      tabular=if tabular { Some(true) } else { None },
+    )
+    let _ = v.words(view::Live::By(text), look=look, one_line=!wrap)
+    let _ = v.ink(view::Live::By(ink))
+    if shrinks {
+      let _ = v.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+  })
+}
+
+pub fn Figure(
+  parent : view::View,
+  text~ : () -> String,
+  size~ : Double = t_hero,
+  weight~ : Int = 700,
+  ink~ : () -> Int64 = fn() { lg::surface().ink },
+) -> view::View {
+  Words(parent, text=text, size=size, weight=weight, ink=ink, tabular=true)
+}
+
+pub fn Dot(parent : view::View, severity~ : () -> Int, size~ : Double = 8.0) -> view::View {
+  parent.box(fn(d : view::View) -> Unit {
+    let _ = d
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(size / 2.0))
+    .ground(view::Live::By(fn() { severity_color(severity()) }))
+  })
+}
+
+pub fn Hairline(parent : view::View) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .height(view::Live::Is(Some(lg::hairline_w)))
+    .margin(view::Live::Is((card_inset, 0.0, card_inset, 0.0)))
+    .ground(view::Live::By(fn() { lg::surface().separator }))
+  })
+}
+
+pub fn KeyValueRow(
+  parent : view::View,
+  label : String,
+  value : String,
+  dot_severity~ : Int = -1,
+) -> Unit {
+  <ui::Row in={parent} pad_x={card_inset} height={32.0} gap={8.0} align={.Middle} rigid>
+    <Words text=>{label} size={13.0} ink={ink2} />
+    <ui::Spacer />
+    <ui::Row
+      gap={6.0}
+      align={.Middle}
+      rigid
+      children={fn(rhs : view::View) -> Unit {
+        if dot_severity >= 0 {
+          let _ = Dot(rhs, severity=fn() { dot_severity }, size=7.0)
+        }
+        let _ = Words(rhs, text=fn() { value }, size=13.0, weight=500, tabular=true)
+      }}
+    />
+  </ui::Row>
+}
+
+pub fn SidebarRow(
+  parent : view::View,
+  label~ : () -> String,
+  on_press~ : () -> Unit,
+  title~ : () -> String,
+  subtitle~ : () -> String,
+  metric~ : () -> String,
+  stage_short~ : () -> String,
+  severity~ : () -> Int,
+  selected~ : () -> Bool,
+) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) -> Unit { on_press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+    press_feel(v)
+    let _ = v
+    .row(view::Live::Is(true))
+    .padding(view::Live::Is((10.0, 9.0, 10.0, 9.0)))
+    .gap(view::Live::Is(10.0))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .radius(view::Live::Is(12.0))
+    .ground(view::Live::By(fn() {
+      if selected() {
+        lg::surface().row_selected
+      } else if v.pressed() || v.pointed() {
+        lg::surface().row_hover
+      } else {
+        0L
+      }
+    }))
+    let _ = v.box(fn(dot_slot : view::View) -> Unit {
+      let _ = dot_slot.height(view::Live::Is(Some(20.0))).shrink(view::Live::Is(0.0)).center()
+      let _ = Dot(dot_slot, severity=severity, size=8.0)
+    })
+    let _ = v.box(fn(c : view::View) -> Unit {
+      let _ = c.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = Words(c, text=title, size=t_row, weight=500, shrinks=true)
+      let _ = Words(c, text=subtitle, size=t_sub, ink=ink2, shrinks=true)
+    })
+    let _ = v.box(fn(r : view::View) -> Unit {
+      let _ = r.gap(view::Live::Is(2.0)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+      let _ = Words(r, text=metric, size=13.0, weight=600, tabular=true)
+      let _ = Words(r, text=stage_short, size=t_caption, ink=ink3)
+    })
+  })
+}
+
+pub fn TextTab(
+  parent : view::View,
+  label~ : () -> String,
+  selected~ : () -> Bool,
+  on_press~ : () -> Unit,
+  compact~ : Bool = false,
+) -> view::View {
+  let px = if compact { 6.0 } else { 8.0 }
+  let sz = if compact { 13.5 } else { 15.0 }
+  headless::button(parent, label, fn(_v : view::View) -> Unit { on_press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+    press_feel(v)
+    let _ = v
+    .row(view::Live::Is(true))
+    .height(view::Live::Is(Some(36.0)))
+    .padding(view::Live::Is((px, 0.0, px, 0.0)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .radius(view::Live::Is(10.0))
+    .ground(view::Live::By(fn() { if v.pressed() || v.pointed() { lg::surface().row_hover } else { 0L } }))
+    let _ = Words(
+      v,
+      text=label,
+      size=sz,
+      weight=600,
+      ink=fn() { if selected() { lg::surface().ink } else { lg::surface().ink_tertiary } },
+    )
+  })
+}
+
+pub fn LinkAction(
+  parent : view::View,
+  label : String,
+  on_press~ : () -> Unit,
+) -> view::View {
+  headless::button(parent, fn() { label }, fn(_v : view::View) -> Unit { on_press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+    press_feel(v)
+    let _ = v
+    .row(view::Live::Is(true))
+    .padding(view::Live::Is((6.0, 4.0, 6.0, 4.0)))
+    .margin(view::Live::Is((-6.0, 0.0, 0.0, 0.0)))
+    .radius(view::Live::Is(8.0))
+    .ground(view::Live::By(fn() { if v.pressed() || v.pointed() { lg::surface().row_hover } else { 0L } }))
+    let _ = Words(v, text=fn() { label }, size=12.5, weight=500, ink=fn() { lg::surface().accent }, wrap=true)
+  })
+}
+
+///| Minimalist 4-stage pipeline rail distinguishing Completed (green), Active (accent), and Upcoming (muted).
+pub fn StageTrack(parent : view::View, active_step : Int, converged : Bool) -> Unit {
+  let labels = ["Signals", "Plan", "Build", "Reflect"]
+  <ui::Col
+    in={parent}
+    pad_x={card_inset}
+    gap={8.0}
+    children={fn(col : view::View) -> Unit {
+      // 4-segment progress track rendered in a single rects node.
+      let _ = col.by_room(fn(v : view::View, room : view::Room) -> Unit {
+        let _ = v
+        .height(view::Live::Is(Some(4.0)))
+        .rects(view::Live::By(fn() {
+          let w = room.width()
+          let p = lg::surface()
+          let gap = 6.0
+          let seg_w = if w > gap * 3.0 { (w - gap * 3.0) / 4.0 } else { 10.0 }
+          let out : Array[paint::Rect] = []
+          let mut i = 0
+          while i < 4 {
+            let c = if converged || i < active_step {
+              p.positive
+            } else if i == active_step {
+              p.accent
+            } else {
+              p.card_secondary
+            }
+            let x = i.to_double() * (seg_w + gap)
+            out.push(paint::rect(x, 0.0, seg_w, 4.0, color=c, corners=(2.0, 2.0, 2.0, 2.0)))
+            i = i + 1
+          }
+          out
+        }))
+      })
+      <ui::Row
+        in={col}
+        gap={6.0}
+        align={.Middle}
+        rigid
+        children={fn(row : view::View) -> Unit {
+          let mut i = 0
+          while i < 4 {
+            let idx = i
+            let lbl = labels[idx]
+            let is_done = converged || idx < active_step
+            let is_cur = !converged && idx == active_step
+            let _ = row.box(fn(cell : view::View) -> Unit {
+              let _ = cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = cell.row(view::Live::Is(true)).gap(view::Live::Is(5.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              if is_done {
+                let _ = Dot(cell, severity=fn() { 0 }, size=6.0)
+              } else if is_cur {
+                let _ = Dot(cell, severity=fn() { 3 }, size=6.0)
+              }
+              let _ = Words(
+                cell,
+                text=fn() { lbl },
+                size=12.0,
+                weight=if is_cur { 600 } else { 400 },
+                ink=fn() {
+                  let p = lg::surface()
+                  if is_cur { p.ink } else if is_done { p.ink_secondary } else { p.ink_tertiary }
+                },
+                shrinks=true,
+              )
+            })
+            i = i + 1
+          }
+        }}
+      />
+    }}
+  />
+}
+
+///| Single-node vector telemetry chart spanning the full card width with baseline axis & target reference line.
+pub fn MetricChart(parent : view::View, detail~ : loop_core::LoopDetail, height~ : Double = 82.0) -> Unit {
+  let series = loop_core::metric_series(detail)
+  let target = detail.loop_item.target_value
+  let _ = parent.by_room(fn(v : view::View, room : view::Room) -> Unit {
+    let _ = v
+    .height(view::Live::Is(Some(height)))
+    .rects(view::Live::By(fn() {
+      let w = room.width()
+      let p = lg::surface()
+      let out : Array[paint::Rect] = []
+      if w <= 2.0 {
+        return out
+      }
+      // Compute value range across observations + target with 10% headroom
+      let mut lo = target
+      let mut hi = target
+      for pt in series {
+        if pt < lo { lo = pt }
+        if pt > hi { hi = pt }
+      }
+      let raw_span = if hi > lo { (hi - lo).to_double() } else { 1.0 }
+      let min_v = lo.to_double() - raw_span * 0.12
+      let max_v = hi.to_double() + raw_span * 0.12
+      let span = if max_v > min_v { max_v - min_v } else { 1.0 }
+      let usable = height - 4.0
+
+      // Bottom hairline axis
+      out.push(paint::rect(0.0, height - 1.0, w, 1.0, color=p.separator))
+
+      // Proportional bars evenly distributed across the chart width (capped at crisp proportions)
+      let count = series.length()
+      if count > 0 {
+        let slot = w / count.to_double()
+        let gap = if slot > 14.0 { 8.0 } else { 4.0 }
+        let raw_bw = if slot > gap + 4.0 { slot - gap } else { 4.0 }
+        let bw = if raw_bw > 44.0 { 44.0 } else { raw_bw }
+        let mut idx = 0
+        while idx < count {
+          let pt = series[idx].to_double()
+          let norm = (pt - min_v) / span
+          let bh = if norm * usable < 4.0 { 4.0 } else { norm * usable }
+          let x = idx.to_double() * slot + (slot - bw) * 0.5
+          let y = height - 1.0 - bh
+          let is_last = idx == count - 1
+          let bar_color = if is_last { p.accent } else { p.card_secondary }
+          out.push(paint::rect(x, y, bw, bh, color=bar_color, corners=(4.0, 4.0, 0.0, 0.0)))
+          idx = idx + 1
+        }
+      }
+
+      // Dashed horizontal target threshold line drawn above bars for immediate readability
+      let t_norm = (target.to_double() - min_v) / span
+      let t_y = height - 2.0 - t_norm * usable
+      let dash_w = 5.0
+      let dash_step = 10.0
+      let mut dx = 0.0
+      while dx < w {
+        let seg = if dx + dash_w > w { w - dx } else { dash_w }
+        out.push(paint::rect(dx, t_y, seg, 1.0, color=p.positive))
+        dx = dx + dash_step
+      }
+      out
+    }))
+  })
+}

@@ -210,11 +210,76 @@ pub fn cadence_label(cadence_ms : Int64) -> String {
     "Manual"
   } else if cadence_ms < 60000L {
     let secs = cadence_ms / 1000L
-    if secs <= 0L { "1s" } else { "\{secs}s" }
+    if secs <= 0L { "Every 1s" } else { "Every \{secs}s" }
   } else {
     let mins = cadence_ms / 60000L
-    "\{mins}m"
+    if mins == 1L { "Every 1 min" } else { "Every \{mins} min" }
   }
+}
+
+pub fn stage_short_label(item : LoopItem) -> String {
+  match item.stage {
+    LoopStage::Observing => "Observing"
+    LoopStage::Suggesting => "Suggest"
+    LoopStage::Planning => "Planning"
+    LoopStage::Building => "Building"
+    LoopStage::AwaitingPrReview =>
+    match item.active_pr_number {
+      Some(n) => "PR #\{n}"
+      None => "PR Review"
+    }
+    LoopStage::Reflecting => "Reflecting"
+    LoopStage::Converged => "Converged"
+    LoopStage::Exhausted => "Exhausted"
+    LoopStage::Paused => "Paused"
+  }
+}
+
+pub fn stage_severity(stage : LoopStage) -> Int {
+  match stage {
+    LoopStage::Converged => 0
+    LoopStage::AwaitingPrReview | LoopStage::Paused => 1
+    LoopStage::Exhausted => 2
+    _ => 3
+  }
+}
+
+pub fn metric_delta_text(baseline : Int64, current : Int64) -> String {
+  let diff = current - baseline
+  if diff > 0L {
+    "+\{diff} from \{baseline}"
+  } else if diff < 0L {
+    let mag = 0L - diff
+    "−\{mag} from \{baseline}"
+  } else {
+    "Unchanged from \{baseline}"
+  }
+}
+
+pub fn metric_series(detail : LoopDetail) -> Array[Int64] {
+  let vals : Array[Int64] = []
+  vals.push(detail.loop_item.baseline_value)
+  for s in detail.signals {
+    match s.metric_value {
+      Some(v) => vals.push(v)
+      None => ()
+    }
+  }
+  if vals.length() == 1 {
+    vals.push(detail.loop_item.current_value)
+  }
+  let start = if vals.length() > 16 { vals.length() - 16 } else { 0 }
+  let out : Array[Int64] = []
+  let mut i = start
+  while i < vals.length() {
+    out.push(vals[i])
+    i = i + 1
+  }
+  out
+}
+
+pub fn is_http_url(url : String) -> Bool {
+  url.starts_with("https://") || url.starts_with("http://")
 }
 
 ///| Normalize up to 16 recent numeric metric observations into [0.12 .. 1.0] bar heights.
@@ -456,29 +521,53 @@ pub fn showcase_detail(id : String) -> LoopDetail {
         {
           id: "sig_lat_1",
           source: "probe",
-          summary: "Checkout p95 spiked to 480ms under evening traffic",
+          summary: "Checkout p95 spiked to 480ms under evening peak traffic",
           metric_value: Some(480L),
           severity: "warn",
-          created_at_ms: 1796727000000L,
+          created_at_ms: 1796726400000L,
         },
         {
           id: "sig_lat_2",
           source: "probe",
-          summary: "Connection pool tuning reduced p95 to 360ms after cycle 1",
+          summary: "Baseline verification probe recorded 462ms p95",
+          metric_value: Some(462L),
+          severity: "warn",
+          created_at_ms: 1796727000000L,
+        },
+        {
+          id: "sig_lat_3",
+          source: "probe",
+          summary: "Connection pool tuning merged; p95 dropped to 392ms",
+          metric_value: Some(392L),
+          severity: "info",
+          created_at_ms: 1796727600000L,
+        },
+        {
+          id: "sig_lat_4",
+          source: "probe",
+          summary: "Post-merge steady traffic measured 360ms p95",
           metric_value: Some(360L),
           severity: "info",
           created_at_ms: 1796728200000L,
         },
         {
-          id: "sig_lat_3",
+          id: "sig_lat_5",
           source: "probe",
-          summary: "Prepared statement cache lowered checkout p95 to 310ms",
-          metric_value: Some(310L),
+          summary: "Prepared statement cache lowered checkout p95 to 318ms",
+          metric_value: Some(318L),
           severity: "info",
-          created_at_ms: 1796729100000L,
+          created_at_ms: 1796728800000L,
         },
         {
-          id: "sig_lat_4",
+          id: "sig_lat_6",
+          source: "probe",
+          summary: "Canary probe held at 304ms across 12k requests",
+          metric_value: Some(304L),
+          severity: "info",
+          created_at_ms: 1796729400000L,
+        },
+        {
+          id: "sig_lat_7",
           source: "probe",
           summary: "Steady-state probe recorded 290ms before cycle 2 PR merge",
           metric_value: Some(290L),

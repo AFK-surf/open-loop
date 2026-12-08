@@ -14,15 +14,14 @@ fn has_text(t : ui::Tester, needle : String) -> Bool {
   t.agent_query(text=needle).length() > 0
 }
 
-test "control plane SplitShell renders full body and passes Apple UI gate in light and dark mode on desktop and mobile" {
-  let sizes : Array[(Double, Double)] = [(1200.0, 820.0), (390.0, 844.0)]
+test "redesigned SplitShell passes Apple UI gate in light and dark mode on desktop and mobile" {
+  let sizes : Array[(Double, Double)] = [(1280.0, 820.0), (390.0, 844.0)]
   for size in sizes {
     let (t, app) = tester(size.0, size.1)
     lg::assert_apple_ui(t, label="open_loop_light")
-    debug_assert(has_text(t, "loop_demo_latency"), "expected loop card rendered in sidebar")
-    debug_assert(has_text(t, "Awaiting PR Review"), "expected stage badge rendered in sidebar")
+    debug_assert(has_text(t, "Checkout API p95 Latency"), "expected loop row rendered in sidebar")
     if size.0 >= 760.0 {
-      debug_assert(has_text(t, "Human PR Gate"), "expected detail pipeline card rendered on desktop")
+      debug_assert(has_text(t, "Metric Progress"), "expected telemetry hero card on desktop")
       debug_assert(has_text(t, "Record Human Merge"), "expected human merge control rendered in Builds tab")
     }
     app.toggle_dark()
@@ -32,40 +31,61 @@ test "control plane SplitShell renders full body and passes Apple UI gate in lig
   }
 }
 
-test "empty state and error banner are strictly separated and live mode starts empty" {
+test "error banner survives unrelated refresh responses and never overlaps empty state" {
   let live_worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
   let live_app = App::new(live_worker, live_mode=true)
   debug_assert(!live_app.has_loops(), "live mode must start empty, never with demo data")
 
-  let (t, app) = tester(1200.0, 820.0, seed=[])
+  let (t, app) = tester(1280.0, 820.0, seed=[])
   debug_assert(!app.has_loops(), "empty seed must render empty state")
-  debug_assert(app.error_banner.get() == "", "empty state must have no error banner")
-  debug_assert(has_text(t, "Empty State"), "expected empty state card rendered")
-  debug_assert(has_text(t, "New Loop"), "expected New Loop button rendered in empty state")
+  debug_assert(has_text(t, "Empty State"), "expected empty state rendered")
   lg::assert_apple_ui(t, label="open_loop_empty")
 
   app.on_event(ApiEvent::RequestFailed("missing or invalid bearer token"))
   t.frames(8)
-  debug_assert(app.error_banner.get() == "missing or invalid bearer token", "error banner displays server message")
-  debug_assert(has_text(t, "Error Notice"), "expected error banner rendered")
-  debug_assert(has_text(t, "Retry"), "expected Retry button rendered in error banner")
-  debug_assert(!has_text(t, "Empty State"), "error state must NOT simultaneously render Empty State")
+  debug_assert(has_text(t, "Error Notice"), "expected error notice rendered")
+  debug_assert(!has_text(t, "Empty State"), "error state must NOT render Empty State simultaneously")
+
+  // Unrelated LoopsLoaded / DetailLoaded MUST NOT wipe active error_banner (Fable P1-2)
+  app.on_event(ApiEvent::LoopsLoaded([]))
+  t.frames(4)
+  debug_assert(app.error_banner.get() == "missing or invalid bearer token", "LoopsLoaded must preserve active error banner")
   lg::assert_apple_ui(t, label="open_loop_error")
   t.dispose()
 }
 
-test "stage tabs, loop switching, and liquid glass chrome boundaries hold" {
-  let (t, app) = tester(1200.0, 820.0)
-  debug_assert(lg::count_liquid_glass(t) >= 1, "expected floating nav glass pill")
-  debug_assert(lg::count_liquid_glass(t) <= 8, "glass strictly confined to split nav bars, zero on content cards")
+test "loop switching clears stale detail immediately, tabs render cleanly, and strict numeric validation rejects typos" {
+  // Async-style manual worker that holds FetchDetail to verify stale detail is cleared before response (Fable P1-3)
+  let manual_worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
+  let async_app = App::new(
+    manual_worker,
+    live_mode=false,
+    initial_loops=loop_core::showcase_loops(),
+    initial_detail=Some(loop_core::showcase_detail("loop_demo_latency")),
+  )
+  async_app.select_loop("loop_demo_security")
+  debug_assert(async_app.current_detail_untracked() is None, "switching loops must clear stale detail immediately")
+
+  // Strict numeric validation inside Create Loop sheet rejects typos instead of silent fallback
+  async_app.open_create()
+  async_app.field_name.set("API")
+  async_app.field_repo.set("acme/api")
+  async_app.field_target.set("20O")
+  async_app.submit_create()
+  debug_assert(async_app.create_open.get(), "invalid input keeps Create Loop sheet open")
+  debug_assert(async_app.sheet_error.get() != "", "invalid target produces inline sheet error")
+
+  let (t, app) = tester(1280.0, 820.0)
+  debug_assert(lg::count_liquid_glass(t) >= 1, "expected floating detail bar glass")
+  debug_assert(lg::count_liquid_glass(t) <= 4, "glass strictly confined to floating top bar, zero on content cards")
   app.select_loop("loop_demo_security")
   app.stage_tab.set(3)
   t.frames(10)
-  debug_assert(has_text(t, "Improved"), "expected reflection verdict rendered")
+  debug_assert(has_text(t, "Reflections"), "expected reflections card rendered")
   lg::assert_apple_ui(t, label="open_loop_reflections_tab")
   app.stage_tab.set(4)
   t.frames(10)
-  debug_assert(has_text(t, "sig_sec_2"), "expected signal card rendered")
+  debug_assert(has_text(t, "Signals"), "expected signals card rendered")
   lg::assert_apple_ui(t, label="open_loop_signals_tab")
   t.dispose()
 }

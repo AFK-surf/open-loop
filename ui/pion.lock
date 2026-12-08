@@ -79,6 +79,13 @@ rev = "1810d97be2f8ab2a61c05554fd83060c594729b6"
 subdir = "packages/ordered_collections"
 
 [[package]]
+name = "paint"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+subdir = "packages/paint"
+
+[[package]]
 name = "png"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:png-v0.1.0"
