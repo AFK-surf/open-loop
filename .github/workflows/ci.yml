@@ -109,8 +109,18 @@ jobs:
         id: lanes
         run: bash scripts/ci-lanes.sh
 
-      - name: Save OTP, Gleam and rebar3
+      - name: Check OTP, Gleam and rebar3 completeness before saving
+        id: beam-ready
         if: always() && steps.beam.outputs.cache-hit != 'true'
+        run: |
+          if [ -x "$RUNNER_TEMP/.setup-beam/otp/bin/erl" ] \
+            && [ -x "$RUNNER_TEMP/.setup-beam/gleam/bin/gleam" ] \
+            && [ -x "$RUNNER_TEMP/.setup-beam/rebar3/bin/rebar3" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save OTP, Gleam and rebar3
+        if: always() && steps.beam-ready.outputs.ok == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/.setup-beam

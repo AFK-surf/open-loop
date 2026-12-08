@@ -14,11 +14,24 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import open_loop/events.{type Hub, Event}
-import open_loop/model.{Loop, Observing, PauseRequested, ResumeRequested, Signal}
+import open_loop/model.{Loop, Observing}
+import open_loop/registry.{type Registry}
 import open_loop/store.{type Store}
+import open_loop/worker.{
+  type WorkerError, WorkerConflict, WorkerInternal, WorkerInvalid,
+  WorkerNotFound,
+}
 
 pub type Context {
-  Context(store: Store, hub: Hub, version: String, auth_token: Option(String))
+  Context(
+    store: Store,
+    hub: Hub,
+    registry: Registry,
+    version: String,
+    auth_token: Option(String),
+    default_l4es_target: Option(String),
+    default_sandbox_driver: String,
+  )
 }
 
 pub type ParamType {
@@ -138,11 +151,25 @@ pub fn all() -> List(Op) {
           "Maximum autonomous cycles (default 10)",
         ),
         Param(
+          "sandbox_driver",
+          Body,
+          Str,
+          False,
+          "Sandbox driver: l4es (default) or local",
+        ),
+        Param(
           "l4es_target",
           Body,
           Str,
           False,
           "Optional L4ES front-door target template ({name}.workspace@host)",
+        ),
+        Param(
+          "probe_url",
+          Body,
+          Str,
+          False,
+          "Optional HTTP/HTTPS URL probed for live latency signals",
         ),
       ],
       run: run_loop_create,
@@ -153,7 +180,7 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}",
       success_status: 200,
-      summary: "Fetch a single loop and its recent signals (up to 50)",
+      summary: "Fetch a single loop, recent signals, suggestions, solutions, runs, and reflections",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_get,
     ),
@@ -176,6 +203,16 @@ pub fn all() -> List(Op) {
       summary: "Resume a paused optimization loop back to its prior stage",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_resume,
+    ),
+    Op(
+      id: "loop.advance",
+      mcp_name: "loop_advance",
+      method: Post,
+      path: "/api/v1/loops/{id}/advance",
+      success_status: 200,
+      summary: "Advance a loop by one pipeline step (never auto-merges pull requests)",
+      params: [Param("id", Path, Str, True, "Loop identifier")],
+      run: run_loop_advance,
     ),
     Op(
       id: "signal.ingest",
@@ -221,6 +258,86 @@ pub fn all() -> List(Op) {
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_signal_list,
     ),
+    Op(
+      id: "suggestion.list",
+      mcp_name: "suggestion_list",
+      method: Get,
+      path: "/api/v1/loops/{id}/suggestions",
+      success_status: 200,
+      summary: "List synthesized improvement suggestions for a loop",
+      params: [Param("id", Path, Str, True, "Loop identifier")],
+      run: run_suggestion_list,
+    ),
+    Op(
+      id: "suggestion.select",
+      mcp_name: "suggestion_select",
+      method: Post,
+      path: "/api/v1/loops/{id}/suggestions/{suggestion_id}/select",
+      success_status: 200,
+      summary: "Select a suggestion and generate a concrete solution plan",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param("suggestion_id", Path, Str, True, "Suggestion identifier"),
+      ],
+      run: run_suggestion_select,
+    ),
+    Op(
+      id: "solution.list",
+      mcp_name: "solution_list",
+      method: Get,
+      path: "/api/v1/loops/{id}/solutions",
+      success_status: 200,
+      summary: "List proposed and approved solutions for a loop",
+      params: [Param("id", Path, Str, True, "Loop identifier")],
+      run: run_solution_list,
+    ),
+    Op(
+      id: "solution.approve",
+      mcp_name: "solution_approve",
+      method: Post,
+      path: "/api/v1/loops/{id}/solutions/{solution_id}/approve",
+      success_status: 200,
+      summary: "Approve a solution, run isolated sandbox build, and open a PR for human review",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param("solution_id", Path, Str, True, "Solution identifier"),
+      ],
+      run: run_solution_approve,
+    ),
+    Op(
+      id: "run.list",
+      mcp_name: "run_list",
+      method: Get,
+      path: "/api/v1/loops/{id}/runs",
+      success_status: 200,
+      summary: "List sandbox build runs and pull requests for a loop",
+      params: [Param("id", Path, Str, True, "Loop identifier")],
+      run: run_run_list,
+    ),
+    Op(
+      id: "run.record_merge",
+      mcp_name: "run_record_merge",
+      method: Post,
+      path: "/api/v1/loops/{id}/runs/{run_id}/merged",
+      success_status: 200,
+      summary: "Record human PR merge commit SHA to advance loop into Reflect stage",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param("run_id", Path, Str, True, "Build run identifier"),
+        Param("commit_sha", Body, Str, True, "Human-merged Git commit SHA"),
+      ],
+      run: run_record_merge,
+    ),
+    Op(
+      id: "reflection.list",
+      mcp_name: "reflection_list",
+      method: Get,
+      path: "/api/v1/loops/{id}/reflections",
+      success_status: 200,
+      summary: "List post-merge metric reflections and Loop Memory entries",
+      params: [Param("id", Path, Str, True, "Loop identifier")],
+      run: run_reflection_list,
+    ),
   ]
 }
 
@@ -234,7 +351,7 @@ fn run_health(
       #("ok", json.bool(True)),
       #("service", json.string("open-loop")),
       #("version", json.string(ctx.version)),
-      #("sandbox_default", json.string("l4es")),
+      #("sandbox_default", json.string(ctx.default_sandbox_driver)),
       #("auto_merge_allowed", json.bool(False)),
     ]),
   ))
@@ -290,10 +407,24 @@ fn run_loop_create(
     True -> Ok(Nil)
     False -> Error(InvalidArgument("max_cycles must be between 1 and 1000"))
   })
+  let driver_raw =
+    opt_string(args, "sandbox_driver")
+    |> option.unwrap(ctx.default_sandbox_driver)
+  use driver <- result.try(
+    model.validate_sandbox_driver(driver_raw)
+    |> result.map_error(InvalidArgument),
+  )
   use l4es_target <- result.try(case opt_string(args, "l4es_target") {
-    None -> Ok(None)
+    None -> Ok(ctx.default_l4es_target)
     Some(raw) ->
       model.validate_l4es_target(raw)
+      |> result.map(Some)
+      |> result.map_error(InvalidArgument)
+  })
+  use probe_url <- result.try(case opt_string(args, "probe_url") {
+    None -> Ok(None)
+    Some(raw) ->
+      model.validate_probe_url(raw)
       |> result.map(Some)
       |> result.map_error(InvalidArgument)
   })
@@ -315,7 +446,10 @@ fn run_loop_create(
       cycle: 1,
       max_cycles:,
       active_pr_url: None,
-      sandbox: model.SandboxConfig(..default_sbx, l4es_target:),
+      active_pr_number: None,
+      pending_merge_sha: None,
+      probe_url:,
+      sandbox: model.SandboxConfig(..default_sbx, driver:, l4es_target:),
       created_at_ms: now,
       updated_at_ms: now,
     )
@@ -348,16 +482,28 @@ fn run_loop_get(
   use signals <- result.try(
     store.list_signals(ctx.store, id) |> result.map_error(map_store_error),
   )
-  let recent =
-    signals
-    |> list.reverse
-    |> list.take(50)
-    |> list.reverse
+  use suggestions <- result.try(
+    store.list_suggestions(ctx.store, id) |> result.map_error(map_store_error),
+  )
+  use solutions <- result.try(
+    store.list_solutions(ctx.store, id) |> result.map_error(map_store_error),
+  )
+  use runs <- result.try(
+    store.list_runs(ctx.store, id) |> result.map_error(map_store_error),
+  )
+  use reflections <- result.try(
+    store.list_reflections(ctx.store, id) |> result.map_error(map_store_error),
+  )
+  let recent = signals |> list.reverse |> list.take(50) |> list.reverse
   Ok(OpResult(
     status: 200,
     body: json.object([
       #("loop", model.loop_to_json(loop)),
       #("signals", json.array(recent, model.signal_to_json)),
+      #("suggestions", json.array(suggestions, model.suggestion_to_json)),
+      #("solutions", json.array(solutions, model.solution_to_json)),
+      #("runs", json.array(runs, model.build_run_to_json)),
+      #("reflections", json.array(reflections, model.reflection_to_json)),
     ]),
   ))
 }
@@ -366,42 +512,61 @@ fn run_loop_pause(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  transition_loop_op(ctx, args, PauseRequested, "loop.paused")
+  use id <- result.try(req_string_bounded(args, "id", 96))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
+  )
+  use saved <- result.try(worker.pause(w) |> result.map_error(map_worker_error))
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("loop", model.loop_to_json(saved))]),
+  ))
 }
 
 fn run_loop_resume(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  transition_loop_op(ctx, args, ResumeRequested, "loop.resumed")
-}
-
-fn transition_loop_op(
-  ctx: Context,
-  args: Dict(String, Dynamic),
-  ev: model.LoopEvent,
-  event_kind: String,
-) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
-  let now = now_ms()
-  use saved <- result.try(
-    store.update_loop(ctx.store, id, fn(loop) {
-      model.transition(loop, ev, now)
-    })
-    |> result.map_error(map_store_error),
+  use w <- result.try(
+    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
   )
-  events.publish(
-    ctx.hub,
-    Event(
-      kind: event_kind,
-      loop_id: saved.id,
-      payload: model.loop_to_json(saved),
-      at_ms: now,
-    ),
+  use saved <- result.try(
+    worker.resume(w) |> result.map_error(map_worker_error),
   )
   Ok(OpResult(
     status: 200,
     body: json.object([#("loop", model.loop_to_json(saved))]),
+  ))
+}
+
+fn run_loop_advance(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use id <- result.try(req_string_bounded(args, "id", 96))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
+  )
+  use outcome <- result.try(
+    worker.advance(w) |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("loop", model.loop_to_json(outcome.loop)),
+      #("action", json.string(outcome.action)),
+      #(
+        "suggestion",
+        json.nullable(outcome.suggestion, model.suggestion_to_json),
+      ),
+      #("solution", json.nullable(outcome.solution, model.solution_to_json)),
+      #("run", json.nullable(outcome.run, model.build_run_to_json)),
+      #(
+        "reflection",
+        json.nullable(outcome.reflection, model.reflection_to_json),
+      ),
+    ]),
   ))
 }
 
@@ -434,34 +599,13 @@ fn run_signal_ingest(
         "invalid severity '" <> other <> "'; expected info|warn|critical",
       ))
   })
-  let now = now_ms()
-  let signal =
-    Signal(
-      id: "sig_" <> int.to_string(now) <> "_" <> random_hex(4),
-      loop_id:,
-      source:,
-      summary: string.trim(summary),
-      metric_value:,
-      severity:,
-      created_at_ms: now,
-    )
-  use #(saved_signal, updated_loop) <- result.try(
-    store.ingest_signal(ctx.store, signal, fn(loop) {
-      case metric_value {
-        Some(v) -> Loop(..loop, current_value: v, updated_at_ms: now)
-        None -> Loop(..loop, updated_at_ms: now)
-      }
-    })
-    |> result.map_error(map_store_error),
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
   )
-  events.publish(
-    ctx.hub,
-    Event(
-      kind: "signal.ingested",
-      loop_id:,
-      payload: model.signal_to_json(saved_signal),
-      at_ms: now,
-    ),
+  use #(saved_signal, updated_loop) <- result.try(
+    worker.ingest_signal(w, source, summary, metric_value, severity)
+    |> result.map_error(map_worker_error),
   )
   Ok(OpResult(
     status: 201,
@@ -483,10 +627,153 @@ fn run_signal_list(
   use signals <- result.try(
     store.list_signals(ctx.store, loop_id) |> result.map_error(map_store_error),
   )
+  let capped = signals |> list.reverse |> list.take(200) |> list.reverse
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("signals", json.array(capped, model.signal_to_json))]),
+  ))
+}
+
+fn run_suggestion_list(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(
+    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
+  )
+  use items <- result.try(
+    store.list_suggestions(ctx.store, loop_id)
+    |> result.map_error(map_store_error),
+  )
   Ok(OpResult(
     status: 200,
     body: json.object([
-      #("signals", json.array(signals, model.signal_to_json)),
+      #("suggestions", json.array(items, model.suggestion_to_json)),
+    ]),
+  ))
+}
+
+fn run_suggestion_select(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use suggestion_id <- result.try(req_string_bounded(args, "suggestion_id", 96))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
+  )
+  use #(loop, sol) <- result.try(
+    worker.select_suggestion(w, suggestion_id)
+    |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("loop", model.loop_to_json(loop)),
+      #("solution", model.solution_to_json(sol)),
+    ]),
+  ))
+}
+
+fn run_solution_list(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(
+    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
+  )
+  use items <- result.try(
+    store.list_solutions(ctx.store, loop_id)
+    |> result.map_error(map_store_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("solutions", json.array(items, model.solution_to_json)),
+    ]),
+  ))
+}
+
+fn run_solution_approve(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use solution_id <- result.try(req_string_bounded(args, "solution_id", 96))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
+  )
+  use #(loop, run) <- result.try(
+    worker.approve_solution(w, solution_id)
+    |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("loop", model.loop_to_json(loop)),
+      #("run", model.build_run_to_json(run)),
+    ]),
+  ))
+}
+
+fn run_run_list(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(
+    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
+  )
+  use items <- result.try(
+    store.list_runs(ctx.store, loop_id) |> result.map_error(map_store_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("runs", json.array(items, model.build_run_to_json))]),
+  ))
+}
+
+fn run_record_merge(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use run_id <- result.try(req_string_bounded(args, "run_id", 96))
+  use commit_sha <- result.try(req_string_bounded(args, "commit_sha", 64))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
+  )
+  use loop <- result.try(
+    worker.record_merge(w, run_id, commit_sha)
+    |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("loop", model.loop_to_json(loop))]),
+  ))
+}
+
+fn run_reflection_list(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(
+    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
+  )
+  use items <- result.try(
+    store.list_reflections(ctx.store, loop_id)
+    |> result.map_error(map_store_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("reflections", json.array(items, model.reflection_to_json)),
     ]),
   ))
 }
@@ -613,12 +900,7 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
         400,
         rpc_error(None, -32_700, "Parse error: invalid JSON-RPC request"),
       )
-    // JSON-RPC 2.0 notifications (no id, e.g. notifications/initialized) return 202 with empty body.
-    Ok(#(None, method, _)) ->
-      case string.starts_with(method, "notifications/") {
-        True -> McpAccepted
-        False -> McpAccepted
-      }
+    Ok(#(None, _method, _)) -> McpAccepted
     Ok(#(Some(id_val), "initialize", _)) ->
       McpJson(
         200,
@@ -846,6 +1128,15 @@ fn map_store_error(e: store.StoreError) -> Failure {
     store.Conflict(msg) -> Conflict(msg)
     store.IoError(msg) -> InternalError("storage error: " <> msg)
     store.DecodeError(msg) -> InternalError("corrupt record: " <> msg)
+  }
+}
+
+fn map_worker_error(e: WorkerError) -> Failure {
+  case e {
+    WorkerNotFound(m) -> NotFound(m)
+    WorkerInvalid(m) -> InvalidArgument(m)
+    WorkerConflict(m) -> Conflict(m)
+    WorkerInternal(m) -> InternalError(m)
   }
 }
 

@@ -7,6 +7,7 @@ import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/otp/actor
+import gleam/otp/supervision
 import mist
 
 pub type Event {
@@ -35,6 +36,10 @@ type State {
   State(epoch: String, seq: Int, subscribers: List(Subscriber))
 }
 
+pub fn from_name(name: process.Name(Message)) -> Hub {
+  Hub(subject: process.named_subject(name))
+}
+
 pub fn start() -> Result(actor.Started(Hub), actor.StartError) {
   let epoch = random_hex(6)
   actor.new_with_initialiser(1000, fn(self) {
@@ -49,6 +54,27 @@ pub fn start() -> Result(actor.Started(Hub), actor.StartError) {
   })
   |> actor.on_message(handle)
   |> actor.start
+}
+
+pub fn supervised(
+  name: process.Name(Message),
+) -> supervision.ChildSpecification(Hub) {
+  supervision.worker(fn() {
+    let epoch = random_hex(6)
+    actor.new_with_initialiser(1000, fn(self) {
+      let selector =
+        process.new_selector()
+        |> process.select(self)
+        |> process.select_monitors(Gone)
+      actor.initialised(State(epoch:, seq: 0, subscribers: []))
+      |> actor.selecting(selector)
+      |> actor.returning(from_name(name))
+      |> Ok
+    })
+    |> actor.named(name)
+    |> actor.on_message(handle)
+    |> actor.start
+  })
 }
 
 pub fn publish(hub: Hub, event: Event) -> Nil {

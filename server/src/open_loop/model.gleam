@@ -1,4 +1,4 @@
-//// Core domain model, L4ES sandbox configuration, input validation, and state-machine invariants.
+//// Core domain model, 4-stage artifacts, L4ES sandbox config, input validation, and state-machine invariants.
 
 import gleam/dynamic/decode.{type Decoder}
 import gleam/int
@@ -40,6 +40,12 @@ pub type LoopTemplate {
   Custom
 }
 
+pub type MetricVerdict {
+  Improved
+  Neutral
+  Regressed
+}
+
 pub type SandboxConfig {
   SandboxConfig(
     driver: String,
@@ -64,6 +70,9 @@ pub type Loop {
     cycle: Int,
     max_cycles: Int,
     active_pr_url: Option(String),
+    active_pr_number: Option(Int),
+    pending_merge_sha: Option(String),
+    probe_url: Option(String),
     sandbox: SandboxConfig,
     created_at_ms: Int,
     updated_at_ms: Int,
@@ -78,6 +87,73 @@ pub type Signal {
     summary: String,
     metric_value: Option(Int),
     severity: String,
+    created_at_ms: Int,
+  )
+}
+
+pub type Suggestion {
+  Suggestion(
+    id: String,
+    loop_id: String,
+    cycle: Int,
+    title: String,
+    rationale: String,
+    expected_impact: String,
+    confidence_pct: Int,
+    signal_ids: List(String),
+    status: String,
+    created_at_ms: Int,
+  )
+}
+
+pub type Solution {
+  Solution(
+    id: String,
+    loop_id: String,
+    suggestion_id: String,
+    cycle: Int,
+    title: String,
+    summary: String,
+    tradeoffs: String,
+    files_scope: List(String),
+    verification_plan: String,
+    status: String,
+    created_at_ms: Int,
+  )
+}
+
+pub type BuildRun {
+  BuildRun(
+    id: String,
+    loop_id: String,
+    solution_id: String,
+    cycle: Int,
+    sandbox_driver: String,
+    sandbox_name: String,
+    branch: String,
+    pr_url: Option(String),
+    pr_number: Option(Int),
+    test_summary: String,
+    status: String,
+    started_at_ms: Int,
+    finished_at_ms: Option(Int),
+    log_excerpt: String,
+  )
+}
+
+pub type Reflection {
+  Reflection(
+    id: String,
+    loop_id: String,
+    build_run_id: String,
+    cycle: Int,
+    merge_commit_sha: String,
+    metric_before: Int,
+    metric_after: Int,
+    target_value: Int,
+    verdict: MetricVerdict,
+    learning: String,
+    next_action: String,
     created_at_ms: Int,
   )
 }
@@ -141,6 +217,42 @@ pub fn default_sandbox() -> SandboxConfig {
   )
 }
 
+/// Evaluate whether `after` moved toward `target` compared to `before`.
+pub fn evaluate_verdict(before: Int, after: Int, target: Int) -> MetricVerdict {
+  let dist_before = int.absolute_value(before - target)
+  let dist_after = int.absolute_value(after - target)
+  case dist_after < dist_before, dist_after > dist_before {
+    True, _ -> Improved
+    False, True -> Regressed
+    False, False -> Neutral
+  }
+}
+
+/// Check whether `current` has reached or surpassed `target` starting from `baseline`.
+pub fn goal_reached(baseline: Int, current: Int, target: Int) -> Bool {
+  case baseline >= target {
+    True -> current <= target
+    False -> current >= target
+  }
+}
+
+pub fn verdict_to_string(v: MetricVerdict) -> String {
+  case v {
+    Improved -> "improved"
+    Neutral -> "neutral"
+    Regressed -> "regressed"
+  }
+}
+
+pub fn verdict_from_string(s: String) -> Result(MetricVerdict, String) {
+  case string.lowercase(string.trim(s)) {
+    "improved" -> Ok(Improved)
+    "neutral" -> Ok(Neutral)
+    "regressed" -> Ok(Regressed)
+    other -> Error("unknown verdict: " <> other)
+  }
+}
+
 /// Strictly validate `owner/name` repository format (no traversal, whitespace, or shell metacharacters).
 pub fn validate_repo(raw: String) -> Result(String, String) {
   let trimmed = string.trim(raw)
@@ -184,6 +296,32 @@ pub fn validate_l4es_target(raw: String) -> Result(String, String) {
         _ -> Error("l4es_target must match {name}.<workspace>@<host>")
       }
     }
+  }
+}
+
+/// Strictly validate sandbox driver (`l4es` or `local`).
+pub fn validate_sandbox_driver(raw: String) -> Result(String, String) {
+  case string.lowercase(string.trim(raw)) {
+    "l4es" -> Ok("l4es")
+    "local" -> Ok("local")
+    other -> Error("sandbox_driver must be 'l4es' or 'local', got: " <> other)
+  }
+}
+
+/// Strictly validate an optional HTTP probe URL (`http://` or `https://`, no whitespace/control chars).
+pub fn validate_probe_url(raw: String) -> Result(String, String) {
+  let trimmed = string.trim(raw)
+  let ok_scheme =
+    string.starts_with(trimmed, "http://")
+    || string.starts_with(trimmed, "https://")
+  let no_bad_chars =
+    list.all(string.to_utf_codepoints(trimmed), fn(cp) {
+      let n = string.utf_codepoint_to_int(cp)
+      n > 32 && n < 127
+    })
+  case ok_scheme && no_bad_chars && string.length(trimmed) <= 512 {
+    True -> Ok(trimmed)
+    False -> Error("probe_url must be a valid http:// or https:// URL")
   }
 }
 
@@ -270,7 +408,8 @@ pub fn template_from_string(s: String) -> Result(LoopTemplate, String) {
 /// Core state transition enforcing the hard safety invariants:
 ///   1. Building NEVER transitions directly to Reflecting or Converged (no auto-merge).
 ///   2. AwaitingPrReview enters Reflecting ONLY on explicit HumanMergedPr.
-///   3. Pause preserves `paused_from` and Resume restores the exact prior stage (no orphaned PRs or duplicate builds).
+///   3. Pause preserves `paused_from` and Resume restores the exact prior stage
+///      (replaying any `pending_merge_sha` received while paused in AwaitingPrReview).
 ///   4. Cycle count never exceeds max_cycles.
 pub fn transition(
   loop: Loop,
@@ -294,10 +433,57 @@ pub fn transition(
       }
     Paused, ResumeRequested -> {
       let restored = option.unwrap(loop.paused_from, Observing)
-      Ok(
-        Loop(..loop, stage: restored, paused_from: None, updated_at_ms: now_ms),
-      )
+      case restored, loop.pending_merge_sha {
+        AwaitingPrReview, Some(sha) ->
+          case string.trim(sha) {
+            "" ->
+              Ok(
+                Loop(
+                  ..loop,
+                  stage: AwaitingPrReview,
+                  paused_from: None,
+                  pending_merge_sha: None,
+                  updated_at_ms: now_ms,
+                ),
+              )
+            trimmed ->
+              Ok(
+                Loop(
+                  ..loop,
+                  stage: Reflecting,
+                  paused_from: None,
+                  pending_merge_sha: Some(trimmed),
+                  updated_at_ms: now_ms,
+                ),
+              )
+          }
+        _, _ ->
+          Ok(
+            Loop(
+              ..loop,
+              stage: restored,
+              paused_from: None,
+              updated_at_ms: now_ms,
+            ),
+          )
+      }
     }
+    Paused, HumanMergedPr(commit_sha) ->
+      case loop.paused_from, string.trim(commit_sha) {
+        Some(AwaitingPrReview), trimmed if trimmed != "" ->
+          Ok(
+            Loop(
+              ..loop,
+              pending_merge_sha: Some(trimmed),
+              updated_at_ms: now_ms,
+            ),
+          )
+        Some(AwaitingPrReview), _ -> Error("commit_sha must not be empty")
+        _, _ ->
+          Error(
+            "cannot record PR merge while paused outside awaiting_pr_review",
+          )
+      }
     Observing, SignalsReady ->
       Ok(Loop(..loop, stage: Suggesting, updated_at_ms: now_ms))
     Suggesting, SuggestionSelected ->
@@ -326,13 +512,22 @@ pub fn transition(
           ..loop,
           stage: Observing,
           active_pr_url: None,
+          active_pr_number: None,
           updated_at_ms: now_ms,
         ),
       )
     AwaitingPrReview, HumanMergedPr(commit_sha) ->
       case string.trim(commit_sha) {
         "" -> Error("commit_sha must not be empty")
-        _ -> Ok(Loop(..loop, stage: Reflecting, updated_at_ms: now_ms))
+        trimmed ->
+          Ok(
+            Loop(
+              ..loop,
+              stage: Reflecting,
+              pending_merge_sha: Some(trimmed),
+              updated_at_ms: now_ms,
+            ),
+          )
       }
     AwaitingPrReview, PrClosedWithoutMerge ->
       Ok(
@@ -340,6 +535,8 @@ pub fn transition(
           ..loop,
           stage: Observing,
           active_pr_url: None,
+          active_pr_number: None,
+          pending_merge_sha: None,
           updated_at_ms: now_ms,
         ),
       )
@@ -349,6 +546,8 @@ pub fn transition(
           ..loop,
           stage: Converged,
           active_pr_url: None,
+          active_pr_number: None,
+          pending_merge_sha: None,
           updated_at_ms: now_ms,
         ),
       )
@@ -367,6 +566,8 @@ pub fn transition(
               stage: Observing,
               cycle: loop.cycle + 1,
               active_pr_url: None,
+              active_pr_number: None,
+              pending_merge_sha: None,
               updated_at_ms: now_ms,
             ),
           )
@@ -375,6 +576,8 @@ pub fn transition(
       Error("invalid transition from stage " <> stage_to_string(stage))
   }
 }
+
+// --- JSON codecs -------------------------------------------------------------
 
 pub fn sandbox_to_json(s: SandboxConfig) -> Json {
   json.object([
@@ -411,6 +614,9 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("cycle", json.int(l.cycle)),
     #("max_cycles", json.int(l.max_cycles)),
     #("active_pr_url", json.nullable(l.active_pr_url, json.string)),
+    #("active_pr_number", json.nullable(l.active_pr_number, json.int)),
+    #("pending_merge_sha", json.nullable(l.pending_merge_sha, json.string)),
+    #("probe_url", json.nullable(l.probe_url, json.string)),
     #("sandbox", sandbox_to_json(l.sandbox)),
     #("created_at_ms", json.int(l.created_at_ms)),
     #("updated_at_ms", json.int(l.updated_at_ms)),
@@ -436,6 +642,21 @@ pub fn loop_decoder() -> Decoder(Loop) {
   use max_cycles <- decode.field("max_cycles", decode.int)
   use active_pr_url <- decode.field(
     "active_pr_url",
+    decode.optional(decode.string),
+  )
+  use active_pr_number <- decode.optional_field(
+    "active_pr_number",
+    None,
+    decode.optional(decode.int),
+  )
+  use pending_merge_sha <- decode.optional_field(
+    "pending_merge_sha",
+    None,
+    decode.optional(decode.string),
+  )
+  use probe_url <- decode.optional_field(
+    "probe_url",
+    None,
     decode.optional(decode.string),
   )
   use sandbox <- decode.field("sandbox", sandbox_decoder())
@@ -469,6 +690,9 @@ pub fn loop_decoder() -> Decoder(Loop) {
         cycle:,
         max_cycles:,
         active_pr_url:,
+        active_pr_number:,
+        pending_merge_sha:,
+        probe_url:,
         sandbox:,
         created_at_ms:,
         updated_at_ms:,
@@ -494,6 +718,9 @@ fn placeholder_loop() -> Loop {
     cycle: 1,
     max_cycles: 10,
     active_pr_url: None,
+    active_pr_number: None,
+    pending_merge_sha: None,
+    probe_url: None,
     sandbox: default_sandbox(),
     created_at_ms: 0,
     updated_at_ms: 0,
@@ -529,6 +756,211 @@ pub fn signal_decoder() -> Decoder(Signal) {
     severity:,
     created_at_ms:,
   ))
+}
+
+pub fn suggestion_to_json(s: Suggestion) -> Json {
+  json.object([
+    #("id", json.string(s.id)),
+    #("loop_id", json.string(s.loop_id)),
+    #("cycle", json.int(s.cycle)),
+    #("title", json.string(s.title)),
+    #("rationale", json.string(s.rationale)),
+    #("expected_impact", json.string(s.expected_impact)),
+    #("confidence_pct", json.int(s.confidence_pct)),
+    #("signal_ids", json.array(s.signal_ids, json.string)),
+    #("status", json.string(s.status)),
+    #("created_at_ms", json.int(s.created_at_ms)),
+  ])
+}
+
+pub fn suggestion_decoder() -> Decoder(Suggestion) {
+  use id <- decode.field("id", decode.string)
+  use loop_id <- decode.field("loop_id", decode.string)
+  use cycle <- decode.field("cycle", decode.int)
+  use title <- decode.field("title", decode.string)
+  use rationale <- decode.field("rationale", decode.string)
+  use expected_impact <- decode.field("expected_impact", decode.string)
+  use confidence_pct <- decode.field("confidence_pct", decode.int)
+  use signal_ids <- decode.field("signal_ids", decode.list(decode.string))
+  use status <- decode.field("status", decode.string)
+  use created_at_ms <- decode.field("created_at_ms", decode.int)
+  decode.success(Suggestion(
+    id:,
+    loop_id:,
+    cycle:,
+    title:,
+    rationale:,
+    expected_impact:,
+    confidence_pct:,
+    signal_ids:,
+    status:,
+    created_at_ms:,
+  ))
+}
+
+pub fn solution_to_json(s: Solution) -> Json {
+  json.object([
+    #("id", json.string(s.id)),
+    #("loop_id", json.string(s.loop_id)),
+    #("suggestion_id", json.string(s.suggestion_id)),
+    #("cycle", json.int(s.cycle)),
+    #("title", json.string(s.title)),
+    #("summary", json.string(s.summary)),
+    #("tradeoffs", json.string(s.tradeoffs)),
+    #("files_scope", json.array(s.files_scope, json.string)),
+    #("verification_plan", json.string(s.verification_plan)),
+    #("status", json.string(s.status)),
+    #("created_at_ms", json.int(s.created_at_ms)),
+  ])
+}
+
+pub fn solution_decoder() -> Decoder(Solution) {
+  use id <- decode.field("id", decode.string)
+  use loop_id <- decode.field("loop_id", decode.string)
+  use suggestion_id <- decode.field("suggestion_id", decode.string)
+  use cycle <- decode.field("cycle", decode.int)
+  use title <- decode.field("title", decode.string)
+  use summary <- decode.field("summary", decode.string)
+  use tradeoffs <- decode.field("tradeoffs", decode.string)
+  use files_scope <- decode.field("files_scope", decode.list(decode.string))
+  use verification_plan <- decode.field("verification_plan", decode.string)
+  use status <- decode.field("status", decode.string)
+  use created_at_ms <- decode.field("created_at_ms", decode.int)
+  decode.success(Solution(
+    id:,
+    loop_id:,
+    suggestion_id:,
+    cycle:,
+    title:,
+    summary:,
+    tradeoffs:,
+    files_scope:,
+    verification_plan:,
+    status:,
+    created_at_ms:,
+  ))
+}
+
+pub fn build_run_to_json(r: BuildRun) -> Json {
+  json.object([
+    #("id", json.string(r.id)),
+    #("loop_id", json.string(r.loop_id)),
+    #("solution_id", json.string(r.solution_id)),
+    #("cycle", json.int(r.cycle)),
+    #("sandbox_driver", json.string(r.sandbox_driver)),
+    #("sandbox_name", json.string(r.sandbox_name)),
+    #("branch", json.string(r.branch)),
+    #("pr_url", json.nullable(r.pr_url, json.string)),
+    #("pr_number", json.nullable(r.pr_number, json.int)),
+    #("test_summary", json.string(r.test_summary)),
+    #("status", json.string(r.status)),
+    #("started_at_ms", json.int(r.started_at_ms)),
+    #("finished_at_ms", json.nullable(r.finished_at_ms, json.int)),
+    #("log_excerpt", json.string(r.log_excerpt)),
+  ])
+}
+
+pub fn build_run_decoder() -> Decoder(BuildRun) {
+  use id <- decode.field("id", decode.string)
+  use loop_id <- decode.field("loop_id", decode.string)
+  use solution_id <- decode.field("solution_id", decode.string)
+  use cycle <- decode.field("cycle", decode.int)
+  use sandbox_driver <- decode.field("sandbox_driver", decode.string)
+  use sandbox_name <- decode.field("sandbox_name", decode.string)
+  use branch <- decode.field("branch", decode.string)
+  use pr_url <- decode.field("pr_url", decode.optional(decode.string))
+  use pr_number <- decode.field("pr_number", decode.optional(decode.int))
+  use test_summary <- decode.field("test_summary", decode.string)
+  use status <- decode.field("status", decode.string)
+  use started_at_ms <- decode.field("started_at_ms", decode.int)
+  use finished_at_ms <- decode.field(
+    "finished_at_ms",
+    decode.optional(decode.int),
+  )
+  use log_excerpt <- decode.field("log_excerpt", decode.string)
+  decode.success(BuildRun(
+    id:,
+    loop_id:,
+    solution_id:,
+    cycle:,
+    sandbox_driver:,
+    sandbox_name:,
+    branch:,
+    pr_url:,
+    pr_number:,
+    test_summary:,
+    status:,
+    started_at_ms:,
+    finished_at_ms:,
+    log_excerpt:,
+  ))
+}
+
+pub fn reflection_to_json(r: Reflection) -> Json {
+  json.object([
+    #("id", json.string(r.id)),
+    #("loop_id", json.string(r.loop_id)),
+    #("build_run_id", json.string(r.build_run_id)),
+    #("cycle", json.int(r.cycle)),
+    #("merge_commit_sha", json.string(r.merge_commit_sha)),
+    #("metric_before", json.int(r.metric_before)),
+    #("metric_after", json.int(r.metric_after)),
+    #("target_value", json.int(r.target_value)),
+    #("verdict", json.string(verdict_to_string(r.verdict))),
+    #("learning", json.string(r.learning)),
+    #("next_action", json.string(r.next_action)),
+    #("created_at_ms", json.int(r.created_at_ms)),
+  ])
+}
+
+pub fn reflection_decoder() -> Decoder(Reflection) {
+  use id <- decode.field("id", decode.string)
+  use loop_id <- decode.field("loop_id", decode.string)
+  use build_run_id <- decode.field("build_run_id", decode.string)
+  use cycle <- decode.field("cycle", decode.int)
+  use merge_commit_sha <- decode.field("merge_commit_sha", decode.string)
+  use metric_before <- decode.field("metric_before", decode.int)
+  use metric_after <- decode.field("metric_after", decode.int)
+  use target_value <- decode.field("target_value", decode.int)
+  use verdict_raw <- decode.field("verdict", decode.string)
+  use learning <- decode.field("learning", decode.string)
+  use next_action <- decode.field("next_action", decode.string)
+  use created_at_ms <- decode.field("created_at_ms", decode.int)
+  case verdict_from_string(verdict_raw) {
+    Ok(verdict) ->
+      decode.success(Reflection(
+        id:,
+        loop_id:,
+        build_run_id:,
+        cycle:,
+        merge_commit_sha:,
+        metric_before:,
+        metric_after:,
+        target_value:,
+        verdict:,
+        learning:,
+        next_action:,
+        created_at_ms:,
+      ))
+    Error(e) ->
+      decode.failure(
+        Reflection(
+          id: "",
+          loop_id: "",
+          build_run_id: "",
+          cycle: 1,
+          merge_commit_sha: "",
+          metric_before: 0,
+          metric_after: 0,
+          target_value: 0,
+          verdict: Neutral,
+          learning: "",
+          next_action: "",
+          created_at_ms: 0,
+        ),
+        e,
+      )
+  }
 }
 
 pub fn template_info_to_json(t: TemplateInfo) -> Json {
