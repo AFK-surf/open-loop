@@ -1,8 +1,7 @@
-//// HTTP server with unified security middleware:
-////   1. Anti-DNS-rebinding Host allowlist (all requests in loopback tokenless mode)
-////   2. Constant-time Bearer token auth (when OPEN_LOOP_TOKEN is set)
-////   3. Same-origin Origin + Content-Type: application/json mutation guard
-////   4. Strict /api/v1/* dispatch through ops.gleam
+//// HTTP server with clean middleware:
+////   1. Optional constant-time Bearer token auth (when OPEN_LOOP_TOKEN is set)
+////   2. Same-origin Origin check + JSON Content-Type guard on non-empty bodies
+////   3. Strict /api/v1/* dispatch through ops.gleam
 
 import gleam/bytes_tree
 import gleam/crypto
@@ -31,30 +30,21 @@ pub fn serve(
   let segments = request.path_segments(req)
   case req.method, segments {
     Get, ["api", "v1", "events"] ->
-      case check_loopback_host(req, ctx), check_auth(req, ctx) {
-        Error(resp), _ ->
-          mist_json_error(
-            resp.status,
-            "forbidden_host",
-            "host header must be loopback in tokenless mode",
-          )
-        Ok(_), Error(resp) ->
+      case check_auth(req, ctx) {
+        Error(resp) ->
           mist_json_error(
             resp.status,
             "unauthorized",
             "missing or invalid bearer token",
           )
-        Ok(_), Ok(_) -> events.stream(req, ctx.hub, 15_000)
+        Ok(_) -> events.stream(req, ctx.hub, 15_000)
       }
     _, _ -> wisp_mist.handler(handle_wisp(_, ctx), secret_key_base)(req)
   }
 }
 
 pub fn handle_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
-  case check_loopback_host(req, ctx) {
-    Error(resp) -> resp
-    Ok(_) -> route_wisp(req, ctx)
-  }
+  route_wisp(req, ctx)
 }
 
 fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
@@ -114,20 +104,30 @@ fn dispatch_op(
           case req.method {
             Get -> run_matched_op(op, ctx, path_params, dict.new())
             _ -> {
-              use _ <- guard_origin_and_json(req)
+              use _ <- guard_same_origin(req)
               use body_str <- wisp.require_string_body(req)
-              let body_dict = case string.trim(body_str) {
-                "" -> Ok(dict.new())
+              case string.trim(body_str) {
+                "" -> run_matched_op(op, ctx, path_params, dict.new())
                 trimmed ->
-                  json.parse(
-                    trimmed,
-                    decode.dict(decode.string, decode.dynamic),
-                  )
-              }
-              case body_dict {
-                Error(_) ->
-                  json_error(400, "invalid_json", "invalid JSON request body")
-                Ok(body_args) -> run_matched_op(op, ctx, path_params, body_args)
+                  case check_json_content_type(req) {
+                    Error(resp) -> resp
+                    Ok(_) ->
+                      case
+                        json.parse(
+                          trimmed,
+                          decode.dict(decode.string, decode.dynamic),
+                        )
+                      {
+                        Error(_) ->
+                          json_error(
+                            400,
+                            "invalid_json",
+                            "invalid JSON request body",
+                          )
+                        Ok(body_args) ->
+                          run_matched_op(op, ctx, path_params, body_args)
+                      }
+                  }
               }
             }
           }
@@ -166,6 +166,16 @@ fn guard_mutation(
   }
 }
 
+fn guard_same_origin(
+  req: wisp.Request,
+  next: fn(Nil) -> wisp.Response,
+) -> wisp.Response {
+  case check_same_origin(req) {
+    Error(resp) -> resp
+    Ok(_) -> next(Nil)
+  }
+}
+
 fn guard_origin_and_json(
   req: wisp.Request,
   next: fn(Nil) -> wisp.Response,
@@ -174,57 +184,6 @@ fn guard_origin_and_json(
     Error(resp), _ -> resp
     Ok(_), Error(resp) -> resp
     Ok(_), Ok(_) -> next(Nil)
-  }
-}
-
-/// Anti-DNS-rebinding guard: when running without OPEN_LOOP_TOKEN (loopback only),
-/// every request must carry a loopback Host header (`127.0.0.1`, `localhost`, `[::1]`).
-pub fn is_loopback_host(raw_host: String) -> Bool {
-  let h = string.lowercase(string.trim(raw_host))
-  case string.starts_with(h, "[::1]") {
-    True ->
-      h == "[::1]"
-      || {
-        string.starts_with(h, "[::1]:")
-        && is_valid_port(string.drop_start(h, 6))
-      }
-    False ->
-      case string.split_once(h, ":") {
-        Ok(#(name, port_str)) ->
-          { name == "127.0.0.1" || name == "localhost" }
-          && is_valid_port(port_str)
-        Error(_) -> h == "127.0.0.1" || h == "localhost"
-      }
-  }
-}
-
-fn is_valid_port(s: String) -> Bool {
-  case int.parse(s) {
-    Ok(p) -> p > 0 && p <= 65_535
-    Error(_) -> False
-  }
-}
-
-fn check_loopback_host(
-  req: Request(body),
-  ctx: Context,
-) -> Result(Nil, wisp.Response) {
-  case ctx.auth_token {
-    Some(_) -> Ok(Nil)
-    None -> {
-      let host_val =
-        request.get_header(req, "host")
-        |> result.unwrap(req.host)
-      case is_loopback_host(host_val) {
-        True -> Ok(Nil)
-        False ->
-          Error(json_error(
-            403,
-            "forbidden_host",
-            "non-loopback Host header rejected in tokenless loopback mode",
-          ))
-      }
-    }
   }
 }
 

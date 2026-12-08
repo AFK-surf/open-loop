@@ -31,6 +31,7 @@ pub struct LoopItem {
   pub stage : LoopStage
   pub paused_from : Option[LoopStage]
   pub metric_name : String
+  pub metric_unit : String
   pub target_value : Int64
   pub baseline_value : Int64
   pub current_value : Int64
@@ -40,7 +41,8 @@ pub struct LoopItem {
   pub active_pr_url : Option[String]
   pub active_pr_number : Option[Int64]
   pub post_merge_metric : Option[Int64]
-  pub sandbox_driver : String
+  pub merge_policy : String
+  pub monoid_chat : Option[String]
   pub updated_at_ms : Int64
 }
 
@@ -78,8 +80,7 @@ pub struct BuildRunItem {
   pub id : String
   pub solution_id : String
   pub cycle : Int64
-  pub sandbox_driver : String
-  pub sandbox_name : String
+  pub monoid_chat : Option[String]
   pub branch : String
   pub pr_url : Option[String]
   pub test_summary : String
@@ -205,6 +206,34 @@ pub fn progress_percent(baseline : Int64, current : Int64, target : Int64) -> In
   ((moved * 100L) / span).to_int()
 }
 
+pub fn format_metric(v : Int64, unit_str : String) -> String {
+  if unit_str == "" {
+    "\{v}"
+  } else {
+    "\{v} \{unit_str}"
+  }
+}
+
+pub fn merge_policy_label(policy : String) -> String {
+  if policy == "manual" { "Manual review" } else { "Auto-merge" }
+}
+
+pub fn monoid_chat_label(chat : Option[String]) -> String {
+  match chat {
+    Some(c) =>
+    if c == "" {
+      "Pending"
+    } else if c.starts_with("monoid://local/") {
+      "Local chat"
+    } else if c.length() > 26 {
+      "Connected"
+    } else {
+      c
+    }
+    None => "Pending"
+  }
+}
+
 pub fn cadence_label(cadence_ms : Int64) -> String {
   if cadence_ms <= 0L {
     "Manual"
@@ -328,23 +357,25 @@ pub fn sparkline_bars(detail : LoopDetail) -> Array[Double] {
 pub fn showcase_loops() -> Array[LoopItem] {
   [
     {
-      id: "loop_demo_latency",
-      name: "Checkout API p95 Latency",
+      id: "loop_demo_conversion",
+      name: "Checkout Conversion Rate",
       repo: "acme/storefront",
-      template: "latency",
+      template: "custom",
       stage: LoopStage::AwaitingPrReview,
       paused_from: None,
-      metric_name: "checkout_p95_ms",
-      target_value: 200L,
-      baseline_value: 480L,
-      current_value: 290L,
+      metric_name: "checkout_conversion_bps",
+      metric_unit: "bps",
+      target_value: 450L,
+      baseline_value: 320L,
+      current_value: 418L,
       cycle: 2L,
       max_cycles: 10L,
       cadence_ms: 300000L,
       active_pr_url: Some("https://github.com/acme/storefront/pull/104"),
       active_pr_number: Some(104L),
       post_merge_metric: None,
-      sandbox_driver: "l4es",
+      merge_policy: "auto",
+      monoid_chat: Some("https://monoid.example.com/c/checkout"),
       updated_at_ms: 1796730000000L,
     },
     {
@@ -355,6 +386,7 @@ pub fn showcase_loops() -> Array[LoopItem] {
       stage: LoopStage::Reflecting,
       paused_from: None,
       metric_name: "open_vulns_count",
+      metric_unit: "",
       target_value: 0L,
       baseline_value: 6L,
       current_value: 1L,
@@ -364,27 +396,30 @@ pub fn showcase_loops() -> Array[LoopItem] {
       active_pr_url: None,
       active_pr_number: None,
       post_merge_metric: Some(1L),
-      sandbox_driver: "l4es",
+      merge_policy: "auto",
+      monoid_chat: Some("https://monoid.example.com/c/security"),
       updated_at_ms: 1796729400000L,
     },
     {
-      id: "loop_demo_a11y",
-      name: "Web Checkout Accessibility",
-      repo: "acme/storefront",
-      template: "accessibility",
+      id: "loop_demo_latency",
+      name: "Search API p95 Latency",
+      repo: "acme/search",
+      template: "latency",
       stage: LoopStage::Suggesting,
       paused_from: None,
-      metric_name: "a11y_violations",
-      target_value: 0L,
-      baseline_value: 14L,
-      current_value: 5L,
+      metric_name: "search_p95_ms",
+      metric_unit: "ms",
+      target_value: 200L,
+      baseline_value: 480L,
+      current_value: 290L,
       cycle: 1L,
       max_cycles: 8L,
-      cadence_ms: 0L,
+      cadence_ms: 60000L,
       active_pr_url: None,
       active_pr_number: None,
       post_merge_metric: None,
-      sandbox_driver: "local",
+      merge_policy: "manual",
+      monoid_chat: Some("https://monoid.example.com/c/search"),
       updated_at_ms: 1796728800000L,
     },
   ]
@@ -412,15 +447,15 @@ pub fn showcase_detail(id : String) -> LoopDetail {
         },
         {
           id: "sig_sec_2",
-          source: "probe",
-          summary: "Post-merge security scanner reported 3 remaining findings",
+          source: "agent",
+          summary: "Monoid agent security scan reported 3 remaining findings",
           metric_value: Some(3L),
           severity: "info",
           created_at_ms: 1796728600000L,
         },
         {
           id: "sig_sec_3",
-          source: "probe",
+          source: "agent",
           summary: "Post-merge CSP strict-dynamic verification reduced open findings to 1",
           metric_value: Some(1L),
           severity: "info",
@@ -455,11 +490,10 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           id: "run_sec_2",
           solution_id: "sol_sec_1",
           cycle: 2L,
-          sandbox_driver: "l4es",
-          sandbox_name: "ol-sec-c2-8a41",
+          monoid_chat: Some("https://monoid.example.com/c/security"),
           branch: "open-loop/cycle-2-headers",
           pr_url: Some("https://github.com/acme/gateway/pull/88"),
-          test_summary: "42 tests passed in isolated L4ES microVM",
+          test_summary: "42 header compliance tests passed in Monoid chat",
           status: "merged",
         },
       ],
@@ -478,35 +512,35 @@ pub fn showcase_detail(id : String) -> LoopDetail {
         },
       ],
     }
-  } else if selected.id == "loop_demo_a11y" {
+  } else if selected.id == "loop_demo_latency" {
     {
       loop_item: selected,
       signals: [
         {
-          id: "sig_a11y_1",
-          source: "cli",
-          summary: "Axe audit found 14 contrast and focus-ring violations on checkout",
-          metric_value: Some(14L),
+          id: "sig_lat_1",
+          source: "agent",
+          summary: "Monoid agent benchmark measured 480ms p95 under 200 RPS",
+          metric_value: Some(480L),
           severity: "warn",
           created_at_ms: 1796728200000L,
         },
         {
-          id: "sig_a11y_2",
-          source: "cli",
-          summary: "Latest nightly scan shows 5 remaining form label violations",
-          metric_value: Some(5L),
+          id: "sig_lat_2",
+          source: "agent",
+          summary: "Warm cache benchmark lowered p95 to 290ms; shard fanout remains dominant",
+          metric_value: Some(290L),
           severity: "info",
           created_at_ms: 1796728800000L,
         },
       ],
       suggestions: [
         {
-          id: "sug_a11y_1",
+          id: "sug_lat_1",
           cycle: 1L,
-          title: "Bind explicit aria-describedby error labels on payment inputs",
-          rationale: "Screen readers skip inline validation messages on card expiry inputs.",
-          expected_impact: "Resolve 5 of 5 remaining axe violations",
-          confidence_pct: 94L,
+          title: "Coalesce duplicate shard prefix queries in search router",
+          rationale: "Agent flamegraph shows 41% time spent on redundant prefix fanout.",
+          expected_impact: "Reduce search p95 latency from 290ms toward 185ms",
+          confidence_pct: 91L,
           status: "proposed",
         },
       ],
@@ -519,110 +553,93 @@ pub fn showcase_detail(id : String) -> LoopDetail {
       loop_item: selected,
       signals: [
         {
-          id: "sig_lat_1",
-          source: "probe",
-          summary: "Checkout p95 spiked to 480ms under evening peak traffic",
-          metric_value: Some(480L),
+          id: "sig_conv_1",
+          source: "agent",
+          summary: "Baseline mobile checkout conversion measured at 320 bps across 10k sessions",
+          metric_value: Some(320L),
           severity: "warn",
           created_at_ms: 1796726400000L,
         },
         {
-          id: "sig_lat_2",
-          source: "probe",
-          summary: "Baseline verification probe recorded 462ms p95",
-          metric_value: Some(462L),
-          severity: "warn",
-          created_at_ms: 1796727000000L,
-        },
-        {
-          id: "sig_lat_3",
-          source: "probe",
-          summary: "Connection pool tuning merged; p95 dropped to 392ms",
-          metric_value: Some(392L),
+          id: "sig_conv_2",
+          source: "agent",
+          summary: "Removed redundant coupon modal; conversion lifted to 356 bps",
+          metric_value: Some(356L),
           severity: "info",
           created_at_ms: 1796727600000L,
         },
         {
-          id: "sig_lat_4",
-          source: "probe",
-          summary: "Post-merge steady traffic measured 360ms p95",
-          metric_value: Some(360L),
+          id: "sig_conv_3",
+          source: "agent",
+          summary: "Post-merge steady traffic held at 378 bps with 0 payment errors",
+          metric_value: Some(378L),
           severity: "info",
           created_at_ms: 1796728200000L,
         },
         {
-          id: "sig_lat_5",
-          source: "probe",
-          summary: "Prepared statement cache lowered checkout p95 to 318ms",
-          metric_value: Some(318L),
+          id: "sig_conv_4",
+          source: "agent",
+          summary: "Apple Pay express button added; conversion reached 402 bps",
+          metric_value: Some(402L),
           severity: "info",
           created_at_ms: 1796728800000L,
         },
         {
-          id: "sig_lat_6",
-          source: "probe",
-          summary: "Canary probe held at 304ms across 12k requests",
-          metric_value: Some(304L),
-          severity: "info",
-          created_at_ms: 1796729400000L,
-        },
-        {
-          id: "sig_lat_7",
-          source: "probe",
-          summary: "Steady-state probe recorded 290ms before cycle 2 PR merge",
-          metric_value: Some(290L),
+          id: "sig_conv_5",
+          source: "agent",
+          summary: "Pre-PR telemetry steady at 418 bps across 14k checkout sessions",
+          metric_value: Some(418L),
           severity: "info",
           created_at_ms: 1796730000000L,
         },
       ],
       suggestions: [
         {
-          id: "sug_lat_2",
+          id: "sug_conv_2",
           cycle: 2L,
-          title: "Batch cart pricing lookups into a single indexed query",
-          rationale: "N+1 SKU lookups account for 118ms of tail latency in checkout.",
-          expected_impact: "Projected p95 reduction from 290ms toward 185ms",
+          title: "Collapse address and payment selection into a single checkout sheet",
+          rationale: "Monoid agent funnel query shows 28% mobile drop-off on step transition.",
+          expected_impact: "Lift checkout conversion from 418 bps past 450 bps target",
           confidence_pct: 89L,
           status: "selected",
         },
       ],
       solutions: [
         {
-          id: "sol_lat_2",
-          suggestion_id: "sug_lat_2",
+          id: "sol_conv_2",
+          suggestion_id: "sug_conv_2",
           cycle: 2L,
-          title: "Replace per-item pricing loop with batched IN-clause repository fetch",
-          summary: "Preload all cart SKUs in one query and index results in memory before tax calculation.",
-          tradeoffs: "Adds 4KB transient allocation per checkout request; zero schema change.",
-          verification_plan: "Run unit, concurrency, and checkout benchmark tests inside L4ES.",
+          title: "Unify shipping confirmation and express payment into single sheet",
+          summary: "Render saved address and express payment options inline without full-page reload.",
+          tradeoffs: "Keeps multi-address fallback behind secondary link; zero schema change.",
+          verification_plan: "Run 64 checkout E2E tests and re-measure mobile funnel conversion.",
           status: "approved",
         },
       ],
       runs: [
         {
-          id: "run_lat_2",
-          solution_id: "sol_lat_2",
+          id: "run_conv_2",
+          solution_id: "sol_conv_2",
           cycle: 2L,
-          sandbox_driver: "l4es",
-          sandbox_name: "ol-checkout-c2-f91c",
-          branch: "open-loop/cycle-2-batch-pricing",
+          monoid_chat: Some("https://monoid.example.com/c/checkout"),
+          branch: "open-loop/cycle-2-express-checkout",
           pr_url: Some("https://github.com/acme/storefront/pull/104"),
-          test_summary: "128 unit & benchmark tests passed; sandbox torn down cleanly",
+          test_summary: "64 checkout E2E tests passed in Monoid chat; ready for auto-merge",
           status: "pr_opened",
         },
       ],
       reflections: [
         {
-          id: "ref_lat_1",
-          build_run_id: "run_lat_1",
+          id: "ref_conv_1",
+          build_run_id: "run_conv_1",
           cycle: 1L,
           merge_commit_sha: "9f8e7d6c",
-          metric_before: 480L,
-          metric_after: 310L,
-          target_value: 200L,
+          metric_before: 320L,
+          metric_after: 402L,
+          target_value: 450L,
           verdict: MetricVerdict::Improved,
-          learning: "Pool sizing removed connection wait jitter; N+1 SKU queries now dominate p95.",
-          next_action: "Proceed to cycle 2 targeting batched SKU pricing lookups.",
+          learning: "Removing friction modals lifted conversion +82 bps; multi-step transition now dominates drop-off.",
+          next_action: "Proceed to cycle 2 collapsing shipping and payment into one sheet.",
         },
       ],
     }
@@ -660,10 +677,6 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     Some(p) => stage_from_wire(p)
     None => None
   }
-  let driver = match item.get("sandbox") {
-    Some(sbx) => str_or(sbx, "driver", "l4es")
-    None => "l4es"
-  }
   Ok({
     id: str_or(item, "id", ""),
     name: str_or(item, "name", "Untitled Loop"),
@@ -672,6 +685,7 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     stage: stage,
     paused_from: paused_from,
     metric_name: str_or(item, "metric_name", "metric"),
+    metric_unit: str_or(item, "metric_unit", ""),
     target_value: i64_or(item, "target_value", 0L),
     baseline_value: i64_or(item, "baseline_value", 0L),
     current_value: i64_or(item, "current_value", 0L),
@@ -681,7 +695,8 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     active_pr_url: opt_str(item, "active_pr_url"),
     active_pr_number: item.get_i64("active_pr_number"),
     post_merge_metric: item.get_i64("post_merge_metric"),
-    sandbox_driver: driver,
+    merge_policy: str_or(item, "merge_policy", "auto"),
+    monoid_chat: opt_str(item, "monoid_chat"),
     updated_at_ms: i64_or(item, "updated_at_ms", 0L),
   })
 }
@@ -724,7 +739,7 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
           for s in arr {
             signals.push({
               id: str_or(s, "id", ""),
-              source: str_or(s, "source", "probe"),
+              source: str_or(s, "source", "agent"),
               summary: str_or(s, "summary", ""),
               metric_value: s.get_i64("metric_value"),
               severity: str_or(s, "severity", "info"),
@@ -777,8 +792,7 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
               id: str_or(r, "id", ""),
               solution_id: str_or(r, "solution_id", ""),
               cycle: i64_or(r, "cycle", 1L),
-              sandbox_driver: str_or(r, "sandbox_driver", "l4es"),
-              sandbox_name: str_or(r, "sandbox_name", ""),
+              monoid_chat: opt_str(r, "monoid_chat"),
               branch: str_or(r, "branch", ""),
               pr_url: opt_str(r, "pr_url"),
               test_summary: str_or(r, "test_summary", ""),

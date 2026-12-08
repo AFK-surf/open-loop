@@ -1,9 +1,9 @@
 //// Supervised OTP registry managing per-loop Worker actors via `factory_supervisor`.
 ////
 //// Responsibilities:
-////   1. Startup/restart reconciliation & autonomous loop boot: any loop left in `Building`
-////      is recovered cleanly, and all persisted active loops with `cadence_ms > 0` are
+////   1. Autonomous loop boot: all persisted active loops with `cadence_ms > 0` are
 ////      automatically started (both on initial server boot and after a `RestForOne` restart).
+////      Persistent Monoid Chats survive restarts, so `Building` loops remain ready for `run_report_pr`.
 ////   2. On-demand worker lookup/spawn under `factory_supervisor` (only for loops that
 ////      actually exist in `store`, never spawning unbounded actors for bogus IDs).
 ////   3. Supervised crash recovery for autonomous workers: if a worker exits abnormally
@@ -18,7 +18,7 @@ import gleam/otp/factory_supervisor
 import gleam/otp/supervision
 import gleam/string
 import logging
-import open_loop/model.{Building, Loop}
+import open_loop/model
 import open_loop/store
 import open_loop/worker.{type RuntimeDeps, type Worker, type WorkerError}
 
@@ -68,14 +68,8 @@ fn start_with_name(
 ) -> Result(actor.Started(Registry), actor.StartError) {
   let builder =
     actor.new_with_initialiser(5000, fn(self) {
-      // Reconcile interrupted builds off the init critical path, then wake autonomous loops
-      // once the sibling worker_factory_supervisor has started under RestForOne.
-      let _ =
-        process.spawn_unlinked(fn() {
-          reconcile_interrupted_builds(deps)
-          let _ = process.send_after(self, 50, BootAutonomous)
-          Nil
-        })
+      // Wake autonomous loops once the sibling worker_factory_supervisor has started under RestForOne.
+      let _ = process.send_after(self, 50, BootAutonomous)
       let selector =
         process.new_selector()
         |> process.select(self)
@@ -263,31 +257,5 @@ fn ensure_worker(
           }
         }
       }
-  }
-}
-
-/// Reconcile any loops left in `Building` on disk after a server restart or crash:
-/// tear down orphaned sandboxes best-effort, mark running BuildRuns as `interrupted`,
-/// and transition the loop cleanly back to `Observing` via `BuildFailed`.
-pub fn reconcile_interrupted_builds(deps: RuntimeDeps) -> Nil {
-  case store.list_loops(deps.store) {
-    Error(err) ->
-      logging.log(
-        logging.Warning,
-        "startup reconciliation skipped (list_loops error): "
-          <> string.inspect(err),
-      )
-    Ok(loops) ->
-      list.each(loops, fn(loop) {
-        case loop {
-          Loop(stage: Building, ..) ->
-            worker.reconcile_building_loop(
-              loop,
-              deps,
-              "interrupted by server restart",
-            )
-          _ -> Nil
-        }
-      })
   }
 }

@@ -14,11 +14,9 @@ import logging
 import mist
 import open_loop/events
 import open_loop/http
-import open_loop/llm
-import open_loop/model.{type Loop}
+import open_loop/monoid
 import open_loop/ops
 import open_loop/registry
-import open_loop/sandbox.{type SandboxProvider, L4esConfig}
 import open_loop/smoke
 import open_loop/store
 import open_loop/vcs
@@ -77,34 +75,9 @@ fn start_server() -> Nil {
   let data_dir =
     envoy.get("OPEN_LOOP_DATA_DIR") |> result.unwrap(".open-loop/data")
 
-  let default_l4es_target = case opt_env("OPEN_LOOP_L4ES_TARGET") {
-    None -> None
-    Some(raw) ->
-      case model.validate_l4es_target(raw) {
-        Ok(valid) -> Some(valid)
-        Error(e) -> fail("invalid OPEN_LOOP_L4ES_TARGET: " <> e)
-      }
-  }
-  let l4es_key = opt_env("OPEN_LOOP_L4ES_KEY_FILE")
-  let l4es_kh = opt_env("OPEN_LOOP_L4ES_KNOWN_HOSTS")
-  let build_command = opt_env("OPEN_LOOP_BUILD_COMMAND")
-  let default_sandbox_driver = case opt_env("OPEN_LOOP_SANDBOX_DRIVER") {
-    None -> "l4es"
-    Some(raw) ->
-      case model.validate_sandbox_driver(raw) {
-        Ok(d) -> d
-        Error(e) -> fail("invalid OPEN_LOOP_SANDBOX_DRIVER: " <> e)
-      }
-  }
-
-  let llm_provider = case
-    opt_env("OPEN_LOOP_LLM_BASE_URL"),
-    opt_env("OPEN_LOOP_LLM_API_KEY"),
-    opt_env("OPEN_LOOP_LLM_MODEL")
-  {
-    Some(base_url), Some(api_key), Some(model_name) ->
-      llm.openai_compat_provider(base_url, api_key, model_name)
-    _, _, _ -> llm.heuristic_provider()
+  let monoid_client = case opt_env("OPEN_LOOP_MONOID_MCP_URL") {
+    Some(url) -> monoid.mcp_client(url, opt_env("OPEN_LOOP_MONOID_TOKEN"))
+    None -> monoid.local_client()
   }
 
   let vcs_provider = case opt_env("OPEN_LOOP_GITHUB_TOKEN") {
@@ -115,30 +88,6 @@ fn start_server() -> Nil {
           |> option.unwrap("https://api.github.com"),
       )
     None -> vcs.dry_run_vcs_provider()
-  }
-
-  let resolve_sandbox = fn(loop: Loop) -> Result(SandboxProvider, String) {
-    case loop.sandbox.driver {
-      "local" -> Ok(sandbox.local_provider(data_dir <> "/sandboxes"))
-      _ ->
-        case loop.sandbox.l4es_target |> option.or(default_l4es_target) {
-          Some(target) ->
-            Ok(
-              sandbox.l4es_provider(L4esConfig(
-                target_template: target,
-                identity_file: l4es_key,
-                known_hosts_file: l4es_kh,
-                ssh_executable: "ssh",
-                cold_boot_retries: 2,
-                cold_boot_retry_delay_ms: 1500,
-              )),
-            )
-          None ->
-            Error(
-              "l4es sandbox requires OPEN_LOOP_L4ES_TARGET or loop.l4es_target (or set sandbox_driver='local')",
-            )
-        }
-    }
   }
 
   let store_name = process.new_name("open_loop_store")
@@ -154,9 +103,7 @@ fn start_server() -> Nil {
     worker.RuntimeDeps(
       store: st,
       hub:,
-      resolve_sandbox:,
-      build_command:,
-      llm: llm_provider,
+      monoid: monoid_client,
       vcs: vcs_provider,
     )
   let ctx =
@@ -166,8 +113,7 @@ fn start_server() -> Nil {
       registry: reg,
       version: version(),
       auth_token:,
-      default_l4es_target:,
-      default_sandbox_driver:,
+      monoid_mode: monoid_client.name,
     )
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
@@ -202,10 +148,8 @@ fn start_server() -> Nil {
           <> int.to_string(port)
           <> " (data: "
           <> data_dir
-          <> ", sandbox: "
-          <> default_sandbox_driver
-          <> ", llm: "
-          <> llm_provider.name
+          <> ", monoid: "
+          <> monoid_client.name
           <> ", vcs: "
           <> vcs_provider.name
           <> ")",

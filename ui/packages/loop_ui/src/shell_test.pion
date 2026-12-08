@@ -19,10 +19,10 @@ test "3-pane desktop and mobile workspace passes UI craft audit in light and dar
   for size in sizes {
     let (t, app) = tester(size.0, size.1)
     lg::assert_apple_ui(t, label="open_loop_light")
-    debug_assert(has_text(t, "Checkout API p95 Latency"), "expected loop row rendered")
+    debug_assert(has_text(t, "Checkout Conversion Rate"), "expected loop row rendered")
     if size.0 >= 820.0 {
       debug_assert(has_text(t, "Metric Progress"), "expected telemetry strip on desktop")
-      debug_assert(has_text(t, "Record Human Merge"), "expected human merge control rendered in Builds tab")
+      debug_assert(has_text(t, "Merge Now"), "expected one-click merge control rendered on active PR card")
     }
     app.toggle_dark()
     t.frames(10)
@@ -75,7 +75,7 @@ test "loop switching clears stale detail immediately, tabs render cleanly, and c
     manual_worker,
     live_mode=false,
     initial_loops=loop_core::showcase_loops(),
-    initial_detail=Some(loop_core::showcase_detail("loop_demo_latency")),
+    initial_detail=Some(loop_core::showcase_detail("loop_demo_conversion")),
   )
   async_app.select_loop("loop_demo_security")
   debug_assert(async_app.current_detail_untracked() is None, "switching loops must clear stale detail immediately")

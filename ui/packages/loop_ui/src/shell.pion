@@ -229,7 +229,7 @@ fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
 
       HLine(col, app)
       <ui::Row in={col} pad_x={s8} pad_y={s4} gap={s8} align={.Middle} rigid>
-        <Words text=>{"Human PR gate"} size={t_sm} ink=>{pal(app).text_tertiary} />
+        <Words text=>{"Monoid · Auto-merge"} size={t_sm} ink=>{pal(app).text_tertiary} />
         <ui::Spacer />
         <Words text=>{app.status_line.get()} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
       </ui::Row>
@@ -459,7 +459,7 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
       let _ = hdr.says(view::Live::Is(Some(view::said(view::Role::Group, label="Metric Progress"))))
       <Words in={hdr} text=>{item.name} size={t_title} weight={500} ink=>{pal(app).text_primary} wrap />
       <ui::Row in={hdr} gap={s10} align={.Middle} rigid>
-        <Words text=>{"\{item.current_value}"} size={t_base} weight={500} ink=>{pal(app).text_primary} tabular />
+        <Words text=>{loop_core::format_metric(item.current_value, item.metric_unit)} size={t_base} weight={500} ink=>{pal(app).text_primary} tabular />
         <Words text=>{delta_str} size={t_sm} weight={500} ink={delta_ink} tabular />
         <ui::Spacer />
         <Words text=>{"\{item.metric_name}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
@@ -481,10 +481,10 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
     }}
   />
 
-  // 2. Single Actionable Human PR Gate Card (ONLY when a PR is awaiting human merge)
+  // 2. Active Pull Request Card (Auto-merge status + optional one-click Merge Now)
   for run in detail.runs {
-    if run.status == "pr_opened" {
-      build_human_gate_card(parent, app, detail, run, false)
+    if run.status == "pr_opened" || run.status == "dry_run_ready" {
+      build_pr_action_card(parent, app, detail, run, false)
     }
   }
 
@@ -544,7 +544,8 @@ fn build_inspector_rail(
   let item = detail.loop_item
   let step = loop_core::pipeline_step(item.stage)
   let converged = item.stage == loop_core::LoopStage::Converged
-  let sandbox_lbl = if item.sandbox_driver == "l4es" { "L4ES microVM" } else { "Local isolated" }
+  let chat_lbl = loop_core::monoid_chat_label(item.monoid_chat)
+  let policy_lbl = loop_core::merge_policy_label(item.merge_policy)
   let pad = if inline { s0 } else { s20 }
   <ui::Col
     in={parent}
@@ -570,12 +571,12 @@ fn build_inspector_rail(
           </ui::Box>
           DsPropRow(pr, app, "Stage", loop_core::stage_label(item.stage))
           DsPropRow(pr, app, "Metric", item.metric_name)
-          DsPropRow(pr, app, "Target", "\{item.target_value}")
-          DsPropRow(pr, app, "Baseline", "\{item.baseline_value}")
+          DsPropRow(pr, app, "Target", loop_core::format_metric(item.target_value, item.metric_unit))
+          DsPropRow(pr, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit))
           DsPropRow(pr, app, "Cadence", loop_core::cadence_label(item.cadence_ms))
-          DsPropRow(pr, app, "Sandbox", sandbox_lbl)
+          DsPropRow(pr, app, "Monoid chat", chat_lbl)
           DsPropRow(pr, app, "Cycle", "\{item.cycle} / \{item.max_cycles}")
-          DsPropRow(pr, app, "Merge gate", "Human only")
+          DsPropRow(pr, app, "Merge policy", policy_lbl)
         }}
       />
     }}
@@ -623,7 +624,7 @@ fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
               }}
             />
             <ui::Row gap={s8} align={.Middle} rigid>
-              <Words text=>{"Human PR gate"} size={tm_sm} ink=>{pal(app).text_tertiary} />
+              <Words text=>{"Monoid · Auto-merge"} size={tm_sm} ink=>{pal(app).text_tertiary} />
               <ui::Spacer />
               <Words text=>{app.status_line.get()} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
             </ui::Row>
@@ -801,7 +802,8 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
       loop_core::MetricVerdict::Neutral => p.text_tertiary
     }
   }
-  let sandbox_lbl = if item.sandbox_driver == "l4es" { "L4ES microVM" } else { "Local isolated" }
+  let chat_lbl = loop_core::monoid_chat_label(item.monoid_chat)
+  let policy_lbl = loop_core::merge_policy_label(item.merge_policy)
 
   <ui::Col
     in={parent}
@@ -827,7 +829,7 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
         .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
         .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
         <ui::Row in={card} gap={s8} align={.Middle} rigid>
-          <Words text=>{"\{item.current_value}"} size={tm_title} weight={500} ink=>{pal(app).text_primary} tabular />
+          <Words text=>{loop_core::format_metric(item.current_value, item.metric_unit)} size={tm_title} weight={500} ink=>{pal(app).text_primary} tabular />
           <Words text=>{delta_str} size={tm_sm} weight={500} ink={delta_ink} tabular />
           <ui::Spacer />
           <Words text=>{"\{pct}% toward \{item.target_value}"} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
@@ -841,10 +843,10 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
         </ui::Row>
       })
 
-      // 3. Primary Human Action Card ABOVE THE FOLD (structured PR link + recessed merge footer)
+      // 3. Active PR Card ABOVE THE FOLD (Auto-merge status + one-click Merge Now)
       for run in detail.runs {
-        if run.status == "pr_opened" {
-          build_human_gate_card(col, app, detail, run, true)
+        if run.status == "pr_opened" || run.status == "dry_run_ready" {
+          build_pr_action_card(col, app, detail, run, true)
         }
       }
 
@@ -885,17 +887,17 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
             .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
             DsPropRow(card, app, "Metric", item.metric_name, mobile=true)
             HLine(card, app)
-            DsPropRow(card, app, "Target", "\{item.target_value}", mobile=true)
+            DsPropRow(card, app, "Target", loop_core::format_metric(item.target_value, item.metric_unit), mobile=true)
             HLine(card, app)
-            DsPropRow(card, app, "Baseline", "\{item.baseline_value}", mobile=true)
+            DsPropRow(card, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit), mobile=true)
             HLine(card, app)
             DsPropRow(card, app, "Cadence", loop_core::cadence_label(item.cadence_ms), mobile=true)
             HLine(card, app)
-            DsPropRow(card, app, "Sandbox", sandbox_lbl, mobile=true)
+            DsPropRow(card, app, "Monoid chat", chat_lbl, mobile=true)
             HLine(card, app)
             DsPropRow(card, app, "Cycle", "\{item.cycle} / \{item.max_cycles}", mobile=true)
             HLine(card, app)
-            DsPropRow(card, app, "Merge gate", "Human only", mobile=true)
+            DsPropRow(card, app, "Merge policy", policy_lbl, mobile=true)
           })
         }}
       />
@@ -904,9 +906,9 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// SHARED CAUSAL WORKFLOW COMPONENTS (Linear GitHub PR Gate + Vertical Spine)
+// SHARED CAUSAL WORKFLOW COMPONENTS (Active PR Card + Vertical Spine)
 // ══════════════════════════════════════════════════════════════════════════════
-fn build_human_gate_card(
+fn build_pr_action_card(
   parent : view::View,
   app : App,
   detail : loop_core::LoopDetail,
@@ -914,6 +916,7 @@ fn build_human_gate_card(
   mobile : Bool,
 ) -> Unit {
   let run_id = run.id
+  let is_auto = detail.loop_item.merge_policy != "manual"
   let pr_title = match detail.loop_item.active_pr_number {
     Some(n) => "PR #\{n}"
     None => "Cycle \{run.cycle} PR"
@@ -925,6 +928,12 @@ fn build_human_gate_card(
   let has_http_pr = match run.pr_url {
     Some(u) if u != "" && loop_core::is_http_url(u) => true
     _ => false
+  }
+  let status_lbl = if is_auto { "Auto-merge armed" } else { "Awaiting review" }
+  let footer_copy = if is_auto {
+    "Auto-merge enabled: Open Loop squash-merges automatically on the next tick once checks pass."
+  } else {
+    "Manual merge policy: review the pull request and merge when ready."
   }
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
@@ -938,7 +947,6 @@ fn build_human_gate_card(
     .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
     .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
 
-    // Upper PR attachment body (clean Linear GitHub attachment layout)
     let _ = card.box(fn(upper : view::View) -> Unit {
       let _ = upper.padding(view::Live::Is((s16, s12, s16, s12))).gap(view::Live::Is(s10))
       <ui::Row
@@ -958,7 +966,7 @@ fn build_human_gate_card(
               let _ = DsExternalLink(top, app, open_lbl, size=sub_sz, mobile=mobile, on_press=fn() { app.open_pr_url(u) })
             }
             _ => {
-              <Words in={top} text=>{"Awaiting review"} size={sub_sz} weight={500} ink=>{pal(app).text_secondary} />
+              <Words in={top} text=>{status_lbl} size={sub_sz} weight={500} ink=>{pal(app).text_secondary} />
             }
           }
         }}
@@ -973,7 +981,7 @@ fn build_human_gate_card(
             DsCodeChip(br, app, run.branch, size=sub_sz)
             if has_http_pr {
               <ui::Spacer in={br} />
-              <Words in={br} text=>{"Awaiting review"} size={sub_sz} weight={500} ink=>{pal(app).text_tertiary} />
+              <Words in={br} text=>{status_lbl} size={sub_sz} weight={500} ink=>{pal(app).text_tertiary} />
             }
           }}
         />
@@ -991,34 +999,27 @@ fn build_human_gate_card(
 
     HLine(card, app)
 
-    // Recessed Human Merge Gate Footer (bg_secondary separates action zone from metadata cleanly)
+    // Recessed PR Action Footer (one-click Merge Now — zero manual SHA entry)
     let _ = card.box(fn(mg : view::View) -> Unit {
       let _ = mg
-      .padding(view::Live::Is((s16, s12, s16, s16)))
-      .gap(view::Live::Is(s8))
+      .padding(view::Live::Is((s16, s12, s16, s12)))
+      .gap(view::Live::Is(s10))
       .ground(view::Live::By(fn() { pal(app).bg_secondary }))
-      <Words
-        in={mg}
-        text=>{"Open Loop never auto-merges. Paste the verified merge commit SHA after reviewing."}
-        size={sub_sz}
-        ink=>{pal(app).text_tertiary}
-        wrap
-      />
       if mobile {
         <ui::Col
           in={mg}
           gap={s10}
           children={fn(mc : view::View) -> Unit {
-            let _ = DsField(mc, app, app.field_merge_sha, placeholder="Verified merge commit SHA", label="Merge commit SHA", touch=true)
+            <Words in={mc} text=>{footer_copy} size={sub_sz} ink=>{pal(app).text_tertiary} wrap />
             <ui::Row in={mc} rigid>
               <DsButton
                 app={app}
-                label=>{"Record Human Merge"}
+                label=>{"Merge Now"}
                 size={.Touch}
                 tone={.Primary}
                 full_width
                 disabled=>{app.is_busy()}
-                on_press=>{app.record_merge(run_id)}
+                on_press=>{app.merge_pr(run_id)}
               />
             </ui::Row>
           }}
@@ -1026,19 +1027,19 @@ fn build_human_gate_card(
       } else {
         <ui::Row
           in={mg}
-          gap={s8}
+          gap={s12}
           align={.Middle}
           children={fn(mr : view::View) -> Unit {
-            let f = DsField(mr, app, app.field_merge_sha, placeholder="Verified merge commit SHA (7-40 hex)", label="Merge commit SHA")
-            let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let w = Words(mr, text=fn() { footer_copy }, size=sub_sz, ink=fn() { pal(app).text_tertiary }, wrap=true)
+            let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = DsButton(
               mr,
               app=app,
-              label=fn() { "Record Human Merge" },
+              label=fn() { "Merge Now" },
               size=BtnSize::Sm,
               tone=BtnTone::Primary,
               disabled=fn() { app.is_busy() },
-              on_press=fn() { app.record_merge(run_id) },
+              on_press=fn() { app.merge_pr(run_id) },
             )
           }}
         />
@@ -1216,7 +1217,7 @@ fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::Lo
   let sub_sz = if mobile { tm_sm } else { t_sm }
   let other_runs : Array[loop_core::BuildRunItem] = []
   for r in detail.runs {
-    if r.status != "pr_opened" {
+    if r.status != "pr_opened" && r.status != "dry_run_ready" {
       other_runs.push(r)
     }
   }
@@ -1278,7 +1279,7 @@ fn build_runs_list(parent : view::View, app : App, detail : loop_core::LoopDetai
   let sub_sz = if mobile { tm_sm } else { t_sm }
   let total = detail.runs.length()
   if total == 0 {
-    <Words in={parent} text=>{"No sandbox builds yet. Approve a solution to start a build."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
+    <Words in={parent} text=>{"No Monoid build runs yet. Approve a solution to dispatch implementation."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
     return
   }
   <ui::Col
@@ -1330,7 +1331,7 @@ fn build_reflections_list(parent : view::View, app : App, detail : loop_core::Lo
   if total == 0 {
     <Words
       in={parent}
-      text=>{"No reflections yet. After a verified human merge and fresh metric sample, Open Loop evaluates the delta here."}
+      text=>{"No reflections yet. After a PR merges and the Monoid chat reports post-merge metrics, reflections appear here."}
       size={body_sz}
       ink=>{pal(app).text_tertiary}
       wrap
@@ -1398,7 +1399,7 @@ fn build_welcome_empty(parent : view::View, app : App, mobile : Bool) -> Unit {
       <Words in={col} text=>{"Continuous Product Optimization"} size={if mobile { tm_title } else { t_title }} weight={500} ink=>{pal(app).text_primary} />
       <Words
         in={col}
-        text=>{"Signals synthesize into suggestions, solution plans, isolated sandbox pull requests, and post-merge reflections. Every pull request stays human-gated."}
+        text=>{"Each loop runs in its own persistent Monoid chat: the agent measures any product metric, plans fixes, ships PRs, auto-merges by default, and reflects until converged."}
         size={if mobile { tm_base } else { t_base }}
         ink=>{pal(app).text_secondary}
         wrap
@@ -1423,7 +1424,7 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     open_by=>{app.create_open.get()}
     on_close=>{app.close_create()}
     title="New optimization loop"
-    subtitle="Isolated sandbox builds with human PR review"
+    subtitle="1 Loop = 1 Monoid Chat · Auto-merge by default"
     footer={fn(ft : view::View) -> Unit {
       <ui::Row in={ft} gap={s8} align={.Middle} rigid>
         <ui::Spacer />
@@ -1448,15 +1449,15 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
               at_once=true,
             )
           })
-          let _ = DsField(d, app, app.field_name, placeholder="Loop name (e.g. Checkout API p95)", label="Loop name")
+          let _ = DsField(d, app, app.field_name, placeholder="Loop name (e.g. Checkout Conversion)", label="Loop name")
           let _ = DsField(d, app, app.field_repo, placeholder="Repository (owner/name)", label="Repository")
           <ui::Row
             in={d}
             gap={s8}
             children={fn(r : view::View) -> Unit {
-              let f1 = DsField(r, app, app.field_metric, placeholder="Metric (p95_latency_ms)", label="Metric name")
+              let f1 = DsField(r, app, app.field_metric, placeholder="Metric (conversion_bps)", label="Metric name")
               let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              let f2 = DsField(r, app, app.field_template, placeholder="latency / security / custom", label="Template")
+              let f2 = DsField(r, app, app.field_unit, placeholder="Unit (bps, ms, %, KB)", label="Metric unit")
               let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             }}
           />
@@ -1476,7 +1477,7 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
             children={fn(r : view::View) -> Unit {
               let f1 = DsField(r, app, app.field_cadence, placeholder="Cadence sec (0=manual)", label="Cadence seconds")
               let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              let f2 = DsField(r, app, app.field_driver, placeholder="l4es or local", label="Sandbox driver")
+              let f2 = DsField(r, app, app.field_merge_policy, placeholder="auto or manual", label="Merge policy")
               let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             }}
           />

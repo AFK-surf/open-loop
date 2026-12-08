@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Live autonomous E2E check against the standalone `open-loop` binary:
-#   - Starts `open-loop serve` in an empty directory
-#   - Creates a loop with `cadence_seconds: 1` (ZERO manual `loop.advance` calls!)
-#   - Ingests an initial signal and asserts the worker autonomously reaches `awaiting_pr_review`
-#   - Records a human merge, asserts the worker waits for a fresh post-merge signal,
-#     ingests the post-merge metric, and asserts the worker autonomously reaches `converged`
+# Fully autonomous E2E check against the standalone `open-loop` binary wired to a real
+# bidirectional Monoid MCP harness (ZERO manual `loop.advance`, ZERO manual PR merge, ZERO internal LLM):
+#   - Starts a local Monoid MCP server that handles `chat_create`, `session_send`, and `chat_archive`
+#     and drives the loop back via Open Loop's `/mcp` (`signal_ingest`, `suggestion_create`,
+#     `solution_create`, `run_report_pr`, `reflection_create`)
+#   - Starts `open-loop serve` in an empty directory pointing `OPEN_LOOP_MONOID_MCP_URL` at that Monoid MCP server
+#   - Creates a loop with `cadence_seconds: 1` (default `merge_policy: "auto"`)
+#   - Asserts the loop autonomously converges (`observing -> suggesting -> planning -> building ->
+#     awaiting_pr_review -> [AUTO-MERGE] -> reflecting -> converged`) AND calls `chat_archive`
 #   - Verifies clean SIGTERM exit 0
-#
-# Optional live GitHub PR mode: set OPEN_LOOP_GITHUB_TOKEN + OPEN_LOOP_BUILD_COMMAND + OPEN_LOOP_E2E_REPO.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,106 +30,175 @@ cp "$BIN" "$TMP/open-loop"
 chmod +x "$TMP/open-loop"
 
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-REPO="${OPEN_LOOP_E2E_REPO:-acme/storefront}"
-DRIVER="${OPEN_LOOP_SANDBOX_DRIVER:-local}"
+MONOID_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 
-(cd "$TMP" && OPEN_LOOP_PORT="$PORT" OPEN_LOOP_DATA_DIR="$TMP/data" OPEN_LOOP_SANDBOX_DRIVER="$DRIVER" exec ./open-loop serve > "$TMP/server.log" 2>&1) &
-SERVER_PID=$!
+python3 -I - "$PORT" "$MONOID_PORT" "$TMP" <<'PY'
+import http.server, json, os, re, subprocess, sys, threading, time, urllib.request, urllib.error
 
-python3 -I - "$PORT" "$REPO" "$DRIVER" "$TMP/server.log" <<'PY'
-import json, sys, time, urllib.request, urllib.error
+port, monoid_port, tmp = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+ol_base = f"http://127.0.0.1:{port}"
+archived_chats = []
+created_chats = []
 
-port, repo, driver, log_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-base = f"http://127.0.0.1:{port}"
+def ol_mcp(tool_name, arguments):
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments},
+    }).encode()
+    req = urllib.request.Request(
+        ol_base + "/mcp",
+        data=payload,
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        res = json.loads(resp.read().decode())
+        assert not res["result"].get("isError"), res
+        return json.loads(res["result"]["content"][0]["text"])
 
-def req(method, path, body=None):
-    hdrs = {}
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode()
-        hdrs["content-type"] = "application/json"
-    r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
-    try:
-        with urllib.request.urlopen(r, timeout=5) as resp:
-            return resp.status, json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode() or "{}")
+def handle_monoid_prompt(text):
+    m_loop = re.search(r"loop_id=([A-Za-z0-9_]+)", text)
+    if not m_loop:
+        return
+    loop_id = m_loop.group(1)
+    if "Open Loop stage: OBSERVE" in text:
+        ol_mcp("signal_ingest", {
+            "id": loop_id,
+            "summary": "Monoid agent measured checkout conversion at 325 bps",
+            "metrics": {"checkout_conversion_bps": 325, "cart_abandon_bps": 675},
+            "severity": "warn",
+        })
+        ol_mcp("suggestion_create", {
+            "id": loop_id,
+            "title": "Collapse shipping and payment into one express checkout sheet",
+            "rationale": "28% mobile funnel drop-off occurs between address confirmation and payment selection.",
+            "expected_impact": "Lift checkout conversion from 325 bps past 450 bps target",
+            "confidence_pct": 90,
+        })
+    elif "Open Loop stage: PLAN" in text:
+        ol_mcp("solution_create", {
+            "id": loop_id,
+            "title": "Render inline express payment selector in checkout summary",
+            "summary": "Unify shipping confirmation and Apple Pay / card selector into a single validated sheet.",
+            "tradeoffs": "Preserves multi-address fallback behind secondary toggle.",
+            "files_scope": ["src/checkout/Summary.tsx", "tests/checkout.spec.ts"],
+            "verification_plan": "Run 64 checkout E2E tests and verify mobile funnel telemetry.",
+        })
+    elif "Open Loop stage: BUILD" in text:
+        m_run = re.search(r"run_id=([A-Za-z0-9_]+)", text)
+        run_id = m_run.group(1)
+        ol_mcp("run_report_pr", {
+            "id": loop_id,
+            "run_id": run_id,
+            "pr_url": "dry-run://acme/storefront/pull/42",
+            "pr_number": 42,
+            "test_summary": "64 checkout E2E tests passed in Monoid chat workspace",
+        })
+    elif "Open Loop stage: REFLECT" in text:
+        ol_mcp("signal_ingest", {
+            "id": loop_id,
+            "summary": "Post-merge conversion measured at 472 bps across 12k checkout sessions",
+            "metrics": {"checkout_conversion_bps": 472, "cart_abandon_bps": 528},
+            "severity": "info",
+        })
+        ol_mcp("reflection_create", {
+            "id": loop_id,
+            "learning": "Single-sheet checkout cut mobile drop-off by 147 bps with zero payment errors.",
+            "next_action": "Target 450 bps exceeded (472 bps); loop converged.",
+        })
 
-for _ in range(100):
-    try:
-        st, _ = req("GET", "/healthz")
-        if st == 200:
+class MonoidMcpHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        rpc = json.loads(raw.decode())
+        name = rpc["params"]["name"]
+        args = rpc["params"]["arguments"]
+        if name == "chat_create":
+            chat_ref = f"https://monoid.example.com/c/{args['key']}"
+            created_chats.append(chat_ref)
+            threading.Thread(target=handle_monoid_prompt, args=(args["text"],), daemon=True).start()
+            text = json.dumps({"chat": chat_ref})
+        elif name == "session_send":
+            threading.Thread(target=handle_monoid_prompt, args=(args["text"],), daemon=True).start()
+            text = "ok"
+        elif name == "chat_archive":
+            archived_chats.append(args["chat"])
+            text = "archived"
+        else:
+            text = "ok"
+        body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": rpc.get("id", 1),
+            "result": {"content": [{"type": "text", "text": text}], "isError": False},
+        }).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+monoid_srv = http.server.ThreadingHTTPServer(("127.0.0.1", monoid_port), MonoidMcpHandler)
+threading.Thread(target=monoid_srv.serve_forever, daemon=True).start()
+
+env = os.environ.copy()
+env["OPEN_LOOP_PORT"] = str(port)
+env["OPEN_LOOP_DATA_DIR"] = os.path.join(tmp, "data")
+env["OPEN_LOOP_MONOID_MCP_URL"] = f"http://127.0.0.1:{monoid_port}/mcp"
+log_file = open(os.path.join(tmp, "server.log"), "wb")
+proc = subprocess.Popen(["./open-loop", "serve"], cwd=tmp, env=env, stdout=log_file, stderr=subprocess.STDOUT)
+
+try:
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(ol_base + "/healthz", timeout=2) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.1)
+    else:
+        sys.exit("e2e-live: open-loop failed to start")
+
+    # Create autonomous loop (ZERO manual advance, ZERO manual merge!)
+    created = ol_mcp("loop_create", {
+        "name": "Autonomous Checkout Conversion E2E",
+        "repo": "acme/storefront",
+        "template": "custom",
+        "metric_name": "checkout_conversion_bps",
+        "metric_unit": "bps",
+        "baseline_value": 320,
+        "target_value": 450,
+        "cadence_seconds": 1,
+    })
+    loop_id = created["loop"]["id"]
+
+    for _ in range(80):
+        detail = ol_mcp("loop_get", {"id": loop_id})
+        if detail["loop"]["stage"] == "converged":
             break
-    except Exception:
+        time.sleep(0.25)
+    else:
+        sys.exit(f"e2e-live: autonomous loop did not converge: {detail}")
+
+    assert len(created_chats) == 1, f"expected 1 loop = 1 chat, got {created_chats}"
+    assert detail["loop"]["monoid_chat"] == created_chats[0], detail["loop"]
+    assert detail["runs"][-1]["status"] == "merged", detail["runs"]
+    assert detail["reflections"][-1]["verdict"] == "improved", detail["reflections"]
+    assert detail["reflections"][-1]["metric_after"] == 472, detail["reflections"]
+    for _ in range(20):
+        if archived_chats:
+            break
         time.sleep(0.1)
-else:
-    print(open(log_path).read(), file=sys.stderr)
-    sys.exit("e2e-live: server failed to start")
-
-st, created = req("POST", "/api/v1/loops", {
-    "name": "Autonomous Latency E2E",
-    "repo": repo,
-    "template": "latency",
-    "metric_name": "p95_ms",
-    "target_value": 200,
-    "baseline_value": 450,
-    "sandbox_driver": driver,
-    "cadence_seconds": 1,
-})
-assert st == 201, created
-loop_id = created["loop"]["id"]
-
-st, _ = req("POST", f"/api/v1/loops/{loop_id}/signals", {
-    "source": "probe",
-    "summary": "initial p95 latency 460ms",
-    "metric_value": 460,
-    "severity": "warn",
-})
-assert st == 201
-
-# ZERO manual `loop.advance` calls: worker must autonomously drive Observing -> AwaitingPrReview
-for _ in range(60):
-    st, detail = req("GET", f"/api/v1/loops/{loop_id}")
-    if detail["loop"]["stage"] == "awaiting_pr_review":
-        break
-    time.sleep(0.25)
-else:
-    sys.exit(f"e2e-live: autonomous loop did not reach awaiting_pr_review: {detail}")
-
-run_id = detail["runs"][-1]["id"]
-st, merged = req("POST", f"/api/v1/loops/{loop_id}/runs/{run_id}/merged", {"commit_sha": "a1b2c3d"})
-assert st == 200 and merged["loop"]["stage"] == "reflecting", merged
-
-# Wait 1.5s without post-merge signal: must NOT reflect on stale pre-merge value
-time.sleep(1.5)
-st, held = req("GET", f"/api/v1/loops/{loop_id}")
-assert held["loop"]["stage"] == "reflecting" and len(held["reflections"]) == 0, held
-
-# Ingest fresh post-merge signal: worker autonomously reflects -> converged
-st, _ = req("POST", f"/api/v1/loops/{loop_id}/signals", {
-    "source": "probe",
-    "summary": "post-merge p95 dropped to 180ms",
-    "metric_value": 180,
-    "severity": "info",
-})
-assert st == 201
-
-for _ in range(40):
-    st, final = req("GET", f"/api/v1/loops/{loop_id}")
-    if final["loop"]["stage"] == "converged":
-        break
-    time.sleep(0.2)
-else:
-    sys.exit(f"e2e-live: autonomous loop did not converge: {final}")
-
-assert len(final["reflections"]) == 1, final["reflections"]
-assert final["reflections"][0]["metric_after"] == 180, final["reflections"][0]
-print(f"e2e-live: autonomous 4-stage loop converged with 0 manual advance calls (loop={loop_id})")
+    assert archived_chats == created_chats, f"expected chat archived on convergence, got {archived_chats}"
+    print(f"e2e-live: 100% autonomous 1-Loop-1-Monoid-Chat converged with 0 manual steps (loop={loop_id}, chat={created_chats[0]})")
+finally:
+    proc.terminate()
+    ec = proc.wait(timeout=10)
+    monoid_srv.shutdown()
+    log_file.close()
+    assert ec == 0, f"e2e-live: SIGTERM exited with {ec}"
+    print("e2e-live: SIGTERM exit 0 ok")
 PY
-
-kill -TERM "$SERVER_PID"
-wait "$SERVER_PID"
-ec=$?
-SERVER_PID=""
-[ "$ec" -eq 0 ] || { echo "e2e-live: SIGTERM exited with $ec" >&2; exit 1; }
-echo "e2e-live: SIGTERM exit 0 ok"

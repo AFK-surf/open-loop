@@ -29,8 +29,7 @@ pub type Context {
     registry: Registry,
     version: String,
     auth_token: Option(String),
-    default_l4es_target: Option(String),
-    default_sandbox_driver: String,
+    monoid_mode: String,
   )
 }
 
@@ -38,6 +37,8 @@ pub type ParamType {
   Str
   IntType
   BoolType
+  ObjType
+  StrListType
 }
 
 pub type Location {
@@ -93,7 +94,7 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/health",
       success_status: 200,
-      summary: "Return server status, version, and sandbox driver defaults",
+      summary: "Return server status, version, and Monoid integration mode",
       params: [],
       run: run_health,
     ),
@@ -142,6 +143,13 @@ pub fn all() -> List(Op) {
           "Built-in template: latency, security, accessibility, reliability, or custom",
         ),
         Param("metric_name", Body, Str, True, "Primary metric identifier"),
+        Param(
+          "metric_unit",
+          Body,
+          Str,
+          False,
+          "Optional display unit for metric values (e.g. ms, bps, %, KB, count)",
+        ),
         Param("target_value", Body, IntType, True, "Goal metric target value"),
         Param(
           "baseline_value",
@@ -165,25 +173,39 @@ pub fn all() -> List(Op) {
           "Autonomous tick cadence in seconds (0 = manual advance, 1..86400 = 24/7 loop)",
         ),
         Param(
-          "sandbox_driver",
+          "merge_policy",
           Body,
           Str,
           False,
-          "Sandbox driver: l4es (default) or local",
+          "PR merge policy: auto (default, fully autonomous) or manual",
         ),
         Param(
-          "l4es_target",
+          "monoid_station",
           Body,
           Str,
           False,
-          "Optional L4ES front-door target template ({name}.workspace@host)",
+          "Optional Monoid station routing override for this loop's chat",
         ),
         Param(
-          "probe_url",
+          "monoid_runtime",
           Body,
           Str,
           False,
-          "Optional HTTP/HTTPS URL probed for live latency signals",
+          "Optional Monoid runtime override (e.g. claude, codex, agy)",
+        ),
+        Param(
+          "monoid_model",
+          Body,
+          Str,
+          False,
+          "Optional Monoid model override for this loop's chat",
+        ),
+        Param(
+          "monoid_preset",
+          Body,
+          Str,
+          False,
+          "Optional Monoid preset override for this loop's chat",
         ),
       ],
       run: run_loop_create,
@@ -224,7 +246,7 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/advance",
       success_status: 200,
-      summary: "Advance a loop by one pipeline step (never auto-merges pull requests)",
+      summary: "Advance a loop by one pipeline step (auto-merges PR when merge_policy=auto)",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_advance,
     ),
@@ -234,15 +256,15 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/signals",
       success_status: 201,
-      summary: "Ingest a live metric or incident signal into a loop",
+      summary: "Ingest agent-measured metrics or external signals into a loop",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
         Param(
           "source",
           Body,
           Str,
-          True,
-          "Signal source (probe, webhook, github, cli, mcp, custom)",
+          False,
+          "Signal source (agent, webhook, github, cli, mcp, custom; default agent)",
         ),
         Param("summary", Body, Str, True, "Concise signal summary"),
         Param(
@@ -250,7 +272,14 @@ pub fn all() -> List(Op) {
           Body,
           IntType,
           False,
-          "Optional numeric metric observation",
+          "Optional primary numeric metric observation (or extracted from metrics[metric_name])",
+        ),
+        Param(
+          "metrics",
+          Body,
+          ObjType,
+          False,
+          "Optional map of arbitrary agent-measured integer metrics (e.g. {\"conversion_bps\": 412, \"p95_ms\": 180})",
         ),
         Param(
           "severity",
@@ -278,9 +307,50 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}/suggestions",
       success_status: 200,
-      summary: "List synthesized improvement suggestions for a loop",
+      summary: "List improvement suggestions submitted by the loop's Monoid chat",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_suggestion_list,
+    ),
+    Op(
+      id: "suggestion.create",
+      mcp_name: "suggestion_create",
+      method: Post,
+      path: "/api/v1/loops/{id}/suggestions",
+      success_status: 201,
+      summary: "Submit an improvement suggestion from the loop's Monoid chat agent",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param("title", Body, Str, True, "Concise improvement proposal title"),
+        Param(
+          "rationale",
+          Body,
+          Str,
+          True,
+          "Root-cause analysis from signals and Loop Memory",
+        ),
+        Param(
+          "expected_impact",
+          Body,
+          Str,
+          True,
+          "Expected quantitative movement toward the metric target",
+        ),
+        Param(
+          "confidence_pct",
+          Body,
+          IntType,
+          False,
+          "Agent confidence 0..100 (default 80)",
+        ),
+        Param(
+          "signal_ids",
+          Body,
+          StrListType,
+          False,
+          "Optional list of supporting signal IDs",
+        ),
+      ],
+      run: run_suggestion_create,
     ),
     Op(
       id: "suggestion.select",
@@ -288,7 +358,7 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/suggestions/{suggestion_id}/select",
       success_status: 200,
-      summary: "Select a suggestion and generate a concrete solution plan",
+      summary: "Mark a suggestion selected and prompt the loop's Monoid chat to plan a solution",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
         Param("suggestion_id", Path, Str, True, "Suggestion identifier"),
@@ -306,12 +376,48 @@ pub fn all() -> List(Op) {
       run: run_solution_list,
     ),
     Op(
+      id: "solution.create",
+      mcp_name: "solution_create",
+      method: Post,
+      path: "/api/v1/loops/{id}/solutions",
+      success_status: 201,
+      summary: "Submit a concrete solution plan from the loop's Monoid chat agent",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param(
+          "suggestion_id",
+          Body,
+          Str,
+          False,
+          "Optional suggestion ID (defaults to latest suggestion in current cycle)",
+        ),
+        Param("title", Body, Str, True, "Concise engineering plan title"),
+        Param("summary", Body, Str, True, "Concrete change summary"),
+        Param("tradeoffs", Body, Str, False, "Risks and tradeoffs"),
+        Param(
+          "files_scope",
+          Body,
+          StrListType,
+          False,
+          "Optional list of target files or directories",
+        ),
+        Param(
+          "verification_plan",
+          Body,
+          Str,
+          True,
+          "How the agent will verify the fix before opening a PR",
+        ),
+      ],
+      run: run_solution_create,
+    ),
+    Op(
       id: "solution.approve",
       mcp_name: "solution_approve",
       method: Post,
       path: "/api/v1/loops/{id}/solutions/{solution_id}/approve",
       success_status: 202,
-      summary: "Approve a solution and start an isolated sandbox build (never auto-merges)",
+      summary: "Approve a solution and dispatch implementation to the loop's Monoid chat",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
         Param("solution_id", Path, Str, True, "Solution identifier"),
@@ -324,9 +430,38 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}/runs",
       success_status: 200,
-      summary: "List sandbox build runs and pull requests for a loop",
+      summary: "List build runs and pull requests for a loop",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_run_list,
+    ),
+    Op(
+      id: "run.report_pr",
+      mcp_name: "run_report_pr",
+      method: Post,
+      path: "/api/v1/loops/{id}/runs/{run_id}/pr",
+      success_status: 200,
+      summary: "Report an opened pull request from the loop's Monoid chat agent",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param("run_id", Path, Str, True, "Build run identifier"),
+        Param("pr_url", Body, Str, True, "Pull request URL"),
+        Param("pr_number", Body, IntType, False, "Optional pull request number"),
+        Param(
+          "test_summary",
+          Body,
+          Str,
+          False,
+          "Concise verification summary from the agent",
+        ),
+        Param(
+          "log_excerpt",
+          Body,
+          Str,
+          False,
+          "Optional short excerpt of test/build output",
+        ),
+      ],
+      run: run_report_pr,
     ),
     Op(
       id: "run.record_merge",
@@ -334,11 +469,17 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/runs/{run_id}/merged",
       success_status: 200,
-      summary: "Record human PR merge commit SHA to advance loop into Reflect stage",
+      summary: "Merge an open PR directly via VCS (or record an external merge commit SHA) and enter Reflect",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
         Param("run_id", Path, Str, True, "Build run identifier"),
-        Param("commit_sha", Body, Str, True, "Human-merged Git commit SHA"),
+        Param(
+          "commit_sha",
+          Body,
+          Str,
+          False,
+          "Optional existing merge commit SHA; omit to squash-merge directly",
+        ),
       ],
       run: run_record_merge,
     ),
@@ -351,6 +492,39 @@ pub fn all() -> List(Op) {
       summary: "List post-merge metric reflections and Loop Memory entries",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_reflection_list,
+    ),
+    Op(
+      id: "reflection.create",
+      mcp_name: "reflection_create",
+      method: Post,
+      path: "/api/v1/loops/{id}/reflections",
+      success_status: 201,
+      summary: "Submit a post-merge reflection from the loop's Monoid chat agent to evaluate convergence",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param(
+          "learning",
+          Body,
+          Str,
+          True,
+          "Root-cause learning to store in Loop Memory",
+        ),
+        Param(
+          "next_action",
+          Body,
+          Str,
+          True,
+          "Recommended next action or convergence note",
+        ),
+        Param(
+          "metric_after",
+          Body,
+          IntType,
+          False,
+          "Optional post-merge metric value (defaults to latest post-merge signal)",
+        ),
+      ],
+      run: run_reflection_create,
     ),
   ]
 }
@@ -365,8 +539,8 @@ fn run_health(
       #("ok", json.bool(True)),
       #("service", json.string("open-loop")),
       #("version", json.string(ctx.version)),
-      #("sandbox_default", json.string(ctx.default_sandbox_driver)),
-      #("auto_merge_allowed", json.bool(False)),
+      #("monoid_mode", json.string(ctx.monoid_mode)),
+      #("auto_merge_default", json.bool(True)),
     ]),
   ))
 }
@@ -414,6 +588,7 @@ fn run_loop_create(
     |> result.map_error(InvalidArgument),
   )
   use metric_name <- result.try(req_string_bounded(args, "metric_name", 120))
+  let metric_unit = opt_string(args, "metric_unit") |> option.unwrap("")
   use target_value <- result.try(req_int(args, "target_value"))
   use baseline_value <- result.try(req_int(args, "baseline_value"))
   let template_str = opt_string(args, "template") |> option.unwrap("custom")
@@ -432,30 +607,21 @@ fn run_loop_create(
     False ->
       Error(InvalidArgument("cadence_seconds must be between 0 and 86400"))
   })
-  let driver_raw =
-    opt_string(args, "sandbox_driver")
-    |> option.unwrap(ctx.default_sandbox_driver)
-  use driver <- result.try(
-    model.validate_sandbox_driver(driver_raw)
+  use merge_policy <- result.try(
+    opt_string(args, "merge_policy")
+    |> option.unwrap("auto")
+    |> model.merge_policy_from_string
     |> result.map_error(InvalidArgument),
   )
-  use l4es_target <- result.try(case opt_string(args, "l4es_target") {
-    None -> Ok(ctx.default_l4es_target)
-    Some(raw) ->
-      model.validate_l4es_target(raw)
-      |> result.map(Some)
-      |> result.map_error(InvalidArgument)
-  })
-  use probe_url <- result.try(case opt_string(args, "probe_url") {
-    None -> Ok(None)
-    Some(raw) ->
-      model.validate_probe_url(raw)
-      |> result.map(Some)
-      |> result.map_error(InvalidArgument)
-  })
+  let monoid_cfg =
+    model.MonoidChatConfig(
+      station: opt_string(args, "monoid_station"),
+      runtime: opt_string(args, "monoid_runtime"),
+      model: opt_string(args, "monoid_model"),
+      preset: opt_string(args, "monoid_preset"),
+    )
   let now = now_ms()
   let id = "loop_" <> random_hex(6)
-  let default_sbx = model.default_sandbox()
   let loop =
     Loop(
       id:,
@@ -466,6 +632,7 @@ fn run_loop_create(
       stage: Observing,
       paused_from: None,
       metric_name: string.trim(metric_name),
+      metric_unit: string.slice(string.trim(metric_unit), 0, 24),
       target_value:,
       baseline_value:,
       current_value: baseline_value,
@@ -476,8 +643,9 @@ fn run_loop_create(
       pending_merge_sha: None,
       post_merge_metric: None,
       cadence_ms: cadence_seconds * 1000,
-      probe_url:,
-      sandbox: model.SandboxConfig(..default_sbx, driver:, l4es_target:),
+      merge_policy:,
+      monoid: monoid_cfg,
+      monoid_chat: None,
       created_at_ms: now,
       updated_at_ms: now,
     )
@@ -610,19 +778,22 @@ fn run_signal_ingest(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  use source_raw <- result.try(req_string_bounded(args, "source", 32))
-  let source = string.lowercase(string.trim(source_raw))
+  let source =
+    opt_string(args, "source")
+    |> option.unwrap("agent")
+    |> string.lowercase
   use _ <- result.try(case source {
-    "probe" | "webhook" | "github" | "cli" | "mcp" | "custom" -> Ok(Nil)
+    "agent" | "webhook" | "github" | "cli" | "mcp" | "custom" -> Ok(Nil)
     other ->
       Error(InvalidArgument(
         "invalid signal source '"
         <> other
-        <> "'; expected probe|webhook|github|cli|mcp|custom",
+        <> "'; expected agent|webhook|github|cli|mcp|custom",
       ))
   })
   use summary <- result.try(req_string_bounded(args, "summary", 500))
   let metric_value = opt_int(args, "metric_value")
+  use metrics <- result.try(opt_int_dict(args, "metrics"))
   let severity =
     opt_string(args, "severity")
     |> option.unwrap("info")
@@ -639,7 +810,7 @@ fn run_signal_ingest(
     |> result.map_error(map_worker_error),
   )
   use #(saved_signal, updated_loop) <- result.try(
-    worker.ingest_signal(w, source, summary, metric_value, severity)
+    worker.ingest_signal(w, source, summary, metric_value, metrics, severity)
     |> result.map_error(map_worker_error),
   )
   Ok(OpResult(
@@ -689,6 +860,44 @@ fn run_suggestion_list(
   ))
 }
 
+fn run_suggestion_create(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use title <- result.try(req_string_bounded(args, "title", 200))
+  use rationale <- result.try(req_string_bounded(args, "rationale", 1000))
+  use expected_impact <- result.try(req_string_bounded(
+    args,
+    "expected_impact",
+    400,
+  ))
+  let confidence_pct = opt_int(args, "confidence_pct") |> option.unwrap(80)
+  use signal_ids <- result.try(opt_string_list(args, "signal_ids"))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
+  )
+  use #(loop, sug) <- result.try(
+    worker.create_suggestion(
+      w,
+      title,
+      rationale,
+      expected_impact,
+      confidence_pct,
+      signal_ids,
+    )
+    |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 201,
+    body: json.object([
+      #("loop", model.loop_to_json(loop)),
+      #("suggestion", model.suggestion_to_json(sug)),
+    ]),
+  ))
+}
+
 fn run_suggestion_select(
   ctx: Context,
   args: Dict(String, Dynamic),
@@ -699,12 +908,52 @@ fn run_suggestion_select(
     registry.worker_for(ctx.registry, loop_id)
     |> result.map_error(map_worker_error),
   )
-  use #(loop, sol) <- result.try(
+  use #(loop, sug) <- result.try(
     worker.select_suggestion(w, suggestion_id)
     |> result.map_error(map_worker_error),
   )
   Ok(OpResult(
     status: 200,
+    body: json.object([
+      #("loop", model.loop_to_json(loop)),
+      #("suggestion", model.suggestion_to_json(sug)),
+    ]),
+  ))
+}
+
+fn run_solution_create(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  let suggestion_id = opt_string(args, "suggestion_id")
+  use title <- result.try(req_string_bounded(args, "title", 200))
+  use summary <- result.try(req_string_bounded(args, "summary", 1000))
+  let tradeoffs = opt_string(args, "tradeoffs") |> option.unwrap("")
+  use files_scope <- result.try(opt_string_list(args, "files_scope"))
+  use verification_plan <- result.try(req_string_bounded(
+    args,
+    "verification_plan",
+    600,
+  ))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
+  )
+  use #(loop, sol) <- result.try(
+    worker.create_solution(
+      w,
+      suggestion_id,
+      title,
+      summary,
+      tradeoffs,
+      files_scope,
+      verification_plan,
+    )
+    |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 201,
     body: json.object([
       #("loop", model.loop_to_json(loop)),
       #("solution", model.solution_to_json(sol)),
@@ -772,13 +1021,40 @@ fn run_run_list(
   ))
 }
 
+fn run_report_pr(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use run_id <- result.try(req_string_bounded(args, "run_id", 96))
+  use pr_url <- result.try(req_string_bounded(args, "pr_url", 400))
+  let pr_number = opt_int(args, "pr_number")
+  let test_summary = opt_string(args, "test_summary") |> option.unwrap("")
+  let log_excerpt = opt_string(args, "log_excerpt") |> option.unwrap("")
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
+  )
+  use #(loop, run) <- result.try(
+    worker.report_pr(w, run_id, pr_url, pr_number, test_summary, log_excerpt)
+    |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("loop", model.loop_to_json(loop)),
+      #("run", model.build_run_to_json(run)),
+    ]),
+  ))
+}
+
 fn run_record_merge(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
-  use commit_sha <- result.try(req_string_bounded(args, "commit_sha", 64))
+  let commit_sha = opt_string(args, "commit_sha")
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
     |> result.map_error(map_worker_error),
@@ -809,6 +1085,31 @@ fn run_reflection_list(
     status: 200,
     body: json.object([
       #("reflections", json.array(items, model.reflection_to_json)),
+    ]),
+  ))
+}
+
+fn run_reflection_create(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use learning <- result.try(req_string_bounded(args, "learning", 1000))
+  use next_action <- result.try(req_string_bounded(args, "next_action", 500))
+  let metric_after = opt_int(args, "metric_after")
+  use w <- result.try(
+    registry.worker_for(ctx.registry, loop_id)
+    |> result.map_error(map_worker_error),
+  )
+  use #(loop, reflection) <- result.try(
+    worker.create_reflection(w, learning, next_action, metric_after)
+    |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 201,
+    body: json.object([
+      #("loop", model.loop_to_json(loop)),
+      #("reflection", model.reflection_to_json(reflection)),
     ]),
   ))
 }
@@ -1237,31 +1538,86 @@ fn opt_int(args: Dict(String, Dynamic), key: String) -> Option(Int) {
   }
 }
 
+fn opt_int_dict(
+  args: Dict(String, Dynamic),
+  key: String,
+) -> Result(Dict(String, Int), Failure) {
+  case dict.get(args, key) {
+    Error(_) -> Ok(dict.new())
+    Ok(d) ->
+      decode.run(d, decode.dict(decode.string, decode.int))
+      |> result.replace_error(InvalidArgument(
+        "field must be a map of string to integer: " <> key,
+      ))
+  }
+}
+
+fn opt_string_list(
+  args: Dict(String, Dynamic),
+  key: String,
+) -> Result(List(String), Failure) {
+  case dict.get(args, key) {
+    Error(_) -> Ok([])
+    Ok(d) ->
+      decode.run(d, decode.list(decode.string))
+      |> result.replace_error(InvalidArgument(
+        "field must be a list of strings: " <> key,
+      ))
+  }
+}
+
 fn param_type_schema(t: ParamType) -> Json {
   case t {
     Str -> json.object([#("type", json.string("string"))])
     IntType -> json.object([#("type", json.string("integer"))])
     BoolType -> json.object([#("type", json.string("boolean"))])
+    ObjType ->
+      json.object([
+        #("type", json.string("object")),
+        #(
+          "additionalProperties",
+          json.object([#("type", json.string("integer"))]),
+        ),
+      ])
+    StrListType ->
+      json.object([
+        #("type", json.string("array")),
+        #("items", json.object([#("type", json.string("string"))])),
+      ])
   }
 }
 
 fn params_object_schema(params: List(Param)) -> Json {
   let props =
     list.map(params, fn(p) {
-      #(
-        p.name,
-        json.object([
-          #(
-            "type",
-            json.string(case p.schema {
-              Str -> "string"
-              IntType -> "integer"
-              BoolType -> "boolean"
-            }),
-          ),
-          #("description", json.string(p.description)),
-        ]),
-      )
+      let base = [
+        #(
+          "type",
+          json.string(case p.schema {
+            Str -> "string"
+            IntType -> "integer"
+            BoolType -> "boolean"
+            ObjType -> "object"
+            StrListType -> "array"
+          }),
+        ),
+        #("description", json.string(p.description)),
+      ]
+      let fields = case p.schema {
+        ObjType ->
+          list.append(base, [
+            #(
+              "additionalProperties",
+              json.object([#("type", json.string("integer"))]),
+            ),
+          ])
+        StrListType ->
+          list.append(base, [
+            #("items", json.object([#("type", json.string("string"))])),
+          ])
+        _ -> base
+      }
+      #(p.name, json.object(fields))
     })
   let required =
     list.filter(params, fn(p) { p.required }) |> list.map(fn(p) { p.name })

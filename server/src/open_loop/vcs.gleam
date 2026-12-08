@@ -1,9 +1,7 @@
-//// VcsProvider port: pull request creation and human merge observation.
-////
-//// HARD SAFETY INVARIANT (STRUCTURAL):
-//// VcsProvider exposes ONLY `open_pr` and `get_pr_status`. There is NO merge
-//// operation anywhere in this module — Open Loop can never auto-merge a PR.
+//// VcsProvider port: pull request creation, status observation, and automated squash merge.
 
+import gleam/bit_array
+import gleam/crypto
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
@@ -35,11 +33,17 @@ pub type PrStatus {
   PrClosed
 }
 
+pub type MergeOutcome {
+  MergeSucceeded(commit_sha: String)
+  MergePending(reason: String)
+}
+
 pub type VcsProvider {
   VcsProvider(
     name: String,
     open_pr: fn(OpenPrSpec) -> Result(OpenedPr, String),
     get_pr_status: fn(String, Int) -> Result(PrStatus, String),
+    merge_pr: fn(String, Option(Int), String) -> Result(MergeOutcome, String),
   )
 }
 
@@ -51,9 +55,48 @@ fn strip_trailing_slash(url: String) -> String {
   }
 }
 
-/// Real GitHub REST API v3 provider (open PR + poll human merge status only).
+/// Real GitHub REST API v3 provider (open PR, poll status, and automated squash merge).
 pub fn github_provider(token: String, api_base: String) -> VcsProvider {
   let base = strip_trailing_slash(api_base)
+  let get_status = fn(repo: String, pr_number: Int) {
+    let url = base <> "/repos/" <> repo <> "/pulls/" <> int.to_string(pr_number)
+    use req0 <- result.try(
+      request.to(url) |> result.replace_error("invalid GitHub URL"),
+    )
+    let req =
+      req0
+      |> request.set_method(http.Get)
+      |> request.set_header("accept", "application/vnd.github+json")
+      |> request.set_header("authorization", "Bearer " <> token)
+      |> request.set_header("user-agent", "open-loop")
+    use resp <- result.try(
+      httpc.configure()
+      |> httpc.timeout(15_000)
+      |> httpc.dispatch(req)
+      |> result.map_error(fn(e) {
+        logging.log(
+          logging.Warning,
+          "github get_pr_status transport error: " <> string.inspect(e),
+        )
+        "GitHub API request failed"
+      }),
+    )
+    case resp.status == 200 {
+      False -> {
+        logging.log(
+          logging.Warning,
+          "github get_pr_status HTTP " <> int.to_string(resp.status),
+        )
+        Error(
+          "GitHub get_pr_status failed (HTTP "
+          <> int.to_string(resp.status)
+          <> ")",
+        )
+      }
+      True -> parse_github_pr_status(resp.body)
+    }
+  }
+
   VcsProvider(
     name: "github",
     open_pr: fn(spec) {
@@ -121,18 +164,37 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
         }
       }
     },
-    get_pr_status: fn(repo, pr_number) {
+    get_pr_status: get_status,
+    merge_pr: fn(repo, pr_number, commit_title) {
+      use pr_num <- result.try(case pr_number {
+        Some(n) -> Ok(n)
+        None -> Error("missing GitHub PR number for merge")
+      })
       let url =
-        base <> "/repos/" <> repo <> "/pulls/" <> int.to_string(pr_number)
+        base
+        <> "/repos/"
+        <> repo
+        <> "/pulls/"
+        <> int.to_string(pr_num)
+        <> "/merge"
       use req0 <- result.try(
         request.to(url) |> result.replace_error("invalid GitHub URL"),
       )
+      let payload =
+        json.to_string(
+          json.object([
+            #("merge_method", json.string("squash")),
+            #("commit_title", json.string(commit_title)),
+          ]),
+        )
       let req =
         req0
-        |> request.set_method(http.Get)
+        |> request.set_method(http.Put)
         |> request.set_header("accept", "application/vnd.github+json")
         |> request.set_header("authorization", "Bearer " <> token)
         |> request.set_header("user-agent", "open-loop")
+        |> request.set_header("content-type", "application/json")
+        |> request.set_body(payload)
       use resp <- result.try(
         httpc.configure()
         |> httpc.timeout(15_000)
@@ -140,24 +202,45 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
         |> result.map_error(fn(e) {
           logging.log(
             logging.Warning,
-            "github get_pr_status transport error: " <> string.inspect(e),
+            "github merge_pr transport error: " <> string.inspect(e),
           )
-          "GitHub API request failed"
+          "GitHub merge request failed"
         }),
       )
-      case resp.status == 200 {
-        False -> {
+      case resp.status {
+        200 -> {
+          let dec = {
+            use sha <- decode.field("sha", decode.string)
+            decode.success(sha)
+          }
+          use sha <- result.try(
+            json.parse(resp.body, dec)
+            |> result.map_error(fn(_) { "unexpected GitHub merge response" }),
+          )
+          Ok(MergeSucceeded(string.lowercase(sha)))
+        }
+        405 | 409 ->
+          case get_status(repo, pr_num) {
+            Ok(PrMerged(sha)) -> Ok(MergeSucceeded(string.lowercase(sha)))
+            _ ->
+              Ok(MergePending(
+                "GitHub PR #"
+                <> int.to_string(pr_num)
+                <> " checks or mergeability still pending",
+              ))
+          }
+        other -> {
           logging.log(
             logging.Warning,
-            "github get_pr_status HTTP " <> int.to_string(resp.status),
+            "github merge_pr HTTP "
+              <> int.to_string(other)
+              <> ": "
+              <> string.slice(resp.body, 0, 300),
           )
           Error(
-            "GitHub get_pr_status failed (HTTP "
-            <> int.to_string(resp.status)
-            <> ")",
+            "GitHub merge_pr rejected (HTTP " <> int.to_string(other) <> ")",
           )
         }
-        True -> parse_github_pr_status(resp.body)
       }
     },
   )
@@ -185,8 +268,8 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
   }
 }
 
-/// Explicit dry-run VCS provider used when OPEN_LOOP_GITHUB_TOKEN is unset.
-/// Emits a non-clickable `dry-run://` ref (never fabricates a real GitHub PR URL).
+/// Deterministic dry-run VCS provider used when OPEN_LOOP_GITHUB_TOKEN is unset.
+/// Emits `dry-run://` refs and supports fully autonomous auto-merge with a deterministic SHA.
 pub fn dry_run_vcs_provider() -> VcsProvider {
   VcsProvider(
     name: "dry_run",
@@ -198,5 +281,14 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
       ))
     },
     get_pr_status: fn(_repo, _pr_number) { Ok(PrOpen) },
+    merge_pr: fn(repo, _pr_number, commit_title) {
+      let digest =
+        crypto.hash(crypto.Sha256, <<{ repo <> ":" <> commit_title }:utf8>>)
+      let sha =
+        bit_array.base16_encode(digest)
+        |> string.lowercase
+        |> string.slice(0, 12)
+      Ok(MergeSucceeded(sha))
+    },
   )
 }
