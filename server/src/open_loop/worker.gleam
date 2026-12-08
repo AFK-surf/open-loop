@@ -82,6 +82,7 @@ type ActiveBuild {
     runner_pid: Pid,
     monitor: process.Monitor,
     provider: SandboxProvider,
+    pause_waiters: List(Subject(Result(Loop, WorkerError))),
   )
 }
 
@@ -123,11 +124,13 @@ type State {
 }
 
 /// Entrypoint for `factory_supervisor.worker_child(worker.start_supervised)`.
+/// Reconciles any `Building` state left on disk from a prior crash before accepting commands.
 pub fn start_supervised(
   arg: #(String, RuntimeDeps),
 ) -> Result(actor.Started(Worker), actor.StartError) {
   let #(loop_id, deps) = arg
-  actor.new_with_initialiser(1000, fn(self) {
+  actor.new_with_initialiser(2000, fn(self) {
+    reconcile_loop_if_building(loop_id, deps)
     let selector =
       process.new_selector()
       |> process.select(self)
@@ -139,6 +142,56 @@ pub fn start_supervised(
   })
   |> actor.on_message(handle)
   |> actor.start
+}
+
+fn reconcile_loop_if_building(loop_id: String, deps: RuntimeDeps) -> Nil {
+  case store.get_loop(deps.store, loop_id) {
+    Ok(Loop(stage: Building, ..) as loop) -> {
+      let now = now_ms()
+      case store.list_runs(deps.store, loop.id) {
+        Ok(runs) ->
+          runs
+          |> list.filter(fn(r) { r.status == "running" })
+          |> list.each(fn(r) {
+            let interrupted =
+              BuildRun(
+                ..r,
+                status: "interrupted",
+                test_summary: "interrupted by worker restart",
+                finished_at_ms: Some(now),
+              )
+            let _ = store.put_run(deps.store, interrupted)
+            case deps.resolve_sandbox(loop) {
+              Ok(provider) -> {
+                let handle = provider.handle_for_name(r.sandbox_name)
+                let _ =
+                  process.spawn_unlinked(fn() {
+                    let _ = provider.teardown(handle)
+                    Nil
+                  })
+                Nil
+              }
+              Error(_) -> Nil
+            }
+          })
+        Error(_) -> Nil
+      }
+      case
+        model.transition(
+          loop,
+          BuildFailed("interrupted by worker restart"),
+          now,
+        )
+      {
+        Ok(recovered) -> {
+          let _ = store.put_loop(deps.store, recovered)
+          Nil
+        }
+        Error(_) -> Nil
+      }
+    }
+    _ -> Nil
+  }
 }
 
 pub fn ingest_signal(
@@ -207,11 +260,24 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       )
       actor.continue(state)
     }
-    Pause(reply) -> {
-      let #(next_state, res) = do_pause(state)
-      process.send(reply, res)
-      actor.continue(next_state)
-    }
+    Pause(reply) ->
+      case state.active_build {
+        None -> {
+          process.send(
+            reply,
+            do_simple_transition(state, PauseRequested, "loop.paused"),
+          )
+          actor.continue(state)
+        }
+        Some(ab) -> {
+          // Cooperative cancellation: signal runner to terminate OS process and
+          // run sequential sandbox teardown before replying to Pause waiters.
+          send_cancel(ab.runner_pid)
+          let updated =
+            ActiveBuild(..ab, pause_waiters: [reply, ..ab.pause_waiters])
+          actor.continue(State(..state, active_build: Some(updated)))
+        }
+      }
     Resume(reply) -> {
       process.send(
         reply,
@@ -222,10 +288,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     Advance(reply) -> {
       let #(next_state, res) = do_advance(state)
       process.send(reply, res)
-      case res {
-        Ok(AdvanceOutcome(loop: Loop(stage: Converged, ..), ..)) -> actor.stop()
-        _ -> actor.continue(next_state)
-      }
+      actor.continue(next_state)
     }
     SelectSuggestion(suggestion_id, reply) -> {
       process.send(reply, do_select_suggestion(state, suggestion_id))
@@ -286,59 +349,6 @@ fn do_ingest_signal(
     ),
   )
   Ok(#(saved_sig, saved_loop))
-}
-
-fn do_pause(state: State) -> #(State, Result(Loop, WorkerError)) {
-  case state.active_build {
-    None -> #(state, do_simple_transition(state, PauseRequested, "loop.paused"))
-    Some(ab) -> {
-      process.demonitor_process(ab.monitor)
-      process.kill(ab.runner_pid)
-      let handle = ab.provider.handle_for_name(ab.run.sandbox_name)
-      let _ =
-        process.spawn_unlinked(fn() {
-          case ab.provider.teardown(handle) {
-            Ok(_) -> Nil
-            Error(err) ->
-              logging.log(
-                logging.Warning,
-                "pause sandbox teardown failed for "
-                  <> ab.run.sandbox_name
-                  <> ": "
-                  <> err,
-              )
-          }
-        })
-      let cleared = State(..state, active_build: None)
-      let now = now_ms()
-      let cancelled_run =
-        BuildRun(
-          ..ab.run,
-          status: "cancelled",
-          test_summary: "cancelled by pause",
-          finished_at_ms: Some(now),
-        )
-      let res = {
-        use _ <- result.try(
-          store.put_run(state.deps.store, cancelled_run)
-          |> result.map_error(map_store_err),
-        )
-        use loop <- result.try(load_loop(state))
-        use aborted <- result.try(
-          model.transition(loop, BuildFailed("cancelled by pause"), now)
-          |> result.map_error(WorkerConflict),
-        )
-        use paused <- result.try(
-          model.transition(aborted, PauseRequested, now)
-          |> result.map_error(WorkerConflict),
-        )
-        use saved <- result.try(save_loop(state, paused))
-        publish_loop(state, "loop.paused", saved, now)
-        Ok(saved)
-      }
-      #(cleared, res)
-    }
-  }
 }
 
 fn do_simple_transition(
@@ -683,9 +693,12 @@ fn do_approve_solution(
         Error(e) -> #(state, Error(e))
         Ok(#(saved_loop, saved_run, approved_sol, provider)) -> {
           let reply_to = state.self
+          let worker_pid = process.self()
           let deps = state.deps
           let runner_pid =
             process.spawn_unlinked(fn() {
+              // Monitor worker so worker shutdown/crash triggers cooperative cancel + sequential teardown.
+              let _ = process.monitor(worker_pid)
               let outcome =
                 run_build_job(
                   deps,
@@ -697,7 +710,14 @@ fn do_approve_solution(
               process.send(reply_to, BuildFinished(saved_run.id, outcome))
             })
           let monitor = process.monitor(runner_pid)
-          let ab = ActiveBuild(run: saved_run, runner_pid:, monitor:, provider:)
+          let ab =
+            ActiveBuild(
+              run: saved_run,
+              runner_pid:,
+              monitor:,
+              provider:,
+              pause_waiters: [],
+            )
           publish_loop(
             state,
             "run.started",
@@ -741,6 +761,10 @@ fn run_build_job(
       deps.build_command,
       is_live_vcs,
     ))
+    use _ <- result.try(case is_cancelled() {
+      True -> Error("cancelled")
+      False -> Ok(Nil)
+    })
     let pr_body =
       "## Open Loop Automated Proposal (Cycle "
       <> int.to_string(loop.cycle)
@@ -780,68 +804,127 @@ fn on_build_finished(
       process.demonitor_process(ab.monitor)
       let cleared = State(..state, active_build: None)
       let finished = now_ms()
-      case load_loop(state) {
-        Ok(Loop(stage: Building, ..) as fresh_loop) ->
+      case ab.pause_waiters, load_loop(state) {
+        [], Ok(Loop(stage: Building, ..) as fresh_loop) ->
           case outcome {
-            Ok(BuildCompletion(driver, test_summary, log_out, opened)) -> {
-              let run_status = case opened.dry_run {
-                True -> "dry_run_ready"
-                False -> "pr_opened"
-              }
-              let done_run =
-                BuildRun(
-                  ..ab.run,
-                  sandbox_driver: driver,
-                  pr_url: Some(opened.url),
-                  pr_number: opened.number,
-                  test_summary:,
-                  status: run_status,
-                  finished_at_ms: Some(finished),
-                  log_excerpt: string.slice(log_out, 0, 500),
-                )
-              case
-                store.put_run(state.deps.store, done_run),
-                model.transition(fresh_loop, PrOpened(opened.url), finished)
-              {
-                Ok(saved_run), Ok(awaiting_loop) -> {
-                  let with_num =
-                    Loop(..awaiting_loop, active_pr_number: opened.number)
-                  case save_loop(state, with_num) {
-                    Ok(_) ->
-                      events.publish(
-                        state.deps.hub,
-                        Event(
-                          kind: "run.opened",
-                          loop_id: state.loop_id,
-                          payload: model.build_run_to_json(saved_run),
-                          at_ms: finished,
-                        ),
-                      )
-                    Error(err) ->
-                      logging.log(
-                        logging.Error,
-                        "failed to save AwaitingPrReview loop: "
-                          <> string.inspect(err),
-                      )
-                  }
-                }
-                err_run, err_tr ->
-                  logging.log(
-                    logging.Error,
-                    "failed to finalize build run: "
-                      <> string.inspect(#(err_run, err_tr)),
-                  )
-              }
+            Ok(comp) -> {
+              let _ =
+                finalize_opened_pr(state, fresh_loop, ab.run, comp, finished)
+              Nil
             }
             Error(reason) ->
               record_build_failure(state, fresh_loop, ab.run, reason, finished)
           }
-        _ -> Nil
+        waiters, Ok(Loop(stage: Building, ..) as fresh_loop) -> {
+          let pause_res = case outcome {
+            // If open_pr already completed before cancel took effect, keep tracking the PR
+            // and pause from AwaitingPrReview so the PR is never orphaned.
+            Ok(comp) -> {
+              use awaiting <- result.try(finalize_opened_pr(
+                state,
+                fresh_loop,
+                ab.run,
+                comp,
+                finished,
+              ))
+              use paused <- result.try(
+                model.transition(awaiting, PauseRequested, finished)
+                |> result.map_error(WorkerConflict),
+              )
+              use saved <- result.try(save_loop(state, paused))
+              publish_loop(state, "loop.paused", saved, finished)
+              Ok(saved)
+            }
+            Error(_) -> {
+              let cancelled_run =
+                BuildRun(
+                  ..ab.run,
+                  status: "cancelled",
+                  test_summary: "cancelled by pause",
+                  finished_at_ms: Some(finished),
+                )
+              use _ <- result.try(
+                store.put_run(state.deps.store, cancelled_run)
+                |> result.map_error(map_store_err),
+              )
+              use aborted <- result.try(
+                model.transition(
+                  fresh_loop,
+                  BuildFailed("cancelled by pause"),
+                  finished,
+                )
+                |> result.map_error(WorkerConflict),
+              )
+              use paused <- result.try(
+                model.transition(aborted, PauseRequested, finished)
+                |> result.map_error(WorkerConflict),
+              )
+              use saved <- result.try(save_loop(state, paused))
+              publish_loop(state, "loop.paused", saved, finished)
+              Ok(saved)
+            }
+          }
+          list.each(waiters, fn(w) { process.send(w, pause_res) })
+        }
+        waiters, other -> {
+          let err = case other {
+            Error(e) -> Error(e)
+            Ok(l) ->
+              Error(WorkerConflict(
+                "loop left Building unexpectedly: "
+                <> model.stage_to_string(l.stage),
+              ))
+          }
+          list.each(waiters, fn(w) { process.send(w, err) })
+        }
       }
       cleared
     }
     _ -> state
   }
+}
+
+fn finalize_opened_pr(
+  state: State,
+  fresh_loop: Loop,
+  run: BuildRun,
+  comp: BuildCompletion,
+  finished: Int,
+) -> Result(Loop, WorkerError) {
+  let run_status = case comp.opened.dry_run {
+    True -> "dry_run_ready"
+    False -> "pr_opened"
+  }
+  let done_run =
+    BuildRun(
+      ..run,
+      sandbox_driver: comp.driver,
+      pr_url: Some(comp.opened.url),
+      pr_number: comp.opened.number,
+      test_summary: comp.test_summary,
+      status: run_status,
+      finished_at_ms: Some(finished),
+      log_excerpt: string.slice(comp.log_out, 0, 500),
+    )
+  use saved_run <- result.try(
+    store.put_run(state.deps.store, done_run) |> result.map_error(map_store_err),
+  )
+  use awaiting_loop <- result.try(
+    model.transition(fresh_loop, PrOpened(comp.opened.url), finished)
+    |> result.map_error(WorkerConflict),
+  )
+  let with_num = Loop(..awaiting_loop, active_pr_number: comp.opened.number)
+  use saved_loop <- result.try(save_loop(state, with_num))
+  events.publish(
+    state.deps.hub,
+    Event(
+      kind: "run.opened",
+      loop_id: state.loop_id,
+      payload: model.build_run_to_json(saved_run),
+      at_ms: finished,
+    ),
+  )
+  Ok(saved_loop)
 }
 
 fn on_runner_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
@@ -859,7 +942,7 @@ fn on_runner_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
             })
           let finished = now_ms()
           case load_loop(state) {
-            Ok(Loop(stage: Building, ..) as fresh_loop) ->
+            Ok(Loop(stage: Building, ..) as fresh_loop) -> {
               record_build_failure(
                 state,
                 fresh_loop,
@@ -867,7 +950,23 @@ fn on_runner_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
                 "build runner crashed: " <> string.inspect(other),
                 finished,
               )
-            _ -> Nil
+              list.each(ab.pause_waiters, fn(w) {
+                process.send(
+                  w,
+                  Error(WorkerInternal(
+                    "build runner crashed during pause: "
+                    <> string.inspect(other),
+                  )),
+                )
+              })
+            }
+            _ ->
+              list.each(ab.pause_waiters, fn(w) {
+                process.send(
+                  w,
+                  Error(WorkerInternal("build runner exited abnormally")),
+                )
+              })
           }
           cleared
         }
@@ -1212,3 +1311,9 @@ fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
+
+@external(erlang, "open_loop_exec_ffi", "send_cancel")
+fn send_cancel(pid: Pid) -> Nil
+
+@external(erlang, "open_loop_exec_ffi", "is_cancelled")
+fn is_cancelled() -> Bool

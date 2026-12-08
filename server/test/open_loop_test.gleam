@@ -313,7 +313,7 @@ pub fn l4es_sandbox_front_door_quoting_retry_and_teardown_test() {
     <> "case \"$*\" in\n"
     <> "  *\"_.demo@l4es.example.com create \"*) exit 0 ;;\n"
     <> "  *\"_.demo@l4es.example.com rm \"*) exit 0 ;;\n"
-    <> "  *)\n"
+    <> "  *\" true\")\n"
     <> "    if [ ! -f '"
     <> flag_file
     <> "' ]; then\n"
@@ -322,6 +322,9 @@ pub fn l4es_sandbox_front_door_quoting_retry_and_teardown_test() {
     <> "'\n"
     <> "      exit 255\n"
     <> "    fi\n"
+    <> "    exit 0\n"
+    <> "    ;;\n"
+    <> "  *)\n"
     <> "    echo 'sandbox-ok'\n"
     <> "    exit 0\n"
     <> "    ;;\n"
@@ -421,14 +424,10 @@ pub fn startup_reconciliation_and_pause_cancels_active_build_test() {
       ),
     )
 
-  // Starting registry runs startup reconciliation -> recovers loop & marks run interrupted
+  // Starting registry runs async startup reconciliation -> wait briefly and verify recovery
   let #(st, _deps, ctx) =
-    start_test_runtime(
-      tmp_dir,
-      Some("/bin/sleep 5"),
-      vcs.dry_run_vcs_provider(),
-    )
-  let assert Ok(recovered) = store.get_loop(st, "loop_stuck")
+    start_test_runtime(tmp_dir, Some("sleep 5"), vcs.dry_run_vcs_provider())
+  let recovered = wait_for_stage(st, "loop_stuck", Observing, 40)
   assert recovered.stage == Observing
   let assert Ok([reconciled_run]) = store.list_runs(st, "loop_stuck")
   assert reconciled_run.status == "interrupted"

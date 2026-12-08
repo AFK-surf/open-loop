@@ -169,12 +169,58 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
       }
       let args = l4es_ssh_args(cfg, front_door, create_cmd)
       case run_exec(cfg.ssh_executable, args, "", [], 60_000) {
-        Ok(ExecResult(0, _)) ->
-          Ok(SandboxHandle(
-            driver: "l4es",
-            name: spec.sandbox_name,
-            endpoint: l4es_sandbox_dest(cfg.target_template, spec.sandbox_name),
-          ))
+        Ok(ExecResult(0, _)) -> {
+          let handle =
+            SandboxHandle(
+              driver: "l4es",
+              name: spec.sandbox_name,
+              endpoint: l4es_sandbox_dest(
+                cfg.target_template,
+                spec.sandbox_name,
+              ),
+            )
+          // Wait for cold-booted microVM sshd using an idempotent `true` probe so
+          // real (non-idempotent) build commands are never retried on exit 255.
+          let ready_args = l4es_ssh_args(cfg, handle.endpoint, ["true"])
+          case
+            exec_with_cold_boot_retry(
+              cfg.ssh_executable,
+              ready_args,
+              15_000,
+              int.max(cfg.cold_boot_retries, 0),
+              int.max(cfg.cold_boot_retry_delay_ms, 0),
+            )
+          {
+            Ok(ExecResult(0, _)) -> Ok(handle)
+            Ok(ExecResult(code, out)) -> {
+              let _ =
+                run_exec(
+                  cfg.ssh_executable,
+                  l4es_ssh_args(cfg, front_door, ["rm", handle.name, "--force"]),
+                  "",
+                  [],
+                  30_000,
+                )
+              Error(
+                "l4es readiness probe failed (exit "
+                <> int.to_string(code)
+                <> "): "
+                <> truncate(out, 240),
+              )
+            }
+            Error(reason) -> {
+              let _ =
+                run_exec(
+                  cfg.ssh_executable,
+                  l4es_ssh_args(cfg, front_door, ["rm", handle.name, "--force"]),
+                  "",
+                  [],
+                  30_000,
+                )
+              Error("l4es readiness probe error: " <> reason)
+            }
+          }
+        }
         Ok(ExecResult(code, out)) ->
           Error(
             "l4es create failed (exit "
@@ -188,13 +234,7 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
     exec: fn(handle, remote_argv, env, timeout_ms) {
       let safe_remote = build_remote_command(remote_argv, env)
       let args = l4es_ssh_args(cfg, handle.endpoint, safe_remote)
-      exec_with_cold_boot_retry(
-        cfg.ssh_executable,
-        args,
-        timeout_ms,
-        int.max(cfg.cold_boot_retries, 0),
-        int.max(cfg.cold_boot_retry_delay_ms, 0),
-      )
+      run_exec(cfg.ssh_executable, args, "", [], timeout_ms)
     },
     teardown: fn(handle) {
       let args = l4es_ssh_args(cfg, front_door, ["rm", handle.name, "--force"])
@@ -293,7 +333,8 @@ pub fn execute_build(
   ]
   case build_command, is_live_vcs {
     Some(cmd), _ -> {
-      let argv = parse_command_argv(cmd)
+      // Operator-configured build command; all untrusted loop fields are passed via OPEN_LOOP_* env vars.
+      let argv = ["/bin/sh", "-c", cmd]
       use res <- result.try(provider.exec(handle, argv, env, 300_000))
       case res.exit_code == 0 {
         True ->
@@ -366,13 +407,6 @@ pub fn execute_build(
         }
       }
   }
-}
-
-fn parse_command_argv(cmd: String) -> List(String) {
-  cmd
-  |> string.trim
-  |> string.split(" ")
-  |> list.filter(fn(part) { part != "" })
 }
 
 fn run_exec(

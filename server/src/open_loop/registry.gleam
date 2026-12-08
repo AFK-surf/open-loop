@@ -63,7 +63,8 @@ fn start_with_name(
 ) -> Result(actor.Started(Registry), actor.StartError) {
   let builder =
     actor.new_with_initialiser(5000, fn(self) {
-      reconcile_interrupted_builds(deps)
+      let _ =
+        process.spawn_unlinked(fn() { reconcile_interrupted_builds(deps) })
       let selector =
         process.new_selector()
         |> process.select(self)
@@ -218,7 +219,17 @@ pub fn reconcile_interrupted_builds(deps: RuntimeDeps) -> Nil {
                       test_summary: "interrupted by server restart",
                       finished_at_ms: Some(now),
                     )
-                  let _ = store.put_run(deps.store, interrupted)
+                  case store.put_run(deps.store, interrupted) {
+                    Ok(_) -> Nil
+                    Error(err) ->
+                      logging.log(
+                        logging.Warning,
+                        "reconcile put_run failed for "
+                          <> r.id
+                          <> ": "
+                          <> string.inspect(err),
+                      )
+                  }
                   case deps.resolve_sandbox(loop) {
                     Ok(provider) -> {
                       let handle = provider.handle_for_name(r.sandbox_name)
@@ -241,13 +252,22 @@ pub fn reconcile_interrupted_builds(deps: RuntimeDeps) -> Nil {
                 now,
               )
             {
-              Ok(recovered) -> {
-                let _ = store.put_loop(deps.store, recovered)
-                logging.log(
-                  logging.Info,
-                  "reconciled interrupted Building loop " <> loop.id,
-                )
-              }
+              Ok(recovered) ->
+                case store.put_loop(deps.store, recovered) {
+                  Ok(_) ->
+                    logging.log(
+                      logging.Info,
+                      "reconciled interrupted Building loop " <> loop.id,
+                    )
+                  Error(err) ->
+                    logging.log(
+                      logging.Warning,
+                      "reconcile put_loop failed for "
+                        <> loop.id
+                        <> ": "
+                        <> string.inspect(err),
+                    )
+                }
               Error(_) -> Nil
             }
           }

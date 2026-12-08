@@ -30,8 +30,8 @@ Suggestions ──► Solutions (tradeoffs + file scope + verification plan)
 2. **Minimal Port Boundaries**
    - `server/src/open_loop/sandbox.gleam` + `open_loop_exec_ffi.erl`:
      - `SandboxProvider` (`provision`, `exec`, `teardown`, `handle_for_name`) + `with_sandbox` guaranteed-teardown combinator.
-     - **L4ES driver**: `{name}.<workspace>@<host>` SSH front-door (`create <name> --size <size>`, cold-boot SSH exit-255 retry, POSIX-quoted remote args, `StrictHostKeyChecking=yes` when `known_hosts` is configured, guaranteed `rm <name> --force`).
-     - **Local driver**: isolated per-run workspace directory (`cwd` pinned to sandbox dir, server secrets scrubbed from child env).
+     - **L4ES driver**: `{name}.<workspace>@<host>` SSH front-door (`create <name> --size <size>`, idempotent cold-boot `true` readiness probe with exit-255 retry, POSIX-quoted remote command execution without retrying non-idempotent build commands, `StrictHostKeyChecking=yes` when `known_hosts` is configured, guaranteed `rm <name> --force`). In Phase 1, L4ES supports dry-run probing and commands preinstalled in the microVM image; automatic build-script upload and short-lived git credential forwarding into L4ES microVMs is a planned follow-up.
+     - **Local driver**: isolated per-run workspace directory (`cwd` pinned to sandbox dir, Open Loop secrets scrubbed from child env). Live GitHub PR mode runs `OPEN_LOOP_BUILD_COMMAND` (receiving `OPEN_LOOP_REPO`, `OPEN_LOOP_BASE_BRANCH`, `OPEN_LOOP_BRANCH`, `OPEN_LOOP_CODING_AGENT`, `OPEN_LOOP_SOLUTION_TITLE`, `OPEN_LOOP_VERIFICATION_PLAN`) and opens a real GitHub PR via `VcsProvider`.
      - `exec_argv/5` uses direct `execve` (`open_port({spawn_executable, ...})`), resolves non-slash binaries strictly via `PATH`, caps output at 1 MiB, and escalates timeout kills `SIGTERM -> SIGKILL`.
      - Live GitHub PR builds require `OPEN_LOOP_BUILD_COMMAND` (coding-agent script receiving `OPEN_LOOP_*` env vars); without `OPEN_LOOP_GITHUB_TOKEN`, builds run in explicit `dry-run://` mode (never fabricating clickable GitHub URLs).
    - `server/src/open_loop/llm.gleam`:
@@ -46,17 +46,16 @@ Suggestions ──► Solutions (tradeoffs + file scope + verification plan)
 3. **Single-Root OTP `RestForOne` Supervision Tree (`server/src/open_loop.gleam`)**
    - `store` (serialized atomic fsync file store, named `process.Name`)
    - `events` (monitored SSE pub/sub hub, named `process.Name`)
+   - `registry` (triggers async startup reconciliation of any `Building` loops interrupted by crash/restart, spawns workers only for existing loops, evicts on `ProcessDown`)
    - `factory_supervisor` (`Temporary` per-loop `worker` children, named `process.Name`)
-   - `registry` (reconciles any `Building` loops interrupted by crash/restart on init, spawns workers only for existing loops, evicts on `ProcessDown`)
    - `mist` (HTTP/SSE server)
-   - Because `factory_supervisor` sits ahead of `registry` in `RestForOne`, any restart of `store` synchronously terminates all old workers before a new `registry` starts — eliminating dual-writer races and stale PIDs.
+   - Placing `registry` ahead of `factory_supervisor` in `RestForOne` guarantees that even a standalone `registry` restart terminates all old workers synchronously before restarting `registry` — eliminating dual-writer races. In addition, each worker self-heals `Building` on start if a prior worker crashed.
 
-4. **Async Build Ownership (`server/src/open_loop/worker.gleam`)**
+4. **Async Cooperative-Cancel Build Ownership (`server/src/open_loop/worker.gleam`)**
    - Each active loop is owned by one single-writer `worker` actor.
-   - `solution.approve` transitions `Planning -> Building`, persists a `running` `BuildRun`, spawns a monitored unlinked build runner, and returns `202 Accepted` immediately.
-   - `loop.pause` during `Building` immediately kills the runner process, triggers best-effort sandbox teardown, marks the run `cancelled`, and pauses cleanly.
+   - `solution.approve` transitions `Planning -> Building`, persists a `running` `BuildRun`, spawns a worker-monitored build runner, and returns `202 Accepted` immediately.
+   - `loop.pause` during `Building` sends a cooperative `open_loop_cancel` signal to the runner; `open_loop_exec_ffi` immediately terminates the OS child process (`SIGTERM -> 200ms -> SIGKILL`), skips `open_pr`, runs `provider.teardown` sequentially via `with_sandbox`, and only then replies to `Pause` (if `open_pr` had already completed before cancel took effect, the opened PR is tracked and paused in `AwaitingPrReview` so no PR is ever orphaned).
    - On `BuildFinished`, the worker re-reads fresh state from `store` before persisting `AwaitingPrReview` or `BuildFailed`.
-   - When a loop reaches `Converged`, its worker stops cleanly so idle converged loops consume zero processes.
 
 5. **Agent-First Single Source of Truth (`server/src/open_loop/ops.gleam`) & Unified HTTP Security (`http.gleam`)**
    - Every user-facing capability (17 ops) is declared once in `ops.all()` and mechanically projected to REST `/api/v1/*`, OpenAPI 3.1 `/openapi.json`, and Streamable HTTP MCP `/mcp` (3-way parity enforced by automated tests).

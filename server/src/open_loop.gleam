@@ -173,15 +173,16 @@ fn start_server() -> Nil {
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
   // Single-root OTP RestForOne supervision tree:
-  //   store -> events -> worker_factory_supervisor -> registry -> mist
-  // A restart in store shuts down all workers synchronously before restarting registry,
-  // eliminating dual-writer races and stale PIDs.
+  //   store -> events -> registry -> worker_factory_supervisor -> mist
+  // Placing registry ahead of worker_factory_supervisor guarantees that even a
+  // standalone registry crash terminates all old workers before restarting registry,
+  // eliminating dual-writer races.
   case
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(data_dir, store_name))
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
+    |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))
     |> supervisor.add(
       mist.new(http.serve(_, ctx, secret_key_base))
       |> mist.bind(bind)
