@@ -1,7 +1,7 @@
-// Open Loop UI component library: neutral monochrome palette, Inter typography
-// locked to 3 Linear-proportioned desktop sizes (12 / 14 / 16) and mobile-native
-// 3-size HIG scale (13 / 16 / 20) with 400/500 weights only, strict spacing scale
-// (0, 2, 4, 8, 10, 12, 16, 20), 0.5px borders, Shadow::Xs, and zero decorative clutter.
+// Open Loop UI component library: Linear-proportioned monochrome palette, Inter typography
+// locked to 3 desktop sizes (12 / 14 / 16) and mobile-native 3-size HIG scale (13 / 16 / 20)
+// with 400/500 weights only, strict spacing scale (0, 2, 4, 8, 10, 12, 16, 20), 0.5px borders,
+// Shadow::Xs elevation, crisp vector stage rings, smooth polyline chart, and timeline spine.
 
 import "headless"
 import "lg"
@@ -41,12 +41,12 @@ pub let r_xl : Double = 12.0
 pub let r_mobile_group : Double = 16.0
 pub let border_w : Double = 0.5
 
-pub let sidebar_w : Double = 248.0
+pub let sidebar_w : Double = 256.0
 pub let inspector_w : Double = 240.0
 pub let header_h : Double = 44.0
 pub let canvas_max_w : Double = 720.0
 
-// ── Semantic Palette (monochrome neutral + restrained link accent) ──
+// ── Semantic Palette (Linear-inspired cool neutral monochrome + restrained semantic green/red) ──
 pub struct Palette {
   pub dark : Bool
   pub bg_primary : Int64
@@ -58,6 +58,7 @@ pub struct Palette {
   pub border_primary : Int64
   pub border_strong : Int64
   pub border_secondary : Int64
+  pub spine_line : Int64
   pub text_primary : Int64
   pub text_secondary : Int64
   pub text_tertiary : Int64
@@ -72,7 +73,10 @@ pub struct Palette {
   pub error : Int64
   pub error_bg : Int64
   pub error_border : Int64
-  pub bar_muted : Int64
+  pub chart_line : Int64
+  pub chart_grid : Int64
+  pub chart_dot_muted : Int64
+  pub chart_dot_ring : Int64
   pub shadow_xs : (Double, Double, Int64)
   pub shadow_sm : (Double, Double, Int64)
 }
@@ -81,21 +85,22 @@ pub fn palette_light() -> Palette {
   Palette::{
     dark: false,
     bg_primary: 0xFFFFFFFFL,
-    bg_secondary: 0xFAFAFAFFL,
+    bg_secondary: 0xF8F9FAFFL,
     bg_mobile_grouped: 0xF2F2F7FFL,
-    bg_tertiary: 0xF5F5F5FFL,
-    bg_active: 0xEFEFEFFFL,
-    bg_hover: 0xF5F5F5FFL,
-    border_primary: 0xDFE0E2FFL,
-    border_strong: 0xB6B8BBFFL,
-    border_secondary: 0xEFEFEFFFL,
-    text_primary: 0x1A1B1EFFL,
-    text_secondary: 0x4A4C50FFL,
-    text_tertiary: 0x5B5E63FFL,
-    text_quaternary: 0x676A70FFL,
-    cta_bg: 0x1A1B1EFFL,
-    cta_hover: 0x2E3036FFL,
-    cta_border: 0x1A1B1EFFL,
+    bg_tertiary: 0xF1F2F4FFL,
+    bg_active: 0xEAEBEDFFL,
+    bg_hover: 0xF2F3F5FFL,
+    border_primary: 0xDFE1E5FFL,
+    border_strong: 0xB8BCC4FFL,
+    border_secondary: 0xECEEF1FFL,
+    spine_line: 0xCFD3DCFFL,
+    text_primary: 0x18191BFFL,
+    text_secondary: 0x45474DFFL,
+    text_tertiary: 0x5E6169FFL,
+    text_quaternary: 0x767A84FFL,
+    cta_bg: 0x18191BFFL,
+    cta_hover: 0x2C2E33FFL,
+    cta_border: 0x18191BFFL,
     on_cta: 0xFFFFFFFFL,
     brand_link: 0x1040F2FFL,
     brand_soft: 0xEEF4FFFFL,
@@ -103,39 +108,46 @@ pub fn palette_light() -> Palette {
     error: 0xD92D20FFL,
     error_bg: 0xFEF3F2FFL,
     error_border: 0xFECDCAFFL,
-    bar_muted: 0xDFE0E2FFL,
+    chart_line: 0x18191BFFL,
+    chart_grid: 0xECEEF1FFL,
+    chart_dot_muted: 0xC4C8D0FFL,
+    chart_dot_ring: 0xFFFFFFFFL,
     shadow_xs: (1.0, 1.0, 0x1018280DL),
-    shadow_sm: (1.5, 1.0, 0x10182814L),
+    shadow_sm: (1.5, 1.0, 0x10182812L),
   }
 }
 
 pub fn palette_dark() -> Palette {
   Palette::{
     dark: true,
-    bg_primary: 0x18191BFFL,
-    bg_secondary: 0x0F0F10FFL,
+    bg_primary: 0x16171AFFL,
+    bg_secondary: 0x0F1012FFL,
     bg_mobile_grouped: 0x0A0A0CFFL,
-    bg_tertiary: 0x1F2023FFL,
-    bg_active: 0x27282BFFL,
-    bg_hover: 0x222326FFL,
-    border_primary: 0x343538FFL,
-    border_strong: 0x54565AFFL,
-    border_secondary: 0x27282BFFL,
-    text_primary: 0xF6F6F6FFL,
-    text_secondary: 0xD1D1D1FFL,
-    text_tertiary: 0xA4A5A9FFL,
-    text_quaternary: 0x8C8F96FFL,
-    cta_bg: 0xF6F6F6FFL,
-    cta_hover: 0xE2E2E4FFL,
-    cta_border: 0xF6F6F6FFL,
-    on_cta: 0x111213FFL,
-    brand_link: 0x619EFFFFL,
-    brand_soft: 0x1F235BFFL,
+    bg_tertiary: 0x1E2024FFL,
+    bg_active: 0x26282EFFL,
+    bg_hover: 0x1F2126FFL,
+    border_primary: 0x2E3036FFL,
+    border_strong: 0x484B55FFL,
+    border_secondary: 0x23252AFFL,
+    spine_line: 0x383B45FFL,
+    text_primary: 0xF4F5F7FFL,
+    text_secondary: 0xC9CCD4FFL,
+    text_tertiary: 0x9A9EA8FFL,
+    text_quaternary: 0x7E828DFFL,
+    cta_bg: 0xF4F5F7FFL,
+    cta_hover: 0xDFDFE4FFL,
+    cta_border: 0xF4F5F7FFL,
+    on_cta: 0x101113FFL,
+    brand_link: 0x6B9FFFFFL,
+    brand_soft: 0x1E2547FFL,
     success: 0x47CD89FFL,
     error: 0xF97066FFL,
-    error_bg: 0x2B1413FFL,
+    error_bg: 0x2A1414FFL,
     error_border: 0x7A271AFFL,
-    bar_muted: 0x343538FFL,
+    chart_line: 0xE6E8EEFFL,
+    chart_grid: 0x23252AFFL,
+    chart_dot_muted: 0x484B55FFL,
+    chart_dot_ring: 0x16171AFFL,
     shadow_xs: (1.0, 1.0, 0x00000052L),
     shadow_sm: (2.0, 1.0, 0x00000066L),
   }
@@ -161,7 +173,7 @@ pub fn Words(
   shrinks~ : Bool = false,
 ) -> view::View {
   let w = if weight >= 500 { 500 } else { 400 }
-  let track = if size >= tm_title { -0.02 } else if size >= t_title { -0.01 } else { 0.0 }
+  let track = if size >= tm_title { -0.02 } else if size >= t_title { -0.015 } else { 0.0 }
   parent.box(fn(v : view::View) -> Unit {
     let look = view::WordsLook::of(
       size,
@@ -180,6 +192,88 @@ pub fn Words(
 
 pub fn SectionLabel(parent : view::View, app~ : App, text~ : String, size~ : Double = t_sm) -> Unit {
   let _ = Words(parent, text=fn() { text }, size=size, weight=500, ink=fn() { pal(app).text_quaternary })
+}
+
+// ── Minimal Geometric Open Loop Brand Mark (18x18 monochrome vector arc) ──
+pub fn DsBrandMark(parent : view::View, app : App) -> Unit {
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    let _ = v
+    .width(view::Live::Is(Some(18.0)))
+    .height(view::Live::Is(Some(18.0)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(5.0))
+    .ground(view::Live::By(fn() { pal(app).cta_bg }))
+    .lines(view::Live::By(fn() {
+      let c = pal(app).on_cta
+      [paint::line(paint::arc(9.0, 9.0, 4.4, from=-2.15, sweep=4.85), width=1.6, color=c)]
+    }))
+    .rects(view::Live::By(fn() {
+      let c = pal(app).on_cta
+      [paint::rect(11.3, 4.1, 2.4, 2.4, color=c, corners=(1.2, 1.2, 1.2, 1.2))]
+    }))
+  })
+}
+
+// ── Linear-Style 14px Vector Stage Progress Ring (zero colored dot slop) ──
+pub fn DsStageGlyph(
+  parent : view::View,
+  app : App,
+  stage~ : () -> loop_core::LoopStage,
+  size~ : Double = 14.0,
+) -> Unit {
+  let cx = size * 0.5
+  let cy = size * 0.5
+  let r = size * 0.36
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    let _ = v
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .lines(view::Live::By(fn() {
+      let p = pal(app)
+      let st = stage()
+      let out : Array[paint::Line] = []
+      let track_c = match st {
+        loop_core::LoopStage::Converged => p.success
+        loop_core::LoopStage::Exhausted => p.error
+        _ => p.border_strong
+      }
+      out.push(paint::line(paint::arc(cx, cy, r, from=-1.5707963, sweep=6.2831853), width=1.2, color=track_c))
+      match st {
+        loop_core::LoopStage::Observing =>
+        out.push(paint::line(paint::arc(cx, cy, r, from=-1.5707963, sweep=1.25), width=1.6, color=p.text_secondary))
+        loop_core::LoopStage::Suggesting =>
+        out.push(paint::line(paint::arc(cx, cy, r, from=-1.5707963, sweep=2.2), width=1.6, color=p.text_secondary))
+        loop_core::LoopStage::Planning =>
+        out.push(paint::line(paint::arc(cx, cy, r, from=-1.5707963, sweep=3.14159), width=1.6, color=p.text_primary))
+        loop_core::LoopStage::Building =>
+        out.push(paint::line(paint::arc(cx, cy, r, from=-1.5707963, sweep=4.2), width=1.6, color=p.text_primary))
+        loop_core::LoopStage::AwaitingPrReview =>
+        out.push(paint::line(paint::arc(cx, cy, r, from=-1.5707963, sweep=4.85), width=1.6, color=p.text_primary))
+        loop_core::LoopStage::Reflecting =>
+        out.push(paint::line(paint::arc(cx, cy, r, from=-1.5707963, sweep=5.55), width=1.6, color=p.success))
+        loop_core::LoopStage::Converged =>
+        out.push(paint::line([(cx - 2.3, cy + 0.1), (cx - 0.6, cy + 1.8), (cx + 2.5, cy - 1.7)], width=1.4, color=p.success))
+        loop_core::LoopStage::Paused => {
+          out.push(paint::line([(cx - 1.6, cy - 2.0), (cx - 1.6, cy + 2.0)], width=1.25, color=p.text_tertiary))
+          out.push(paint::line([(cx + 1.6, cy - 2.0), (cx + 1.6, cy + 2.0)], width=1.25, color=p.text_tertiary))
+        }
+        loop_core::LoopStage::Exhausted => {
+          out.push(paint::line([(cx - 1.8, cy - 1.8), (cx + 1.8, cy + 1.8)], width=1.25, color=p.error))
+          out.push(paint::line([(cx + 1.8, cy - 1.8), (cx - 1.8, cy + 1.8)], width=1.25, color=p.error))
+        }
+      }
+      out
+    }))
+    .rects(view::Live::By(fn() {
+      let p = pal(app)
+      match stage() {
+        loop_core::LoopStage::AwaitingPrReview =>
+        [paint::rect(cx - 1.5, cy - 1.5, 3.0, 3.0, color=p.text_primary, corners=(1.5, 1.5, 1.5, 1.5))]
+        _ => []
+      }
+    }))
+  })
 }
 
 // ── Structural 0.5px Hairline Dividers ──
@@ -248,7 +342,7 @@ pub fn DsButton(
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .shrink(view::Live::Is(0.0))
       .radius(view::Live::Is(rad))
-      .alpha(view::Live::By(fn() { if disabled() { 0.45 } else { 1.0 } }))
+      .alpha(view::Live::By(fn() { if disabled() { 0.42 } else { 1.0 } }))
       if full_width {
         let _ = v.grow(view::Live::Is(1.0)).center()
       }
@@ -309,8 +403,8 @@ pub fn DsIconButton(
   app~ : App,
   label~ : String,
   icon~ : lg::IconKind,
-  size~ : Double = 32.0,
-  icon_size~ : Double = 15.0,
+  size~ : Double = 28.0,
+  icon_size~ : Double = 14.0,
   on_press~ : () -> Unit,
 ) -> view::View {
   headless::button(
@@ -333,6 +427,75 @@ pub fn DsIconButton(
         let p = pal(app)
         if v.pointed() { p.text_primary } else { p.text_tertiary }
       } />
+    },
+  )
+}
+
+// ── Quiet Branch / Code Chip (replaces noisy badges) ──
+pub fn DsCodeChip(parent : view::View, app : App, text : String, size~ : Double = t_sm) -> Unit {
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    let _ = v
+    .row(view::Live::Is(true))
+    .padding(view::Live::Is((s8, s2, s8, s2)))
+    .radius(view::Live::Is(r_sm))
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .ground(view::Live::By(fn() { pal(app).bg_tertiary }))
+    .edge(view::Live::By(fn() { (border_w, pal(app).border_secondary) }))
+    let _ = Words(v, text=fn() { text }, size=size, weight=400, ink=fn() { pal(app).text_tertiary }, shrinks=true)
+  })
+}
+
+// ── Quiet External PR Action Button (44pt mobile touch target wrapping sleek 32pt pill) ──
+pub fn DsExternalLink(
+  parent : view::View,
+  app : App,
+  label : String,
+  size~ : Double = t_sm,
+  mobile~ : Bool = false,
+  on_press~ : () -> Unit,
+) -> view::View {
+  let hit_h = if mobile { 44.0 } else { 26.0 }
+  let pill_h = if mobile { 32.0 } else { 26.0 }
+  headless::button(
+    parent,
+    fn() { label },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(hit_h)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .shrink(view::Live::Is(0.0))
+      let _ = v.box(fn(pill : view::View) -> Unit {
+        let _ = pill
+        .row(view::Live::Is(true))
+        .height(view::Live::Is(Some(pill_h)))
+        .padding(view::Live::Is((s8, s0, s8, s0)))
+        .gap(view::Live::Is(s4))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(r_sm))
+        .ground(view::Live::By(fn() {
+          let p = pal(app)
+          if v.pressed() || v.pointed() { p.bg_hover } else { p.bg_secondary }
+        }))
+        .edge(view::Live::By(fn() {
+          let p = pal(app)
+          (border_w, if v.pressed() || v.pointed() { p.border_strong } else { p.border_primary })
+        }))
+        let _ = Words(
+          pill,
+          text=fn() { label },
+          size=size,
+          weight=500,
+          ink=fn() {
+            let p = pal(app)
+            if v.pointed() { p.text_primary } else { p.text_secondary }
+          },
+        )
+      })
     },
   )
 }
@@ -381,12 +544,13 @@ pub fn DsField(
   })
 }
 
-// ── Desktop Sidebar Row (shows loop title + quiet stage subtitle + tabular metric) ──
+// ── Desktop Sidebar Row (14px vector stage ring + title + stage subtitle + tabular metric) ──
 pub fn DsNavItem(
   parent : view::View,
   app : App,
   label~ : () -> String,
   on_press~ : () -> Unit,
+  stage~ : () -> loop_core::LoopStage,
   title~ : () -> String,
   stage_txt~ : () -> String,
   metric~ : () -> String,
@@ -400,10 +564,10 @@ pub fn DsNavItem(
       press_feel(v)
       let _ = v
       .row(view::Live::Is(true))
-      .padding(view::Live::Is((s10, s8, s10, s8)))
+      .padding(view::Live::Is((s8, s8, s8, s8)))
       .gap(view::Live::Is(s8))
       .lines_up(view::Live::Is(Some(view::Along::Start)))
-      .radius(view::Live::Is(r_md))
+      .radius(view::Live::Is(r_sm))
       .ground(view::Live::By(fn() {
         let p = pal(app)
         if selected() {
@@ -414,6 +578,11 @@ pub fn DsNavItem(
           0L
         }
       }))
+      // First-line centered wrapper (20px matches 14px line height) for crisp Linear alignment
+      let _ = v.box(fn(gw : view::View) -> Unit {
+        let _ = gw.height(view::Live::Is(Some(20.0))).shrink(view::Live::Is(0.0)).center()
+        DsStageGlyph(gw, app, stage=stage, size=14.0)
+      })
       let _ = v.box(fn(tb : view::View) -> Unit {
         let _ = tb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s2))
         let _ = Words(
@@ -436,24 +605,31 @@ pub fn DsNavItem(
           shrinks=true,
         )
       })
-      let _ = Words(
-        v,
-        text=metric,
-        size=t_sm,
-        weight=500,
-        ink=fn() { pal(app).text_tertiary },
-        tabular=true,
-      )
+      let _ = v.box(fn(mw : view::View) -> Unit {
+        let _ = mw.height(view::Live::Is(Some(20.0))).shrink(view::Live::Is(0.0)).center()
+        let _ = Words(
+          mw,
+          text=metric,
+          size=t_sm,
+          weight=500,
+          ink=fn() {
+            let p = pal(app)
+            if selected() { p.text_secondary } else { p.text_quaternary }
+          },
+          tabular=true,
+        )
+      })
     },
   )
 }
 
-// ── Mobile-Native InsetGrouped List Row (>= 60pt touch target, ChevronRight disclosure) ──
+// ── Mobile-Native InsetGrouped List Row (>= 60pt touch target, vector stage ring + ChevronRight) ──
 pub fn MobileListRow(
   parent : view::View,
   app : App,
   label~ : () -> String,
   on_press~ : () -> Unit,
+  stage~ : () -> loop_core::LoopStage,
   title~ : () -> String,
   subtitle~ : () -> String,
   metric~ : () -> String,
@@ -472,6 +648,10 @@ pub fn MobileListRow(
       .ground(view::Live::By(fn() {
         if v.pressed() || v.pointed() { pal(app).bg_hover } else { 0L }
       }))
+      let _ = v.box(fn(gw : view::View) -> Unit {
+        let _ = gw.height(view::Live::Is(Some(23.0))).shrink(view::Live::Is(0.0)).center()
+        DsStageGlyph(gw, app, stage=stage, size=15.0)
+      })
       let _ = v.box(fn(col : view::View) -> Unit {
         let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s2))
         let _ = Words(col, text=title, size=tm_base, weight=500, ink=fn() { pal(app).text_primary }, shrinks=true)
@@ -491,82 +671,138 @@ pub fn MobileListRow(
   )
 }
 
-// ── Quiet Filter Tab (All / Builds / Proposals / Reflections / Signals) ──
-pub fn DsFilterTab(
+// ── Linear Compact Segmented Filter Control (outer r=14 capsule, pad=2, inner r=12 concentric) ──
+pub fn DsSegmentedFilter(
   parent : view::View,
   app : App,
-  label~ : String,
-  selected~ : () -> Bool,
-  on_press~ : () -> Unit,
-  compact~ : Bool = false,
-) -> view::View {
-  let px = if compact { s8 } else { s10 }
-  let sz = if compact { tm_sm } else { t_sm }
-  let h = if compact { 32.0 } else { 28.0 }
-  headless::button(
-    parent,
-    fn() { label },
-    fn(_v : view::View) -> Unit { on_press() },
-    fn(v : view::View, _b : headless::Button) -> Unit {
-      press_feel(v)
-      let _ = v
-      .row(view::Live::Is(true))
-      .height(view::Live::Is(Some(h)))
-      .padding(view::Live::Is((px, s0, px, s0)))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .shrink(view::Live::Is(0.0))
-      .radius(view::Live::Is(r_sm))
-      .ground(view::Live::By(fn() {
-        let p = pal(app)
-        if selected() {
-          p.bg_active
-        } else if v.pressed() || v.pointed() {
-          p.bg_hover
-        } else {
-          0L
-        }
-      }))
-      let _ = Words(
-        v,
-        text=fn() { label },
-        size=sz,
-        weight=500,
-        ink=fn() {
-          let p = pal(app)
-          if selected() { p.text_primary } else { p.text_quaternary }
+  labels : Array[String],
+  selected_idx~ : () -> Int,
+  on_select~ : (Int) -> Unit,
+) -> Unit {
+  let _ = parent.box(fn(track : view::View) -> Unit {
+    let _ = track
+    .row(view::Live::Is(true))
+    .height(view::Live::Is(Some(28.0)))
+    .padding(view::Live::Is((s2, s2, s2, s2)))
+    .gap(view::Live::Is(s2))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(14.0))
+    .ground(view::Live::By(fn() { pal(app).bg_tertiary }))
+    .edge(view::Live::By(fn() { (border_w, pal(app).border_secondary) }))
+    let mut i = 0
+    while i < labels.length() {
+      let idx = i
+      let lbl = labels[idx]
+      let _ = headless::button(
+        track,
+        fn() { lbl },
+        fn(_v : view::View) -> Unit { on_select(idx) },
+        fn(v : view::View, _b : headless::Button) -> Unit {
+          press_feel(v)
+          let _ = v
+          .row(view::Live::Is(true))
+          .height(view::Live::Is(Some(24.0)))
+          .padding(view::Live::Is((s10, s0, s10, s0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .shrink(view::Live::Is(0.0))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() {
+            let p = pal(app)
+            if selected_idx() == idx {
+              p.bg_primary
+            } else if v.pressed() || v.pointed() {
+              p.bg_hover
+            } else {
+              0L
+            }
+          }))
+          .edge(view::Live::By(fn() {
+            if selected_idx() == idx { (border_w, pal(app).border_primary) } else { (0.0, 0L) }
+          }))
+          .shadow(view::Live::By(fn() {
+            if selected_idx() == idx { pal(app).shadow_xs } else { (0.0, 0.0, 0L) }
+          }))
+          let _ = Words(
+            v,
+            text=fn() { lbl },
+            size=t_sm,
+            weight=500,
+            ink=fn() {
+              let p = pal(app)
+              if selected_idx() == idx {
+                p.text_primary
+              } else if v.pointed() {
+                p.text_secondary
+              } else {
+                p.text_quaternary
+              }
+            },
+          )
         },
       )
-    },
-  )
+      i = i + 1
+    }
+  })
 }
 
-pub fn DsLink(
+// ── Linear Vertical Causal Timeline Entry (20px spine rail + circular icon node) ──
+pub fn DsTimelineEntry(
   parent : view::View,
   app : App,
-  label : String,
-  size~ : Double = t_base,
-  on_press~ : () -> Unit,
-) -> view::View {
-  headless::button(
-    parent,
-    fn() { label },
-    fn(_v : view::View) -> Unit { on_press() },
-    fn(v : view::View, _b : headless::Button) -> Unit {
-      press_feel(v)
-      let _ = v
-      .row(view::Live::Is(true))
-      .padding(view::Live::Is((s4, s2, s4, s2)))
-      .margin(view::Live::Is((-4.0, s0, s0, s0)))
-      .radius(view::Live::Is(r_sm))
-      .ground(view::Live::By(fn() {
-        if v.pressed() || v.pointed() { pal(app).brand_soft } else { 0L }
-      }))
-      let _ = Words(v, text=fn() { label }, size=size, weight=500, ink=fn() { pal(app).brand_link }, wrap=true)
-    },
-  )
+  icon~ : lg::IconKind,
+  is_last~ : Bool,
+  mobile~ : Bool = false,
+  body~ : (view::View) -> Unit,
+) -> Unit {
+  let node_sz = if mobile { 20.0 } else { 22.0 }
+  let icon_sz = if mobile { 11.0 } else { 12.0 }
+  let gap_x = if mobile { s10 } else { s12 }
+  let pad_b = if is_last { s0 } else if mobile { s16 } else { s20 }
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(gap_x))
+    // Left vertical spine track (stretches to row height automatically)
+    let _ = row.box(fn(spine : view::View) -> Unit {
+      let _ = spine
+      .width(view::Live::Is(Some(node_sz)))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = spine.box(fn(node : view::View) -> Unit {
+        let _ = node
+        .width(view::Live::Is(Some(node_sz)))
+        .height(view::Live::Is(Some(node_sz)))
+        .shrink(view::Live::Is(0.0))
+        .center()
+        .radius(view::Live::Is(node_sz * 0.5))
+        .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+        .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+        <lg::Icon in={node} kind={icon} size={icon_sz} color_by=>{pal(app).text_tertiary} />
+      })
+      if !is_last {
+        let _ = spine.box(fn(rail : view::View) -> Unit {
+          let _ = rail
+          .width(view::Live::Is(Some(1.0)))
+          .grow(view::Live::Is(1.0))
+          .min_height(view::Live::Is(Some(s8)))
+          .margin(view::Live::Is((s0, s4, s0, s4)))
+          .ground(view::Live::By(fn() { pal(app).spine_line }))
+        })
+      }
+    })
+    // Right entry body
+    let _ = row.box(fn(content : view::View) -> Unit {
+      let _ = content
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .padding(view::Live::Is((s0, s2, s0, pad_b)))
+      .gap(view::Live::Is(s4))
+      body(content)
+    })
+  })
 }
 
-// ── Quiet Key-Value Property Row (Gestalt alignment, zero badges) ──
+// ── Quiet Key-Value Property Row (12px on desktop so inspector stays visually subordinate) ──
 pub fn DsPropRow(
   parent : view::View,
   app : App,
@@ -575,9 +811,9 @@ pub fn DsPropRow(
   positive~ : Bool = false,
   mobile~ : Bool = false,
 ) -> Unit {
-  let h = if mobile { 42.0 } else { 28.0 }
+  let h = if mobile { 42.0 } else { 26.0 }
   let l_sz = if mobile { tm_base } else { t_sm }
-  let v_sz = if mobile { tm_base } else { t_base }
+  let v_sz = if mobile { tm_base } else { t_sm }
   <ui::Row in={parent} height={h} gap={s8} align={.Middle} rigid>
     <Words text=>{label} size={l_sz} ink=>{pal(app).text_quaternary} />
     <ui::Spacer />
@@ -594,7 +830,7 @@ pub fn DsPropRow(
   </ui::Row>
 }
 
-// ── Monochrome 4-Stage Pipeline Progression ──
+// ── Monochrome 4-Stage Pipeline Progression (fixed 16px vector icon column + 12px labels) ──
 pub fn DsPipelineList(parent : view::View, app : App, active_step : Int, converged : Bool) -> Unit {
   let labels = ["Signals", "Solutions", "Build PR", "Reflect"]
   <ui::Col
@@ -607,30 +843,36 @@ pub fn DsPipelineList(parent : view::View, app : App, active_step : Int, converg
         let lbl = labels[idx]
         let is_done = converged || idx < active_step
         let is_cur = !converged && idx == active_step
-        let num_str = if is_done { "✓" } else { "\{idx + 1}" }
         <ui::Row
           in={col}
-          height={28.0}
+          height={26.0}
           pad_x={s8}
-          gap={s10}
+          gap={s8}
           radius={r_sm}
           align={.Middle}
           bg_by=>{if is_cur { pal(app).bg_tertiary } else { 0L }}
           rigid
         >
-          <Words
-            text=>{num_str}
-            size={t_sm}
-            weight={500}
-            ink=>{
-              let p = pal(app)
-              if is_done { p.success } else if is_cur { p.text_primary } else { p.text_quaternary }
+          <ui::Box width={16.0} height={16.0} center rigid children={fn(ic : view::View) -> Unit {
+            if is_done {
+              <lg::Icon in={ic} kind={.Check} size={12.0} color_by=>{pal(app).success} />
+            } else {
+              <Words
+                in={ic}
+                text=>{"\{idx + 1}"}
+                size={t_sm}
+                weight={500}
+                ink=>{
+                  let p = pal(app)
+                  if is_cur { p.text_primary } else { p.text_quaternary }
+                }
+                tabular
+              />
             }
-            tabular
-          />
+          }} />
           <Words
             text=>{lbl}
-            size={t_base}
+            size={t_sm}
             weight={if is_cur { 500 } else { 400 }}
             ink=>{
               let p = pal(app)
@@ -645,12 +887,12 @@ pub fn DsPipelineList(parent : view::View, app : App, active_step : Int, converg
   />
 }
 
-// ── Minimal Inline Vector Sparkline (sits flush on canvas, zero boxed KPI card) ──
+// ── Linear Insights Smooth Vector Polyline Sparkline (subtle guide rails + dashed emerald target) ──
 pub fn DsChart(
   parent : view::View,
   app~ : App,
   detail~ : loop_core::LoopDetail,
-  height~ : Double = 44.0,
+  height~ : Double = 64.0,
 ) -> Unit {
   let series = loop_core::metric_series(detail)
   let target = detail.loop_item.target_value
@@ -661,7 +903,7 @@ pub fn DsChart(
       let w = room.width()
       let p = pal(app)
       let out : Array[paint::Rect] = []
-      if w <= 2.0 {
+      if w <= 12.0 {
         return out
       }
       let mut lo = target
@@ -671,45 +913,85 @@ pub fn DsChart(
         if pt > hi { hi = pt }
       }
       let raw_span = if hi > lo { (hi - lo).to_double() } else { 1.0 }
-      let min_v = lo.to_double() - raw_span * 0.14
-      let max_v = hi.to_double() + raw_span * 0.14
+      let min_v = lo.to_double() - raw_span * 0.16
+      let max_v = hi.to_double() + raw_span * 0.16
       let span = if max_v > min_v { max_v - min_v } else { 1.0 }
-      let usable = height - 4.0
+      let pad_t = 6.0
+      let pad_b = 6.0
+      let usable = height - pad_t - pad_b
 
+      // Whisper-quiet 0.5px horizontal guide rails (top, middle, baseline)
+      out.push(paint::rect(0.0, pad_t, w, 0.5, color=p.chart_grid))
+      out.push(paint::rect(0.0, pad_t + usable * 0.5, w, 0.5, color=p.chart_grid))
       out.push(paint::rect(0.0, height - 0.5, w, 0.5, color=p.border_primary))
 
-      let count = series.length()
-      if count > 0 {
-        let slot = w / count.to_double()
-        let gap = if slot > 10.0 { 6.0 } else { 3.0 }
-        let raw_bw = if slot > gap + 3.0 { slot - gap } else { 3.0 }
-        let bw = if raw_bw > 18.0 { 18.0 } else { raw_bw }
-        let mut idx = 0
-        while idx < count {
-          let pt = series[idx].to_double()
-          let norm = (pt - min_v) / span
-          let bh = if norm * usable < 4.0 { 4.0 } else { norm * usable }
-          let x = idx.to_double() * slot + (slot - bw) * 0.5
-          let y = height - 0.5 - bh
-          let is_last = idx == count - 1
-          let bar_color = if is_last { p.text_primary } else { p.bar_muted }
-          out.push(paint::rect(x, y, bw, bh, color=bar_color, corners=(2.0, 2.0, 0.0, 0.0)))
-          idx = idx + 1
-        }
-      }
-
-      // Dashed green target threshold line
+      // Dashed emerald target threshold line
       let t_norm = (target.to_double() - min_v) / span
-      let t_y = height - 1.5 - t_norm * usable
+      let t_y = pad_t + usable * (1.0 - t_norm)
       let dash_w = 4.0
       let dash_step = 8.0
       let mut dx = 0.0
       while dx < w {
         let seg = if dx + dash_w > w { w - dx } else { dash_w }
-        out.push(paint::rect(dx, t_y, seg, 1.0, color=p.success))
+        out.push(paint::rect(dx, t_y - 0.5, seg, 1.0, color=p.success))
         dx = dx + dash_step
       }
+
+      // Sample markers (subtle muted points + crisp haloed terminal point)
+      let count = series.length()
+      if count > 0 {
+        let x0 = 6.0
+        let x_span = w - 12.0
+        let mut idx = 0
+        while idx < count {
+          let frac = if count == 1 { 0.5 } else { idx.to_double() / (count - 1).to_double() }
+          let px = x0 + frac * x_span
+          let norm = (series[idx].to_double() - min_v) / span
+          let py = pad_t + usable * (1.0 - norm)
+          if idx == count - 1 {
+            out.push(paint::rect(px - 4.5, py - 4.5, 9.0, 9.0, color=p.chart_dot_ring, corners=(4.5, 4.5, 4.5, 4.5)))
+            out.push(paint::rect(px - 3.0, py - 3.0, 6.0, 6.0, color=p.chart_line, corners=(3.0, 3.0, 3.0, 3.0)))
+          } else {
+            out.push(paint::rect(px - 2.0, py - 2.0, 4.0, 4.0, color=p.chart_dot_muted, corners=(2.0, 2.0, 2.0, 2.0)))
+          }
+          idx = idx + 1
+        }
+      }
       out
+    }))
+    .lines(view::Live::By(fn() {
+      let w = room.width()
+      let p = pal(app)
+      let count = series.length()
+      if w <= 12.0 || count < 2 {
+        return []
+      }
+      let mut lo = target
+      let mut hi = target
+      for pt in series {
+        if pt < lo { lo = pt }
+        if pt > hi { hi = pt }
+      }
+      let raw_span = if hi > lo { (hi - lo).to_double() } else { 1.0 }
+      let min_v = lo.to_double() - raw_span * 0.16
+      let max_v = hi.to_double() + raw_span * 0.16
+      let span = if max_v > min_v { max_v - min_v } else { 1.0 }
+      let pad_t = 6.0
+      let pad_b = 6.0
+      let usable = height - pad_t - pad_b
+      let x0 = 6.0
+      let x_span = w - 12.0
+      let pts : Array[(Double, Double)] = []
+      let mut idx = 0
+      while idx < count {
+        let frac = idx.to_double() / (count - 1).to_double()
+        let px = x0 + frac * x_span
+        let norm = (series[idx].to_double() - min_v) / span
+        let py = pad_t + usable * (1.0 - norm)
+        pts.push((px, py))
+        idx = idx + 1
+      }
+      [paint::line(pts, width=1.75, color=p.chart_line)]
     }))
   })
 }
@@ -726,7 +1008,7 @@ pub fn DsErrorBanner(parent : view::View, app : App, inset_x~ : Double = 0.0, in
           pad_x={s12}
           pad_y={s8}
           gap={s10}
-          radius={r_xl}
+          radius={r_md}
           align={.Middle}
           bg_by=>{pal(app).error_bg}
           children={fn(r : view::View) -> Unit {
@@ -736,8 +1018,8 @@ pub fn DsErrorBanner(parent : view::View, app : App, inset_x~ : Double = 0.0, in
               let _ = Words(
                 msg_col,
                 text=fn() { app.error_banner.get() },
-                size=t_base,
-                weight=400,
+                size=t_sm,
+                weight=500,
                 ink=fn() { pal(app).error },
                 wrap=true,
               )

@@ -15,7 +15,7 @@ fn has_text(t : ui::Tester, needle : String) -> Bool {
 }
 
 test "3-pane desktop and mobile workspace passes UI craft audit in light and dark modes" {
-  let sizes : Array[(Double, Double)] = [(1280.0, 820.0), (390.0, 844.0)]
+  let sizes : Array[(Double, Double)] = [(1280.0, 820.0), (820.0, 820.0), (390.0, 844.0)]
   for size in sizes {
     let (t, app) = tester(size.0, size.1)
     lg::assert_apple_ui(t, label="open_loop_light")
