@@ -35,7 +35,7 @@ DATA_DIR="$TMP/data"
 SERVER_PID=$!
 
 python3 -I - "$PORT" "$TMP/server.log" <<'PY'
-import json, sys, time, urllib.request, urllib.error
+import gzip, json, sys, time, urllib.request, urllib.error
 
 port, log_path = sys.argv[1], sys.argv[2]
 base = f"http://127.0.0.1:{port}"
@@ -67,15 +67,35 @@ else:
     print(open(log_path).read(), file=sys.stderr)
     sys.exit("smoke-beamc: /healthz did not become ready")
 
-# Embedded web app + ETag 304
+# Embedded web app: Tier-1 custom Open Loop boot screen + ETag 304 + Vary + pre-compressed wasm
 st, hdrs, html = req("GET", "/")
 assert st == 200 and b"open_loop.js" in html, f"unexpected /: status={st}"
+assert b"Open Loop" in html and b"Continuous Product Loop" in html, "missing Tier-1 Open Loop boot config"
+assert b"boot-icon.svg" in html and b"modulepreload" in html, "missing boot-icon.svg or modulepreload"
+assert hdrs.get("vary") == "accept-encoding", hdrs
 etag = hdrs.get("etag")
 assert etag, hdrs
 st304, _, _ = req("GET", "/", headers={"if-none-match": etag})
 assert st304 == 304, f"expected 304 for matching ETag, got {st304}"
+st, ihdrs, icon_svg = req("GET", "/boot-icon.svg")
+assert st == 200 and ihdrs.get("content-type") == "image/svg+xml" and b"<svg" in icon_svg, f"unexpected /boot-icon.svg: {st} {ihdrs}"
 st, _, js = req("GET", "/open_loop.js")
-assert st == 200 and b"open_loop.request" in js, f"unexpected /open_loop.js: status={st}"
+assert st == 200 and b"open_loop.request" in js and b"startBootPrefetch" in js, f"unexpected /open_loop.js: status={st}"
+
+# Pre-compressed loop_web.wasm negotiation (gzip, q=0 identity fallback, per-encoding ETag, block direct .gz/.br)
+st_raw, h_raw, wasm_raw = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip;q=0, br;q=0"})
+assert st_raw == 200 and h_raw.get("content-type") == "application/wasm" and not h_raw.get("content-encoding"), h_raw
+assert wasm_raw[:4] == b"\x00asm", "invalid raw wasm magic"
+st_gz, h_gz, wasm_gz = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip"})
+assert st_gz == 200 and h_gz.get("content-encoding") == "gzip" and h_gz.get("vary") == "accept-encoding", h_gz
+assert len(wasm_gz) < len(wasm_raw), f"expected gzip ({len(wasm_gz)}) < raw ({len(wasm_raw)})"
+assert gzip.decompress(wasm_gz) == wasm_raw, "gzip wasm payload mismatch"
+assert h_gz.get("etag") != h_raw.get("etag"), "expected distinct ETag for gzip vs raw"
+st_gz304, _, _ = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip", "if-none-match": h_gz["etag"]})
+assert st_gz304 == 304, f"expected 304 for gzip ETag, got {st_gz304}"
+st_direct_gz, _, _ = req("GET", "/loop_web.wasm.gz")
+st_direct_br, _, _ = req("GET", "/loop_web.wasm.br")
+assert st_direct_gz == 404 and st_direct_br == 404, f"expected 404 for direct compressed siblings: gz={st_direct_gz} br={st_direct_br}"
 
 # OpenAPI 3.1 projection
 st, _, oapi_raw = req("GET", "/openapi.json")

@@ -337,29 +337,45 @@ fn serve_web(req: wisp.Request) -> wisp.Response {
     "/" | "" -> "/index.html"
     other -> other
   }
-  let asset = case web_asset(asset_path) {
+  let accept_encoding =
+    request.get_header(req, "accept-encoding") |> result.unwrap("")
+  let asset = case web_asset(asset_path, accept_encoding) {
     Ok(found) -> Ok(found)
     Error(_) ->
       case string.contains(asset_path, ".") {
         True -> Error(Nil)
-        False -> web_asset("/index.html")
+        False -> web_asset("/index.html", accept_encoding)
       }
   }
   case asset {
     Error(_) -> json_error(404, "not_found", "asset not found")
-    Ok(#(content_type, etag, cache_control, bytes)) ->
-      case request.get_header(req, "if-none-match") {
-        Ok(given) if given == etag ->
+    Ok(#(content_type, etag, cache_control, content_encoding, bytes)) -> {
+      let matches_etag = case request.get_header(req, "if-none-match") {
+        Ok(given) ->
+          given
+          |> string.split(",")
+          |> list.any(fn(tag) { string.trim(tag) == etag })
+        Error(_) -> False
+      }
+      let base = case matches_etag {
+        True ->
           wisp.response(304)
           |> response.set_header("etag", etag)
           |> response.set_header("cache-control", cache_control)
-        _ ->
+          |> response.set_header("vary", "accept-encoding")
+        False ->
           response.new(200)
           |> response.set_header("content-type", content_type)
           |> response.set_header("etag", etag)
           |> response.set_header("cache-control", cache_control)
+          |> response.set_header("vary", "accept-encoding")
           |> response.set_body(wisp.Bytes(bytes_tree.from_bit_array(bytes)))
       }
+      case content_encoding {
+        "" -> base
+        enc -> response.set_header(base, "content-encoding", enc)
+      }
+    }
   }
 }
 
@@ -393,4 +409,7 @@ fn json_error(status: Int, code: String, message: String) -> wisp.Response {
 }
 
 @external(erlang, "open_loop_ffi", "web_asset")
-fn web_asset(path: String) -> Result(#(String, String, String, BitArray), Nil)
+fn web_asset(
+  path: String,
+  accept_encoding: String,
+) -> Result(#(String, String, String, String, BitArray), Nil)

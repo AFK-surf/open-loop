@@ -1,0 +1,10 @@
+{
+  "title": "Open Loop",
+  "subtitle": "Continuous Product Loop",
+  "icon": "./icon.svg",
+  "accentLight": "#18191B",
+  "accentDark": "#F4F5F7",
+  "bgLight": "#F8F9FA",
+  "bgDark": "#0F1012",
+  "showDelayMs": 180
+}

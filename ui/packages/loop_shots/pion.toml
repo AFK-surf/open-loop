@@ -6,7 +6,7 @@ edition = "2026"
 [dependencies]
 loop_core = { path = "../loop_core" }
 loop_ui = { path = "../loop_ui" }
-film = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/film" }
-lg = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/lg" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/ui" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484", subdir = "packages/view" }
+film = { git = "https://github.com/AFK-surf/invar.git", rev = "5071a6dd8036b35993a17650be5a4f1db0e81a6c", subdir = "packages/film" }
+lg = { git = "https://github.com/AFK-surf/invar.git", rev = "5071a6dd8036b35993a17650be5a4f1db0e81a6c", subdir = "packages/lg" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "5071a6dd8036b35993a17650be5a4f1db0e81a6c", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "5071a6dd8036b35993a17650be5a4f1db0e81a6c", subdir = "packages/view" }

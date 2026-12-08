@@ -1,6 +1,6 @@
 # Source this: pinned Pion and Invar toolchain revisions (keep synchronized with AGENTS.md).
-export PION_REV=47991b90fcee067447c6a115c15d9e007bdbd326
-export INVAR_REV=2cd945cfd4c8a951eccafe1a1f37641c0a59b484
+export PION_REV=21936fb8a44937e58a7c48c5f96984f3fd935cb0
+export INVAR_REV=5071a6dd8036b35993a17650be5a4f1db0e81a6c
 export OPEN_LOOP_PION_DIR="${OPEN_LOOP_PION_DIR:-$HOME/.cache/open-loop/pion-$PION_REV}"
 export OPEN_LOOP_INVAR_DIR="${OPEN_LOOP_INVAR_DIR:-$HOME/.cache/open-loop/invar-$INVAR_REV}"
 export PIONC="$OPEN_LOOP_PION_DIR/out/pionc2"
