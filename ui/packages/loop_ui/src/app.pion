@@ -130,29 +130,50 @@ pub fn parse_i64_strict(raw : String) -> Option[Int64] {
   Some(if neg { 0L - acc } else { acc })
 }
 
+// Percent-encodes ASCII server IDs for URL path segments.
+fn url_encode_segment(s : String) -> String {
+  let out : Array[String] = []
+  let hex = "0123456789ABCDEF"
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let cu = s.code_unit_at(i)
+    let safe = (cu >= 48 && cu <= 57) || (cu >= 65 && cu <= 90) || (cu >= 97 && cu <= 122) || cu == 45 || cu == 95 || cu == 46 || cu == 126
+    if safe {
+      out.push(s.slice(i, i + 1))
+    } else if cu < 128 {
+      let hi = (cu / 16) % 16
+      let lo = cu % 16
+      out.push("%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1))
+    }
+    i = i + 1
+  }
+  out.join("")
+}
+
 pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
   self.sse_emit.v = Some(emit)
   let id = self.next_id.v
   self.next_id.v = id + 1
   let (method, path, body, kind) = match cmd {
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
-    ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{loop_id}", "", PendingKind::ExpectDetail)
+    ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{url_encode_segment(loop_id)}", "", PendingKind::ExpectDetail)
     ApiCmd::CreateLoop(inp) => {
       let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"template\":\{json_quote(inp.template)},\"metric_name\":\{json_quote(inp.metric_name)},\"baseline_value\":\{inp.baseline_value},\"target_value\":\{inp.target_value},\"cadence_seconds\":\{inp.cadence_seconds},\"sandbox_driver\":\{json_quote(inp.sandbox_driver)}}"
       ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", false, true))
     }
     ApiCmd::AdvanceLoop(loop_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/advance", "{}", PendingKind::ExpectMutation("Loop advanced", false, false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/advance", "{}", PendingKind::ExpectMutation("Loop advanced", false, false))
     ApiCmd::PauseLoop(loop_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/pause", "{}", PendingKind::ExpectMutation("Loop paused", false, false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/pause", "{}", PendingKind::ExpectMutation("Loop paused", false, false))
     ApiCmd::ResumeLoop(loop_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/resume", "{}", PendingKind::ExpectMutation("Loop resumed", false, false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/resume", "{}", PendingKind::ExpectMutation("Loop resumed", false, false))
     ApiCmd::SelectSuggestion(loop_id, sid) =>
-    ("POST", "/api/v1/loops/\{loop_id}/suggestions/\{sid}/select", "{}", PendingKind::ExpectMutation("Suggestion selected", false, false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/suggestions/\{url_encode_segment(sid)}/select", "{}", PendingKind::ExpectMutation("Suggestion selected", false, false))
     ApiCmd::ApproveSolution(loop_id, sol_id) =>
-    ("POST", "/api/v1/loops/\{loop_id}/solutions/\{sol_id}/approve", "{}", PendingKind::ExpectMutation("Sandbox build started", false, false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/solutions/\{url_encode_segment(sol_id)}/approve", "{}", PendingKind::ExpectMutation("Sandbox build started", false, false))
     ApiCmd::RecordMerge(loop_id, run_id, sha) =>
-    ("POST", "/api/v1/loops/\{loop_id}/runs/\{run_id}/merged", "{\"commit_sha\":\{json_quote(sha)}}", PendingKind::ExpectMutation("Human PR merge verified", true, false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/runs/\{url_encode_segment(run_id)}/merged", "{\"commit_sha\":\{json_quote(sha)}}", PendingKind::ExpectMutation("Human PR merge verified", true, false))
   }
   self.pending.set(id, PendingReq::{ kind: kind, emit: emit })
   let payload = if body == "" {
@@ -249,6 +270,7 @@ pub struct App {
   pub live_mode : Bool
   pub field_name : ui::Field
   pub field_repo : ui::Field
+  pub field_template : ui::Field
   pub field_metric : ui::Field
   pub field_baseline : ui::Field
   pub field_target : ui::Field
@@ -297,6 +319,7 @@ pub fn App::new(
     live_mode: live_mode,
     field_name: ui::Field::new(text=""),
     field_repo: ui::Field::new(text=""),
+    field_template: ui::Field::new(text="latency"),
     field_metric: ui::Field::new(text="p95_latency_ms"),
     field_baseline: ui::Field::new(text="450"),
     field_target: ui::Field::new(text="200"),
@@ -482,10 +505,12 @@ pub fn App::submit_create(self : App) -> Unit {
     self.sheet_error.set("Sandbox driver must be l4es or local.")
     return
   }
+  let tpl = self.field_template.text().trim()
+  let template = if tpl == "" { "latency" } else { tpl }
   let inp = CreateLoopInput::{
     name: name,
     repo: repo,
-    template: "latency",
+    template: template,
     metric_name: metric,
     baseline_value: baseline,
     target_value: target,

@@ -1,6 +1,7 @@
 // Open Loop UI component library: neutral monochrome palette, Inter typography
-// locked to 3 sizes (12 / 14 base / 20) with 400/500 weights only, strict spacing scale
-// (0, 2, 4, 8, 10, 12, 16, 20), restrained brand accent, and zero decorative dot clutter.
+// locked to 3 Linear-proportioned desktop sizes (12 / 14 / 16) and mobile-native
+// 3-size HIG scale (13 / 16 / 20) with 400/500 weights only, strict spacing scale
+// (0, 2, 4, 8, 10, 12, 16, 20), 0.5px borders, Shadow::Xs, and zero decorative clutter.
 
 import "headless"
 import "lg"
@@ -10,10 +11,15 @@ import "paint"
 import "ui"
 import "view"
 
-// ── Typography scale: strictly 3 Linear-proportioned sizes (12 / 14 base / 16, weights 400 / 500 only) ──
+// ── Desktop typography scale: strictly 3 sizes (12 / 14 base / 16, weights 400 / 500 only) ──
 pub let t_sm : Double = 12.0
 pub let t_base : Double = 14.0
 pub let t_title : Double = 16.0
+
+// ── Mobile-native HIG typography scale: strictly 3 sizes (13 / 16 base / 20, weights 400 / 500 only) ──
+pub let tm_sm : Double = 13.0
+pub let tm_base : Double = 16.0
+pub let tm_title : Double = 20.0
 
 // ── Strict spacing scale: 0, 2, 4, 8, 10, 12, 16, 20 (+ 24, 32 page gutters) ──
 pub let s0 : Double = 0.0
@@ -27,23 +33,25 @@ pub let s20 : Double = 20.0
 pub let g24 : Double = 24.0
 pub let g32 : Double = 32.0
 
-// ── Radius tokens ──
+// ── Radius & border tokens ──
 pub let r_sm : Double = 6.0
 pub let r_md : Double = 8.0
 pub let r_lg : Double = 10.0
 pub let r_xl : Double = 12.0
-
+pub let r_mobile_group : Double = 16.0
 pub let border_w : Double = 0.5
 
-pub let sidebar_w : Double = 256.0
-pub let inspector_w : Double = 248.0
-pub let header_h : Double = 48.0
+pub let sidebar_w : Double = 248.0
+pub let inspector_w : Double = 240.0
+pub let header_h : Double = 44.0
+pub let canvas_max_w : Double = 720.0
 
 // ── Semantic Palette (monochrome neutral + restrained link accent) ──
 pub struct Palette {
   pub dark : Bool
   pub bg_primary : Int64
   pub bg_secondary : Int64
+  pub bg_mobile_grouped : Int64
   pub bg_tertiary : Int64
   pub bg_active : Int64
   pub bg_hover : Int64
@@ -74,6 +82,7 @@ pub fn palette_light() -> Palette {
     dark: false,
     bg_primary: 0xFFFFFFFFL,
     bg_secondary: 0xFAFAFAFFL,
+    bg_mobile_grouped: 0xF2F2F7FFL,
     bg_tertiary: 0xF5F5F5FFL,
     bg_active: 0xEFEFEFFFL,
     bg_hover: 0xF5F5F5FFL,
@@ -105,6 +114,7 @@ pub fn palette_dark() -> Palette {
     dark: true,
     bg_primary: 0x18191BFFL,
     bg_secondary: 0x0F0F10FFL,
+    bg_mobile_grouped: 0x0A0A0CFFL,
     bg_tertiary: 0x1F2023FFL,
     bg_active: 0x27282BFFL,
     bg_hover: 0x222326FFL,
@@ -139,7 +149,7 @@ pub fn press_feel(v : view::View) -> Unit {
   let _ = motion::press_feel(v, hovers=false)
 }
 
-// ── Core Typography Primitive (Inter, 400/500 only, strictly 12 / 14 / 20) ──
+// ── Core Typography Primitive (Inter, 400/500 only; desktop 12/14/16, mobile 13/16/20) ──
 pub fn Words(
   parent : view::View,
   text~ : () -> String,
@@ -151,7 +161,7 @@ pub fn Words(
   shrinks~ : Bool = false,
 ) -> view::View {
   let w = if weight >= 500 { 500 } else { 400 }
-  let track = if size >= t_title { -0.015 } else { 0.0 }
+  let track = if size >= tm_title { -0.02 } else if size >= t_title { -0.01 } else { 0.0 }
   parent.box(fn(v : view::View) -> Unit {
     let look = view::WordsLook::of(
       size,
@@ -168,17 +178,18 @@ pub fn Words(
   })
 }
 
-pub fn SectionLabel(parent : view::View, app~ : App, text~ : String) -> Unit {
-  let _ = Words(parent, text=fn() { text }, size=t_sm, weight=500, ink=fn() { pal(app).text_quaternary })
+pub fn SectionLabel(parent : view::View, app~ : App, text~ : String, size~ : Double = t_sm) -> Unit {
+  let _ = Words(parent, text=fn() { text }, size=size, weight=500, ink=fn() { pal(app).text_quaternary })
 }
 
 // ── Structural 0.5px Hairline Dividers ──
-pub fn HLine(parent : view::View, app : App) -> Unit {
+pub fn HLine(parent : view::View, app : App, inset_left~ : Double = 0.0) -> Unit {
   let _ = parent.box(fn(h : view::View) -> Unit {
-    let _ = h
-    .height(view::Live::Is(Some(border_w)))
-    .shrink(view::Live::Is(0.0))
-    .ground(view::Live::By(fn() { pal(app).border_primary }))
+    let _ = h.height(view::Live::Is(Some(border_w))).shrink(view::Live::Is(0.0))
+    if inset_left > 0.0 {
+      let _ = h.margin(view::Live::Is((inset_left, s0, s0, s0)))
+    }
+    let _ = h.ground(view::Live::By(fn() { pal(app).border_primary }))
   })
 }
 
@@ -191,10 +202,11 @@ pub fn VLine(parent : view::View, app : App) -> Unit {
   })
 }
 
-// ── Button Component (Primary / Secondary / Tertiary × Xs 28 / Sm 32) ──
+// ── Button Component (Primary / Secondary / Tertiary × Xs 28 / Sm 32 / Touch 44) ──
 pub enum BtnSize {
   Xs
   Sm
+  Touch
 }
 
 pub enum BtnTone {
@@ -210,11 +222,13 @@ pub fn DsButton(
   size~ : BtnSize = BtnSize::Sm,
   tone~ : BtnTone = BtnTone::Secondary,
   disabled~ : () -> Bool = fn() { false },
+  full_width~ : Bool = false,
   on_press~ : () -> Unit,
 ) -> view::View {
   let (h, font_sz, rad, px) = match size {
     BtnSize::Xs => (28.0, t_sm, r_sm, s10)
     BtnSize::Sm => (32.0, t_base, r_md, s12)
+    BtnSize::Touch => (44.0, tm_base, r_lg, s16)
   }
   headless::button(
     parent,
@@ -235,6 +249,9 @@ pub fn DsButton(
       .shrink(view::Live::Is(0.0))
       .radius(view::Live::Is(rad))
       .alpha(view::Live::By(fn() { if disabled() { 0.45 } else { 1.0 } }))
+      if full_width {
+        let _ = v.grow(view::Live::Is(1.0)).center()
+      }
       match tone {
         BtnTone::Primary => {
           let _ = v
@@ -320,7 +337,7 @@ pub fn DsIconButton(
   )
 }
 
-// ── Input Component (32px, r=8, white ground, 0.5px border, Shadow::Xs, hover lift) ──
+// ── Input Component (32px desktop / 44px touch mobile, 0.5px border, Shadow::Xs) ──
 pub fn DsField(
   parent : view::View,
   app : App,
@@ -328,14 +345,18 @@ pub fn DsField(
   placeholder~ : String = "",
   label~ : String = "",
   secret~ : Bool = false,
+  touch~ : Bool = false,
 ) -> view::View {
+  let h = if touch { 44.0 } else { 32.0 }
+  let fsz = if touch { tm_base } else { t_base }
+  let rad = if touch { r_lg } else { r_md }
   parent.box(fn(box : view::View) -> Unit {
     let _ = box
     .row(view::Live::Is(true))
-    .height(view::Live::Is(Some(32.0)))
-    .padding(view::Live::Is((s10, s0, s10, s0)))
+    .height(view::Live::Is(Some(h)))
+    .padding(view::Live::Is((s12, s0, s12, s0)))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .radius(view::Live::Is(r_md))
+    .radius(view::Live::Is(rad))
     .ground(view::Live::By(fn() { pal(app).bg_primary }))
     .edge(view::Live::By(fn() {
       let p = pal(app)
@@ -347,7 +368,7 @@ pub fn DsField(
       box,
       fld,
       placeholder=placeholder,
-      font_size=t_base,
+      font_size=fsz,
       min_lines=1,
       max_lines=1,
       color=p.text_primary,
@@ -360,18 +381,17 @@ pub fn DsField(
   })
 }
 
-// ── Quiet Monochrome Navigation Row (zero colored dot spam) ──
+// ── Desktop Sidebar Row (shows loop title + quiet stage subtitle + tabular metric) ──
 pub fn DsNavItem(
   parent : view::View,
   app : App,
   label~ : () -> String,
   on_press~ : () -> Unit,
   title~ : () -> String,
+  stage_txt~ : () -> String,
   metric~ : () -> String,
   selected~ : () -> Bool,
-  tall~ : Bool = false,
 ) -> view::View {
-  let row_h = if tall { 44.0 } else { 32.0 }
   headless::button(
     parent,
     label,
@@ -380,10 +400,9 @@ pub fn DsNavItem(
       press_feel(v)
       let _ = v
       .row(view::Live::Is(true))
-      .height(view::Live::Is(Some(row_h)))
-      .padding(view::Live::Is((s10, s0, s10, s0)))
+      .padding(view::Live::Is((s10, s8, s10, s8)))
       .gap(view::Live::Is(s8))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
       .radius(view::Live::Is(r_md))
       .ground(view::Live::By(fn() {
         let p = pal(app)
@@ -396,7 +415,7 @@ pub fn DsNavItem(
         }
       }))
       let _ = v.box(fn(tb : view::View) -> Unit {
-        let _ = tb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = tb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s2))
         let _ = Words(
           tb,
           text=title,
@@ -408,31 +427,82 @@ pub fn DsNavItem(
           },
           shrinks=true,
         )
+        let _ = Words(
+          tb,
+          text=stage_txt,
+          size=t_sm,
+          weight=400,
+          ink=fn() { pal(app).text_quaternary },
+          shrinks=true,
+        )
       })
       let _ = Words(
         v,
         text=metric,
         size=t_sm,
-        weight=400,
-        ink=fn() { pal(app).text_quaternary },
+        weight=500,
+        ink=fn() { pal(app).text_tertiary },
         tabular=true,
       )
     },
   )
 }
 
-// ── Monochrome Editorial Tab Item (crisp ink underline, zero brand color spam) ──
-pub fn DsTab(
+// ── Mobile-Native InsetGrouped List Row (>= 60pt touch target, ChevronRight disclosure) ──
+pub fn MobileListRow(
+  parent : view::View,
+  app : App,
+  label~ : () -> String,
+  on_press~ : () -> Unit,
+  title~ : () -> String,
+  subtitle~ : () -> String,
+  metric~ : () -> String,
+) -> view::View {
+  headless::button(
+    parent,
+    label,
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .row(view::Live::Is(true))
+      .padding(view::Live::Is((s16, s12, s12, s12)))
+      .gap(view::Live::Is(s10))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .ground(view::Live::By(fn() {
+        if v.pressed() || v.pointed() { pal(app).bg_hover } else { 0L }
+      }))
+      let _ = v.box(fn(col : view::View) -> Unit {
+        let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s2))
+        let _ = Words(col, text=title, size=tm_base, weight=500, ink=fn() { pal(app).text_primary }, shrinks=true)
+        let _ = Words(col, text=subtitle, size=tm_sm, weight=400, ink=fn() { pal(app).text_tertiary }, shrinks=true)
+      })
+      let _ = v.box(fn(rhs : view::View) -> Unit {
+        let _ = rhs
+        .row(view::Live::Is(true))
+        .height(view::Live::Is(Some(23.0)))
+        .gap(view::Live::Is(s8))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .shrink(view::Live::Is(0.0))
+        let _ = Words(rhs, text=metric, size=tm_base, weight=500, ink=fn() { pal(app).text_secondary }, tabular=true)
+        <lg::Icon in={rhs} kind={.ChevronRight} size={14.0} color_by=>{pal(app).text_quaternary} />
+      })
+    },
+  )
+}
+
+// ── Quiet Filter Tab (All / Builds / Proposals / Reflections / Signals) ──
+pub fn DsFilterTab(
   parent : view::View,
   app : App,
   label~ : String,
-  count~ : Int,
   selected~ : () -> Bool,
   on_press~ : () -> Unit,
   compact~ : Bool = false,
 ) -> view::View {
-  let px = if compact { s4 } else { s8 }
-  let sz = if compact { t_sm } else { t_base }
+  let px = if compact { s8 } else { s10 }
+  let sz = if compact { tm_sm } else { t_sm }
+  let h = if compact { 32.0 } else { 28.0 }
   headless::button(
     parent,
     fn() { label },
@@ -440,51 +510,32 @@ pub fn DsTab(
     fn(v : view::View, _b : headless::Button) -> Unit {
       press_feel(v)
       let _ = v
-      .height(view::Live::Is(Some(36.0)))
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(h)))
       .padding(view::Live::Is((px, s0, px, s0)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .shrink(view::Live::Is(0.0))
       .radius(view::Live::Is(r_sm))
       .ground(view::Live::By(fn() {
-        if v.pressed() || v.pointed() { pal(app).bg_hover } else { 0L }
+        let p = pal(app)
+        if selected() {
+          p.bg_active
+        } else if v.pressed() || v.pointed() {
+          p.bg_hover
+        } else {
+          0L
+        }
       }))
-      let _ = v.box(fn(col : view::View) -> Unit {
-        let _ = col.fill()
-        let _ = col.box(fn(top : view::View) -> Unit {
-          let _ = top
-          .row(view::Live::Is(true))
-          .grow(view::Live::Is(1.0))
-          .gap(view::Live::Is(s4))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          let _ = Words(
-            top,
-            text=fn() { label },
-            size=sz,
-            weight=500,
-            ink=fn() {
-              let p = pal(app)
-              if selected() { p.text_primary } else { p.text_quaternary }
-            },
-          )
-          if !compact {
-            let _ = Words(
-              top,
-              text=fn() { "\{count}" },
-              size=t_sm,
-              weight=400,
-              ink=fn() { pal(app).text_quaternary },
-              tabular=true,
-            )
-          }
-        })
-        let _ = col.box(fn(bar : view::View) -> Unit {
-          let _ = bar
-          .height(view::Live::Is(Some(2.0)))
-          .shrink(view::Live::Is(0.0))
-          .ground(view::Live::By(fn() {
-            if selected() { pal(app).text_primary } else { 0L }
-          }))
-        })
-      })
+      let _ = Words(
+        v,
+        text=fn() { label },
+        size=sz,
+        weight=500,
+        ink=fn() {
+          let p = pal(app)
+          if selected() { p.text_primary } else { p.text_quaternary }
+        },
+      )
     },
   )
 }
@@ -493,6 +544,7 @@ pub fn DsLink(
   parent : view::View,
   app : App,
   label : String,
+  size~ : Double = t_base,
   on_press~ : () -> Unit,
 ) -> view::View {
   headless::button(
@@ -509,7 +561,7 @@ pub fn DsLink(
       .ground(view::Live::By(fn() {
         if v.pressed() || v.pointed() { pal(app).brand_soft } else { 0L }
       }))
-      let _ = Words(v, text=fn() { label }, size=t_base, weight=500, ink=fn() { pal(app).brand_link }, wrap=true)
+      let _ = Words(v, text=fn() { label }, size=size, weight=500, ink=fn() { pal(app).brand_link }, wrap=true)
     },
   )
 }
@@ -521,13 +573,17 @@ pub fn DsPropRow(
   label : String,
   value : String,
   positive~ : Bool = false,
+  mobile~ : Bool = false,
 ) -> Unit {
-  <ui::Row in={parent} height={28.0} gap={s8} align={.Middle} rigid>
-    <Words text=>{label} size={t_sm} ink=>{pal(app).text_quaternary} />
+  let h = if mobile { 42.0 } else { 28.0 }
+  let l_sz = if mobile { tm_base } else { t_sm }
+  let v_sz = if mobile { tm_base } else { t_base }
+  <ui::Row in={parent} height={h} gap={s8} align={.Middle} rigid>
+    <Words text=>{label} size={l_sz} ink=>{pal(app).text_quaternary} />
     <ui::Spacer />
     <Words
       text=>{value}
-      size={t_base}
+      size={v_sz}
       weight={500}
       ink=>{
         let p = pal(app)
@@ -538,7 +594,7 @@ pub fn DsPropRow(
   </ui::Row>
 }
 
-// ── Monochrome 4-Stage Pipeline Progression (index numbers, zero colored dots) ──
+// ── Monochrome 4-Stage Pipeline Progression ──
 pub fn DsPipelineList(parent : view::View, app : App, active_step : Int, converged : Bool) -> Unit {
   let labels = ["Signals", "Solutions", "Build PR", "Reflect"]
   <ui::Col
@@ -589,12 +645,12 @@ pub fn DsPipelineList(parent : view::View, app : App, active_step : Int, converg
   />
 }
 
-// ── Single-Node Vector Telemetry Chart (monochrome bars + single semantic target line) ──
+// ── Minimal Inline Vector Sparkline (sits flush on canvas, zero boxed KPI card) ──
 pub fn DsChart(
   parent : view::View,
   app~ : App,
   detail~ : loop_core::LoopDetail,
-  height~ : Double = 60.0,
+  height~ : Double = 44.0,
 ) -> Unit {
   let series = loop_core::metric_series(detail)
   let target = detail.loop_item.target_value
@@ -625,26 +681,26 @@ pub fn DsChart(
       let count = series.length()
       if count > 0 {
         let slot = w / count.to_double()
-        let gap = if slot > 12.0 { 8.0 } else { 4.0 }
-        let raw_bw = if slot > gap + 4.0 { slot - gap } else { 4.0 }
-        let bw = if raw_bw > 24.0 { 24.0 } else { raw_bw }
+        let gap = if slot > 10.0 { 6.0 } else { 3.0 }
+        let raw_bw = if slot > gap + 3.0 { slot - gap } else { 3.0 }
+        let bw = if raw_bw > 18.0 { 18.0 } else { raw_bw }
         let mut idx = 0
         while idx < count {
           let pt = series[idx].to_double()
           let norm = (pt - min_v) / span
           let bh = if norm * usable < 4.0 { 4.0 } else { norm * usable }
           let x = idx.to_double() * slot + (slot - bw) * 0.5
-          let y = height - 1.0 - bh
+          let y = height - 0.5 - bh
           let is_last = idx == count - 1
           let bar_color = if is_last { p.text_primary } else { p.bar_muted }
-          out.push(paint::rect(x, y, bw, bh, color=bar_color, corners=(3.0, 3.0, 0.0, 0.0)))
+          out.push(paint::rect(x, y, bw, bh, color=bar_color, corners=(2.0, 2.0, 0.0, 0.0)))
           idx = idx + 1
         }
       }
 
       // Dashed green target threshold line
       let t_norm = (target.to_double() - min_v) / span
-      let t_y = height - 2.0 - t_norm * usable
+      let t_y = height - 1.5 - t_norm * usable
       let dash_w = 4.0
       let dash_step = 8.0
       let mut dx = 0.0
@@ -658,12 +714,13 @@ pub fn DsChart(
   })
 }
 
-// ── Inline Error Notice Component (concentric r=12 over pad=8/4 + r=6 Xs buttons) ──
-pub fn DsErrorBanner(parent : view::View, app : App) -> Unit {
+// ── Error Notice Component (pinned below header on desktop; top of scroll feed on mobile) ──
+pub fn DsErrorBanner(parent : view::View, app : App, inset_x~ : Double = 0.0, inset_y~ : Double = 0.0) -> Unit {
   let _ = parent.box(fn(slot : view::View) -> Unit {
     slot.show(
       fn() { app.error_banner.get() != "" },
       fn(v : view::View) -> Unit {
+        let _ = v.padding(view::Live::Is((inset_x, inset_y, inset_x, s0)))
         let card = <ui::Row
           in={v}
           pad_x={s12}
