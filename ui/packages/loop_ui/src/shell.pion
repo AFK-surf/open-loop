@@ -1,6 +1,8 @@
-// Open Loop control plane shell: first-principles Gestalt composition over component library.
-// Zero ad-hoc inline colors or off-scale spacing; 3-size typography (12 / 14 / 20);
-// zero decorative colored badges or middle-dot chains.
+// Open Loop control plane shell:
+// - Desktop (>= 820px): Linear-inspired 3-pane workspace (quiet sidebar + single 0.5px-bordered
+//   full-height sheet with centered 720px editorial activity canvas & 240px Properties rail).
+// - Mobile (< 820px): Mobile-native iOS HIG shell (lg::PageShell floating Liquid Glass top bar,
+//   lg::BackButton, lg::BarPillGroup, InsetGrouped 60pt touch rows with ChevronRight, 44pt thumb CTAs).
 
 import "lg"
 import "loop_core"
@@ -11,7 +13,9 @@ import "view"
 pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(app.dark.get()) })
   let _ = root.ground(view::Live::By(fn() {
-    if app.dark.get() { palette_dark().bg_secondary } else { palette_light().bg_secondary }
+    let p = if app.dark.get() { palette_dark() } else { palette_light() }
+    let w = root.window_w()
+    if w > 0.0 && w < 820.0 { p.bg_mobile_grouped } else { p.bg_secondary }
   }))
 
   let _ = root.by_room(fn(host : view::View, room : view::Room) -> Unit {
@@ -38,19 +42,9 @@ pub fn build_app(root : view::View, app : App) -> Unit {
         if mode == 1 || mode == 3 {
           build_desktop_shell(v, app)
         } else if mode == 4 || mode == 5 {
-          let _ = v.ground(view::Live::By(fn() { pal(app).bg_primary }))
-          build_mobile_detail(v, app)
+          build_mobile_native_detail(v, app)
         } else {
-          let _ = v.ground(view::Live::By(fn() { pal(app).bg_primary }))
-          <ui::Col
-            in={v}
-            fill
-            pad_x={s12}
-            pad_y={s12}
-            children={fn(c : view::View) -> Unit {
-              build_sidebar_content(c, app, true)
-            }}
-          />
+          build_mobile_native_list(v, app)
         }
       },
       at_once=true,
@@ -61,22 +55,58 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   build_token_dialog(root, app)
 }
 
-// ── Desktop 3-Pane Workspace: Quiet Sidebar + Elevated White Sheet + Right Inspector ──
+// ── Shared Action Predicates ──
+fn can_pause_selected(app : App) -> Bool {
+  match app.selected_loop() {
+    Some(item) =>
+    match item.stage {
+      loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted => false
+      _ => !app.is_busy()
+    }
+    None => false
+  }
+}
+
+fn can_advance_selected(app : App) -> Bool {
+  match app.selected_loop() {
+    Some(item) =>
+    match item.stage {
+      loop_core::LoopStage::Paused | loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted | loop_core::LoopStage::Building => false
+      _ => !app.is_busy()
+    }
+    None => false
+  }
+}
+
+fn pause_label_selected(app : App) -> String {
+  match app.selected_loop() {
+    Some(item) =>
+    match item.stage {
+      loop_core::LoopStage::Paused => "Resume"
+      _ => "Pause"
+    }
+    None => "Pause"
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// DESKTOP 3-PANE WORKSPACE (>= 820px)
+// ══════════════════════════════════════════════════════════════════════════════
 fn build_desktop_shell(parent : view::View, app : App) -> Unit {
   <ui::Row
     in={parent}
     fill
     children={fn(row : view::View) -> Unit {
-      // Left Sidebar (240px on bg_secondary)
+      // Left Navigation Sidebar (248px on bg_secondary)
       let _ = row.box(fn(s : view::View) -> Unit {
         let _ = s
         .width(view::Live::Is(Some(sidebar_w)))
         .shrink(view::Live::Is(0.0))
         .padding(view::Live::Is((s12, s12, s8, s12)))
-        build_sidebar_content(s, app, false)
+        build_desktop_sidebar(s, app)
       })
 
-      // Single Elevated Main Sheet (bg_primary, 0.5px border_primary, r=10, Shadow::Sm)
+      // Single Full-Height Elevated White Sheet (0.5px border, r=10, Shadow::Sm)
       let _ = row.box(fn(f : view::View) -> Unit {
         let _ = f
         .grow(view::Live::Is(1.0))
@@ -98,14 +128,12 @@ fn build_desktop_shell(parent : view::View, app : App) -> Unit {
   />
 }
 
-// ── Sidebar / Mobile Loop List ──
-fn build_sidebar_content(parent : view::View, app : App, is_mobile : Bool) -> Unit {
+fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
   <ui::Col
     in={parent}
     fill
     gap={s8}
     children={fn(col : view::View) -> Unit {
-      // Quiet brand bar (monochrome title + icon actions, zero loud logo box)
       <ui::Row
         in={col}
         pad_x={s8}
@@ -121,10 +149,6 @@ fn build_sidebar_content(parent : view::View, app : App, is_mobile : Bool) -> Un
           <DsIconButton in={hdr} app={app} label="Toggle Theme" icon={.Sun} size={32.0} icon_size={15.0} on_press=>{app.toggle_dark()} />
         }}
       />
-
-      if is_mobile {
-        DsErrorBanner(col, app)
-      }
 
       <ui::Row in={col} pad_x={s10} pad_y={s4} rigid>
         <SectionLabel app={app} text="Loops" />
@@ -153,7 +177,7 @@ fn build_sidebar_content(parent : view::View, app : App, is_mobile : Bool) -> Un
                       fn() { app.loop_ids() },
                       fn(id : String) { id },
                       fn(slot : view::View, id_sig : signals::Signal[String]) -> Unit {
-                        build_sidebar_loop_row(slot, app, id_sig, is_mobile)
+                        build_desktop_nav_row(slot, app, id_sig)
                       },
                     )
                   }}
@@ -196,12 +220,7 @@ fn build_sidebar_content(parent : view::View, app : App, is_mobile : Bool) -> Un
   />
 }
 
-fn build_sidebar_loop_row(
-  slot : view::View,
-  app : App,
-  id_sig : signals::Signal[String],
-  tall : Bool,
-) -> Unit {
+fn build_desktop_nav_row(slot : view::View, app : App, id_sig : signals::Signal[String]) -> Unit {
   let id = id_sig.untracked()
   let _ = DsNavItem(
     slot,
@@ -219,6 +238,12 @@ fn build_sidebar_loop_row(
         None => ""
       }
     },
+    stage_txt=fn() {
+      match app.find_loop(id) {
+        Some(item) => loop_core::stage_short_label(item)
+        None => ""
+      }
+    },
     metric=fn() {
       match app.find_loop(id) {
         Some(item) => "\{item.current_value}"
@@ -226,51 +251,15 @@ fn build_sidebar_loop_row(
       }
     },
     selected=fn() { app.selected_id.get() == id },
-    tall=tall,
   )
 }
 
-// ── Action Predicates ──
-fn can_pause_selected(app : App) -> Bool {
-  match app.selected_loop() {
-    Some(item) =>
-    match item.stage {
-      loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted => false
-      _ => !app.is_busy()
-    }
-    None => false
-  }
-}
-
-fn can_advance_selected(app : App) -> Bool {
-  match app.selected_loop() {
-    Some(item) =>
-    match item.stage {
-      loop_core::LoopStage::Paused | loop_core::LoopStage::Converged | loop_core::LoopStage::Exhausted | loop_core::LoopStage::Building => false
-      _ => !app.is_busy()
-    }
-    None => false
-  }
-}
-
-fn pause_label_selected(app : App) -> String {
-  match app.selected_loop() {
-    Some(item) =>
-    match item.stage {
-      loop_core::LoopStage::Paused => "Resume"
-      _ => "Pause"
-    }
-    None => "Pause"
-  }
-}
-
-// ── Desktop Detail Sheet ──
 fn build_desktop_detail_sheet(sheet : view::View, app : App) -> Unit {
   <ui::Col
     in={sheet}
     fill
     children={fn(col : view::View) -> Unit {
-      // Crisp 48px breadcrumb & action bar
+      // Top Breadcrumb Bar (shows repo path — zero duplicate loop title!)
       <ui::Row
         in={col}
         height={header_h}
@@ -293,13 +282,13 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App) -> Unit {
                 in={crumb}
                 text=>{
                   match app.selected_loop() {
-                    Some(item) => item.name
+                    Some(item) => item.repo
                     None => "Overview"
                   }
                 }
                 size={t_base}
                 weight={500}
-                ink=>{pal(app).text_primary}
+                ink=>{pal(app).text_secondary}
                 shrinks
               />
             }}
@@ -327,38 +316,35 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App) -> Unit {
       />
       HLine(col, app)
 
+      // Pinned Error Notice directly under top bar (always visible regardless of scroll!)
+      DsErrorBanner(col, app, inset_x=s20, inset_y=s12)
+
+      // Split Body: Centered Reading Canvas + 0.5px Divider + 240px Properties Rail
       let _ = col.box(fn(body_wrap : view::View) -> Unit {
         let _ = body_wrap.fill()
         body_wrap.pick(
           fn() {
             let rev = app.detail_rev.get()
             let sel = app.selected_id.get()
+            let has_err = app.error_banner.get() != ""
             match app.current_detail_untracked() {
               Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}"
-              _ => if sel == "" { "empty" } else { "loading:\{sel}" }
+              _ => if sel == "" { if has_err { "error_empty" } else { "empty" } } else { "loading:\{sel}" }
             }
           },
           fn(v : view::View, key : String) -> Unit {
             let _ = v.fill()
             if key == "empty" {
-              <ui::Col
-                in={v}
-                pad_x={g32}
-                pad_y={g24}
-                gap={s16}
-                children={fn(ec : view::View) -> Unit {
-                  DsErrorBanner(ec, app)
-                  build_welcome_empty(ec, app)
-                }}
-              />
+              build_welcome_empty(v, app, false)
+            } else if key == "error_empty" {
+              ()
             } else if key.starts_with("loading:") {
               <ui::Col
                 in={v}
                 pad_x={g32}
                 pad_y={g24}
-                gap={s16}
+                gap={s12}
                 children={fn(lc : view::View) -> Unit {
-                  DsErrorBanner(lc, app)
                   <Words in={lc} text=>{"Loading loop telemetry…"} size={t_base} ink=>{pal(app).text_tertiary} />
                 }}
               />
@@ -381,17 +367,30 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
     in={parent}
     fill
     children={fn(row : view::View) -> Unit {
+      // Main Centered Editorial Canvas (Linear-style continuous causal timeline)
       let _ = row.box(fn(main_wrap : view::View) -> Unit {
         let _ = main_wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = ui::scroll_box(main_wrap, fn(sc : view::View) -> Unit {
-          <ui::Col
+          <ui::Row
             in={sc}
             pad_x={g32}
             pad_y={g24}
-            gap={s20}
-            children={fn(c : view::View) -> Unit {
-              DsErrorBanner(c, app)
-              build_work_canvas(c, app, detail, false)
+            along={.Start}
+            children={fn(center_row : view::View) -> Unit {
+              <ui::Spacer in={center_row} />
+              let canvas = <ui::Col
+                in={center_row}
+                grow={1.0}
+                shrink={1.0}
+                min_width={0.0}
+                gap={s20}
+                children={fn(c : view::View) -> Unit {
+                  build_desktop_canvas(c, app, detail)
+                  <ui::Box in={c} height={g24} rigid />
+                }}
+              />
+              let _ = canvas.max_width(view::Live::Is(Some(canvas_max_w)))
+              <ui::Spacer in={center_row} />
             }}
           />
         })
@@ -399,6 +398,7 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
 
       VLine(row, app)
 
+      // Right Canonical Properties & Pipeline Rail (240px)
       let _ = row.box(fn(rail_wrap : view::View) -> Unit {
         let _ = rail_wrap.width(view::Live::Is(Some(inspector_w))).shrink(view::Live::Is(0.0))
         let _ = ui::scroll_box(rail_wrap, fn(sc : view::View) -> Unit {
@@ -409,116 +409,7 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
   />
 }
 
-// ── Mobile Detail View ──
-fn build_mobile_detail(parent : view::View, app : App) -> Unit {
-  <ui::Col
-    in={parent}
-    fill
-    children={fn(col : view::View) -> Unit {
-      <ui::Row
-        in={col}
-        height={header_h}
-        pad_x={s12}
-        gap={s8}
-        align={.Middle}
-        rigid
-        children={fn(bar : view::View) -> Unit {
-          <DsButton in={bar} app={app} label=>{"← Loops"} size={.Sm} tone={.Tertiary} on_press=>{app.back_to_list()} />
-          <ui::Spacer in={bar} />
-          <DsButton
-            in={bar}
-            app={app}
-            label=>{pause_label_selected(app)}
-            size={.Sm}
-            tone={.Secondary}
-            disabled=>{!can_pause_selected(app)}
-            on_press=>{app.pause_or_resume_selected()}
-          />
-          <DsButton
-            in={bar}
-            app={app}
-            label=>{"Advance"}
-            size={.Sm}
-            tone={.Primary}
-            disabled=>{!can_advance_selected(app)}
-            on_press=>{app.advance_selected()}
-          />
-        }}
-      />
-      HLine(col, app)
-
-      let _ = col.box(fn(body_wrap : view::View) -> Unit {
-        let _ = body_wrap.fill()
-        let _ = ui::scroll_box(body_wrap, fn(sc : view::View) -> Unit {
-          <ui::Col
-            in={sc}
-            pad_x={s16}
-            pad_y={s16}
-            gap={s16}
-            children={fn(c : view::View) -> Unit {
-              DsErrorBanner(c, app)
-              let _ = c.box(fn(slot : view::View) -> Unit {
-                slot.pick(
-                  fn() {
-                    let rev = app.detail_rev.get()
-                    let sel = app.selected_id.get()
-                    match app.current_detail_untracked() {
-                      Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}"
-                      _ => if sel == "" { "empty" } else { "loading:\{sel}" }
-                    }
-                  },
-                  fn(v : view::View, key : String) -> Unit {
-                    if key == "empty" {
-                      build_welcome_empty(v, app)
-                    } else if key.starts_with("loading:") {
-                      <Words in={v} text=>{"Loading loop telemetry…"} size={t_base} ink=>{pal(app).text_tertiary} />
-                    } else {
-                      match app.current_detail_untracked() {
-                        Some(detail) => build_work_canvas(v, app, detail, true)
-                        None => ()
-                      }
-                    }
-                  },
-                  at_once=true,
-                )
-              })
-              <ui::Box in={c} height={g24} rigid />
-            }}
-          />
-        })
-      })
-    }}
-  />
-}
-
-fn build_welcome_empty(parent : view::View, app : App) -> Unit {
-  let _ = parent.box(fn(center_wrap : view::View) -> Unit {
-    let _ = center_wrap.fill().center()
-    let box = center_wrap.box(fn(col : view::View) -> Unit {
-      let _ = col.max_width(view::Live::Is(Some(420.0))).gap(view::Live::Is(s12)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-      <Words in={col} text=>{"Continuous Product Optimization"} size={t_title} weight={500} ink=>{pal(app).text_primary} />
-      <Words
-        in={col}
-        text=>{"Signals synthesize into prioritized suggestions, solution plans, isolated sandbox pull requests, and post-merge reflections. Every pull request stays human-gated."}
-        size={t_base}
-        ink=>{pal(app).text_secondary}
-        wrap
-      />
-      <ui::Row in={col} gap={s8} align={.Middle} rigid>
-        <DsButton app={app} label=>{"Create First Loop"} size={.Sm} tone={.Primary} on_press=>{app.open_create()} />
-      </ui::Row>
-    })
-    let _ = box
-  })
-}
-
-// ── Main Work Canvas (Gestalt grouping: Title, Telemetry, Tabs, Stage Rows) ──
-fn build_work_canvas(
-  parent : view::View,
-  app : App,
-  detail : loop_core::LoopDetail,
-  compact : Bool,
-) -> Unit {
+fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
   let item = detail.loop_item
   let pct = loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)
   let delta_str = loop_core::metric_delta_text(item.baseline_value, item.current_value)
@@ -531,137 +422,79 @@ fn build_work_canvas(
       loop_core::MetricVerdict::Neutral => p.text_tertiary
     }
   }
-  let step = loop_core::pipeline_step(item.stage)
-  let converged = item.stage == loop_core::LoopStage::Converged
 
+  // 1. Clean Editorial Title + Inline Metric Trajectory (flush on canvas, zero KPI widget box!)
   <ui::Col
     in={parent}
-    gap={s20}
-    children={fn(col : view::View) -> Unit {
-      // Clean Title + Repository subtitle (zero middle-dot chains)
-      <ui::Col in={col} gap={s4} rigid>
-        <Words text=>{item.name} size={t_title} weight={500} ink=>{pal(app).text_primary} wrap />
-        <Words text=>{item.repo} size={t_base} ink=>{pal(app).text_tertiary} />
-      </ui::Col>
-
-      // Telemetry Strip (crisp white surface + 0.5px border + Shadow::Xs)
-      let _ = col.box(fn(box : view::View) -> Unit {
-        let _ = box
-        .padding(view::Live::Is((s16, s16, s16, s16)))
-        .radius(view::Live::Is(r_md))
-        .ground(view::Live::By(fn() { pal(app).bg_primary }))
-        .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
-        .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
-        let _ = box.says(view::Live::Is(Some(view::said(view::Role::Group, label="Metric Progress"))))
-        if compact {
-          <ui::Col
-            in={box}
-            gap={s12}
-            children={fn(sc : view::View) -> Unit {
-              <ui::Row in={sc} gap={s8} align={.End} rigid>
-                <Words text=>{"\{item.current_value}"} size={t_title} weight={500} ink=>{pal(app).text_primary} tabular />
-                <Words text=>{delta_str} size={t_base} weight={500} ink={delta_ink} tabular />
-                <ui::Spacer />
-                <Words text=>{"\{pct}% toward \{item.target_value}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
-              </ui::Row>
-              <DsChart in={sc} app={app} detail={detail} height={56.0} />
-              <ui::Row in={sc} gap={s8} align={.Middle} rigid>
-                <Words text=>{"Baseline \{item.baseline_value}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
-                <ui::Spacer />
-                <Words text=>{"Current \{item.current_value}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
-              </ui::Row>
-            }}
-          />
-        } else {
-          <ui::Row
-            in={box}
-            gap={g24}
-            align={.Middle}
-            children={fn(sr : view::View) -> Unit {
-              let _ = sr.box(fn(stats : view::View) -> Unit {
-                let _ = stats.width(view::Live::Is(Some(176.0))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(s4))
-                <Words in={stats} text=>{item.metric_name} size={t_sm} ink=>{pal(app).text_quaternary} />
-                <ui::Row in={stats} gap={s8} align={.End} rigid>
-                  <Words text=>{"\{item.current_value}"} size={t_title} weight={500} ink=>{pal(app).text_primary} tabular />
-                  <Words text=>{delta_str} size={t_base} weight={500} ink={delta_ink} tabular />
-                </ui::Row>
-                <Words
-                  in={stats}
-                  text=>{"\{pct}% toward \{item.target_value}"}
-                  size={t_sm}
-                  ink=>{pal(app).text_quaternary}
-                  tabular
-                />
-              })
-              let _ = sr.box(fn(ch : view::View) -> Unit {
-                let _ = ch.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s4))
-                <DsChart in={ch} app={app} detail={detail} height={60.0} />
-                <ui::Row in={ch} gap={s8} align={.Middle} rigid>
-                  <Words text=>{"Baseline \{item.baseline_value}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
-                  <ui::Spacer />
-                  <Words text=>{"Current \{item.current_value}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
-                </ui::Row>
-              })
-            }}
-          />
-        }
-      })
-
-      // Compact Pipeline Summary on mobile
-      if compact {
-        let _ = col.box(fn(ms : view::View) -> Unit {
-          let _ = ms
-          .padding(view::Live::Is((s16, s12, s16, s12)))
-          .radius(view::Live::Is(r_md))
-          .ground(view::Live::By(fn() { pal(app).bg_primary }))
-          .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
-          .gap(view::Live::Is(s8))
-          <ui::Row in={ms} gap={s8} align={.Middle} rigid>
-            <Words text=>{loop_core::stage_label(item.stage)} size={t_base} weight={500} ink=>{pal(app).text_primary} />
-            <ui::Spacer />
-            <Words text=>{"Cycle \{item.cycle} of \{item.max_cycles}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
-          </ui::Row>
-          DsPipelineList(ms, app, step, converged)
-        })
-      }
-
-      // Monochrome Tab Bar + Hairline
+    gap={s12}
+    children={fn(hdr : view::View) -> Unit {
+      let _ = hdr.says(view::Live::Is(Some(view::said(view::Role::Group, label="Metric Progress"))))
+      <Words in={hdr} text=>{item.name} size={t_title} weight={500} ink=>{pal(app).text_primary} wrap />
+      <ui::Row in={hdr} gap={s12} align={.End} rigid>
+        <Words text=>{"\{item.current_value}"} size={t_title} weight={500} ink=>{pal(app).text_primary} tabular />
+        <Words text=>{delta_str} size={t_base} weight={500} ink={delta_ink} tabular />
+        <ui::Spacer />
+        <Words text=>{"\{item.metric_name}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
+        <Words text=>{"\{pct}% toward \{item.target_value}"} size={t_sm} ink=>{pal(app).text_tertiary} tabular />
+      </ui::Row>
       <ui::Col
-        in={col}
-        gap={s0}
-        children={fn(tab_wrap : view::View) -> Unit {
-          <ui::Row
-            in={tab_wrap}
-            gap={if compact { s4 } else { s12 }}
-            align={.Middle}
-            rigid
-            children={fn(tr : view::View) -> Unit {
-              let _ = DsTab(tr, app, label="Builds", count=detail.runs.length(), selected=fn() { app.stage_tab.get() == 0 }, on_press=fn() { app.stage_tab.set(0) }, compact=compact)
-              let _ = DsTab(tr, app, label="Suggestions", count=detail.suggestions.length(), selected=fn() { app.stage_tab.get() == 1 }, on_press=fn() { app.stage_tab.set(1) }, compact=compact)
-              let _ = DsTab(tr, app, label="Solutions", count=detail.solutions.length(), selected=fn() { app.stage_tab.get() == 2 }, on_press=fn() { app.stage_tab.set(2) }, compact=compact)
-              let _ = DsTab(tr, app, label="Reflections", count=detail.reflections.length(), selected=fn() { app.stage_tab.get() == 3 }, on_press=fn() { app.stage_tab.set(3) }, compact=compact)
-              let _ = DsTab(tr, app, label="Signals", count=detail.signals.length(), selected=fn() { app.stage_tab.get() == 4 }, on_press=fn() { app.stage_tab.set(4) }, compact=compact)
-            }}
-          />
-          HLine(tab_wrap, app)
+        in={hdr}
+        gap={s4}
+        children={fn(ch : view::View) -> Unit {
+          <DsChart in={ch} app={app} detail={detail} height={44.0} />
+          <ui::Row in={ch} gap={s8} align={.Middle} rigid>
+            <Words text=>{"Baseline \{item.baseline_value}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
+            <ui::Spacer />
+            <Words text=>{"Current \{item.current_value}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
+          </ui::Row>
         }}
       />
+    }}
+  />
 
-      // Active Tab Pane
-      let _ = col.box(fn(tab_body : view::View) -> Unit {
-        tab_body.pick(
+  // 2. Single Actionable Human Gate Card (ONLY when a PR is awaiting human merge)
+  for run in detail.runs {
+    if run.status == "pr_opened" {
+      build_human_gate_card(parent, app, detail, run, false)
+    }
+  }
+
+  HLine(parent, app)
+
+  // 3. Continuous Causal Activity Stream (All by default, quiet filter controls)
+  <ui::Col
+    in={parent}
+    gap={s16}
+    children={fn(act : view::View) -> Unit {
+      <ui::Row
+        in={act}
+        gap={s4}
+        align={.Middle}
+        rigid
+        children={fn(bar : view::View) -> Unit {
+          <Words in={bar} text=>{"Activity"} size={t_base} weight={500} ink=>{pal(app).text_primary} />
+          <ui::Spacer in={bar} />
+          let _ = DsFilterTab(bar, app, label="All", selected=fn() { app.stage_tab.get() == 0 }, on_press=fn() { app.stage_tab.set(0) })
+          let _ = DsFilterTab(bar, app, label="Builds", selected=fn() { app.stage_tab.get() == 1 }, on_press=fn() { app.stage_tab.set(1) })
+          let _ = DsFilterTab(bar, app, label="Proposals", selected=fn() { app.stage_tab.get() == 2 }, on_press=fn() { app.stage_tab.set(2) })
+          let _ = DsFilterTab(bar, app, label="Reflections", selected=fn() { app.stage_tab.get() == 3 }, on_press=fn() { app.stage_tab.set(3) })
+          let _ = DsFilterTab(bar, app, label="Signals", selected=fn() { app.stage_tab.get() == 4 }, on_press=fn() { app.stage_tab.set(4) })
+        }}
+      />
+      let _ = act.box(fn(stream : view::View) -> Unit {
+        stream.pick(
           fn() { app.stage_tab.get() },
           fn(v : view::View, tab : Int) -> Unit {
             if tab == 0 {
-              build_runs_pane(v, app, detail, compact)
+              build_unified_timeline(v, app, detail, false)
             } else if tab == 1 {
-              build_suggestions_pane(v, app, detail)
+              build_runs_list(v, app, detail, false)
             } else if tab == 2 {
-              build_solutions_pane(v, app, detail)
+              build_proposals_list(v, app, detail, false)
             } else if tab == 3 {
-              build_reflections_pane(v, app, detail)
+              build_reflections_list(v, app, detail, false)
             } else {
-              build_signals_pane(v, app, detail)
+              build_signals_list(v, app, detail, false, 99)
             }
           },
           at_once=true,
@@ -671,7 +504,6 @@ fn build_work_canvas(
   />
 }
 
-// ── Right Inspector Rail (Pipeline + Properties) ──
 fn build_inspector_rail(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
   let item = detail.loop_item
   let step = loop_core::pipeline_step(item.stage)
@@ -712,122 +544,482 @@ fn build_inspector_rail(parent : view::View, app : App, detail : loop_core::Loop
   />
 }
 
-// ── Stage Panes (Clean Gestalt Rows, Zero Nested Card Clutter) ──
-fn build_runs_pane(
-  parent : view::View,
-  app : App,
-  detail : loop_core::LoopDetail,
-  compact : Bool,
-) -> Unit {
+// ══════════════════════════════════════════════════════════════════════════════
+// MOBILE-NATIVE iOS HIG SHELL (< 820px, 390×844)
+// ══════════════════════════════════════════════════════════════════════════════
+fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
+  let _ = parent.ground(view::Live::By(fn() { pal(app).bg_mobile_grouped }))
+  <lg::PageShell
+    in={parent}
+    header_height={52.0}
+    top_edge_blur={true}
+    trailing={fn(tr : view::View) -> Unit {
+      <lg::BarPillGroup in={tr} height={38.0} label="Loop Actions">
+        <lg::Button flat ghost height={32.0} pad_x={8.0} label="New Loop" on_press=>{app.open_create()}>
+          <lg::Icon kind={.Plus} size={16.0} color_by=>{pal(app).text_primary} />
+        </lg::Button>
+        <lg::Button flat ghost height={32.0} pad_x={8.0} label="API Token" on_press=>{app.open_token()}>
+          <lg::Icon kind={.Lock} size={15.0} color_by=>{pal(app).text_secondary} />
+        </lg::Button>
+        <lg::Button flat ghost height={32.0} pad_x={8.0} label="Toggle Theme" on_press=>{app.toggle_dark()}>
+          <lg::Icon kind={.Sun} size={16.0} color_by=>{pal(app).text_secondary} />
+        </lg::Button>
+      </lg::BarPillGroup>
+    }}
+    children={fn(feed : view::View) -> Unit {
+      <ui::Col
+        in={feed}
+        pad_x={s16}
+        pad_y={s8}
+        gap={s16}
+        children={fn(col : view::View) -> Unit {
+          // iOS Large Title + subtle status line
+          <ui::Col in={col} gap={s4} rigid>
+            <Words text=>{"Open Loop"} size={tm_title} weight={500} ink=>{pal(app).text_primary} />
+            <ui::Row gap={s8} align={.Middle} rigid>
+              <Words text=>{"Human PR gate"} size={tm_sm} ink=>{pal(app).text_tertiary} />
+              <ui::Spacer />
+              <Words text=>{app.status_line.get()} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
+            </ui::Row>
+          </ui::Col>
+
+          DsErrorBanner(col, app)
+
+          // Native iOS InsetGrouped List Card
+          let _ = col.box(fn(slot : view::View) -> Unit {
+            slot.pick(
+              fn() {
+                let rev = app.loops_rev.get()
+                if app.has_loops() {
+                  rev
+                } else if app.error_banner.get() == "" {
+                  -1
+                } else {
+                  -2
+                }
+              },
+              fn(v : view::View, mode : Int) -> Unit {
+                if mode > 0 {
+                  let group = v.box(fn(g : view::View) -> Unit {
+                    let _ = g
+                    .radius(view::Live::Is(r_mobile_group))
+                    .clips(view::Live::Is(true))
+                    .ground(view::Live::By(fn() { pal(app).bg_primary }))
+                    .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+                    .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
+                    let mut idx = 0
+                    for item in app.loops_data.v {
+                      if idx > 0 {
+                        HLine(g, app, inset_left=s16)
+                      }
+                      let loop_id = item.id
+                      let _ = MobileListRow(
+                        g,
+                        app,
+                        label=fn() {
+                          match app.find_loop(loop_id) {
+                            Some(it) => it.name
+                            None => loop_id
+                          }
+                        },
+                        on_press=fn() { app.select_loop(loop_id) },
+                        title=fn() {
+                          match app.find_loop(loop_id) {
+                            Some(it) => it.name
+                            None => ""
+                          }
+                        },
+                        subtitle=fn() {
+                          match app.find_loop(loop_id) {
+                            Some(it) => loop_core::stage_label(it.stage)
+                            None => ""
+                          }
+                        },
+                        metric=fn() {
+                          match app.find_loop(loop_id) {
+                            Some(it) => "\{it.current_value}"
+                            None => ""
+                          }
+                        },
+                      )
+                      idx = idx + 1
+                    }
+                  })
+                  let _ = group
+                } else if mode == -1 {
+                  build_welcome_empty(v, app, true)
+                }
+              },
+              at_once=true,
+            )
+          })
+
+          <ui::Box in={col} height={g32} rigid />
+        }}
+      />
+    }}
+  />
+}
+
+fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
+  let _ = parent.ground(view::Live::By(fn() { pal(app).bg_mobile_grouped }))
+  <lg::PageShell
+    in={parent}
+    header_height={52.0}
+    top_edge_blur={true}
+    leading={fn(ld : view::View) -> Unit {
+      <lg::BackButton in={ld} label="Loops" on_press=>{app.back_to_list()} />
+    }}
+    trailing={fn(tr : view::View) -> Unit {
+      <ui::Row in={tr} gap={s8} align={.Middle} rigid>
+        <lg::BarPillGroup height={38.0} label="Loop Controls">
+          <lg::Button
+            flat
+            ghost
+            height={32.0}
+            pad_x={10.0}
+            label_by=>{pause_label_selected(app)}
+            disabled_by=>{!can_pause_selected(app)}
+            on_press=>{app.pause_or_resume_selected()}
+          />
+        </lg::BarPillGroup>
+        <lg::Button
+          label="Advance"
+          prominent
+          height={38.0}
+          disabled_by=>{!can_advance_selected(app)}
+          on_press=>{app.advance_selected()}
+        />
+      </ui::Row>
+    }}
+    children={fn(feed : view::View) -> Unit {
+      <ui::Col
+        in={feed}
+        pad_x={s16}
+        pad_y={s8}
+        gap={s16}
+        children={fn(col : view::View) -> Unit {
+          // Always visible right below floating iOS nav bar
+          DsErrorBanner(col, app)
+
+          let _ = col.box(fn(slot : view::View) -> Unit {
+            slot.pick(
+              fn() {
+                let rev = app.detail_rev.get()
+                let sel = app.selected_id.get()
+                match app.current_detail_untracked() {
+                  Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}"
+                  _ => if sel == "" { "empty" } else { "loading:\{sel}" }
+                }
+              },
+              fn(v : view::View, key : String) -> Unit {
+                if key == "empty" {
+                  build_welcome_empty(v, app, true)
+                } else if key.starts_with("loading:") {
+                  <Words in={v} text=>{"Loading loop telemetry…"} size={tm_base} ink=>{pal(app).text_tertiary} />
+                } else {
+                  match app.current_detail_untracked() {
+                    Some(detail) => build_mobile_detail_body(v, app, detail)
+                    None => ()
+                  }
+                }
+              },
+              at_once=true,
+            )
+          })
+
+          // Safe-area bottom inset so bottom controls never clip
+          <ui::Box in={col} height={g32} rigid />
+        }}
+      />
+    }}
+  />
+}
+
+fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
+  let item = detail.loop_item
+  let pct = loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)
+  let delta_str = loop_core::metric_delta_text(item.baseline_value, item.current_value)
+  let verdict = loop_core::evaluate_verdict(item.baseline_value, item.current_value, item.target_value)
+  let delta_ink = fn() -> Int64 {
+    let p = pal(app)
+    match verdict {
+      loop_core::MetricVerdict::Improved => p.success
+      loop_core::MetricVerdict::Regressed => p.error
+      loop_core::MetricVerdict::Neutral => p.text_tertiary
+    }
+  }
+  let sandbox_lbl = if item.sandbox_driver == "l4es" { "L4ES microVM" } else { "Local isolated" }
+
   <ui::Col
     in={parent}
     gap={s16}
     children={fn(col : view::View) -> Unit {
-      if detail.runs.length() == 0 {
+      // 1. iOS Header Block
+      <ui::Col in={col} gap={s4} rigid>
+        <Words text=>{item.name} size={tm_title} weight={500} ink=>{pal(app).text_primary} wrap />
+        <ui::Row gap={s8} align={.Middle} rigid>
+          <Words text=>{item.repo} size={tm_sm} ink=>{pal(app).text_tertiary} />
+          <ui::Spacer />
+          <Words text=>{loop_core::stage_label(item.stage)} size={tm_sm} weight={500} ink=>{pal(app).text_secondary} />
+        </ui::Row>
+      </ui::Col>
+
+      // 2. Compact Grouped Telemetry Card
+      let _ = col.box(fn(card : view::View) -> Unit {
+        let _ = card
+        .padding(view::Live::Is((s16, s12, s16, s12)))
+        .gap(view::Live::Is(s10))
+        .radius(view::Live::Is(r_mobile_group))
+        .ground(view::Live::By(fn() { pal(app).bg_primary }))
+        .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+        .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
+        <ui::Row in={card} gap={s8} align={.End} rigid>
+          <Words text=>{"\{item.current_value}"} size={tm_title} weight={500} ink=>{pal(app).text_primary} tabular />
+          <Words text=>{delta_str} size={tm_sm} weight={500} ink={delta_ink} tabular />
+          <ui::Spacer />
+          <Words text=>{"\{pct}% toward \{item.target_value}"} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
+        </ui::Row>
+        <DsChart in={card} app={app} detail={detail} height={44.0} />
+        <ui::Row in={card} gap={s8} align={.Middle} rigid>
+          <Words text=>{"Baseline \{item.baseline_value}"} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
+          <ui::Spacer />
+          <Words text=>{"Current \{item.current_value}"} size={tm_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
+        </ui::Row>
+      })
+
+      // 3. Primary Human Action Card ABOVE THE FOLD (44pt thumb-friendly input & CTA)
+      for run in detail.runs {
+        if run.status == "pr_opened" {
+          build_human_gate_card(col, app, detail, run, true)
+        }
+      }
+
+      // 4. Native Grouped Activity Card
+      <ui::Col
+        in={col}
+        gap={s8}
+        children={fn(ac : view::View) -> Unit {
+          <ui::Row in={ac} pad_x={s4} rigid>
+            <SectionLabel app={app} text="Activity" size={tm_sm} />
+          </ui::Row>
+          let _ = ac.box(fn(card : view::View) -> Unit {
+            let _ = card
+            .padding(view::Live::Is((s16, s12, s16, s12)))
+            .radius(view::Live::Is(r_mobile_group))
+            .ground(view::Live::By(fn() { pal(app).bg_primary }))
+            .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+            .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
+            build_unified_timeline(card, app, detail, true)
+          })
+        }}
+      />
+
+      // 5. Native iOS InsetGrouped Properties Section
+      <ui::Col
+        in={col}
+        gap={s8}
+        children={fn(pc : view::View) -> Unit {
+          <ui::Row in={pc} pad_x={s4} rigid>
+            <SectionLabel app={app} text="Properties" size={tm_sm} />
+          </ui::Row>
+          let _ = pc.box(fn(card : view::View) -> Unit {
+            let _ = card
+            .padding(view::Live::Is((s16, s4, s16, s4)))
+            .radius(view::Live::Is(r_mobile_group))
+            .ground(view::Live::By(fn() { pal(app).bg_primary }))
+            .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+            .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
+            DsPropRow(card, app, "Metric", item.metric_name, mobile=true)
+            HLine(card, app)
+            DsPropRow(card, app, "Target", "\{item.target_value}", positive=true, mobile=true)
+            HLine(card, app)
+            DsPropRow(card, app, "Baseline", "\{item.baseline_value}", mobile=true)
+            HLine(card, app)
+            DsPropRow(card, app, "Cadence", loop_core::cadence_label(item.cadence_ms), mobile=true)
+            HLine(card, app)
+            DsPropRow(card, app, "Sandbox", sandbox_lbl, mobile=true)
+            HLine(card, app)
+            DsPropRow(card, app, "Cycle", "\{item.cycle} / \{item.max_cycles}", mobile=true)
+            HLine(card, app)
+            DsPropRow(card, app, "Merge gate", "Human only", mobile=true)
+          })
+        }}
+      />
+    }}
+  />
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SHARED CAUSAL WORKFLOW COMPONENTS (Human PR Gate + Unified Activity Timeline)
+// ══════════════════════════════════════════════════════════════════════════════
+fn build_human_gate_card(
+  parent : view::View,
+  app : App,
+  detail : loop_core::LoopDetail,
+  run : loop_core::BuildRunItem,
+  mobile : Bool,
+) -> Unit {
+  let run_id = run.id
+  let pr_title = match detail.loop_item.active_pr_number {
+    Some(n) => "PR #\{n}"
+    None => "Cycle \{run.cycle} pull request"
+  }
+  let body_sz = if mobile { tm_base } else { t_base }
+  let sub_sz = if mobile { tm_sm } else { t_sm }
+  let rad = if mobile { r_mobile_group } else { r_md }
+
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .padding(view::Live::Is((s16, s16, s16, s16)))
+    .gap(view::Live::Is(s10))
+    .radius(view::Live::Is(rad))
+    .ground(view::Live::By(fn() { pal(app).bg_primary }))
+    .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+    .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
+
+    <ui::Row
+      in={card}
+      gap={s8}
+      align={.Middle}
+      rigid
+      children={fn(top : view::View) -> Unit {
+        <Words in={top} text=>{pr_title} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
+        <Words in={top} text=>{run.branch} size={sub_sz} ink=>{pal(app).text_quaternary} shrinks />
+        <ui::Spacer in={top} />
+        <Words in={top} text=>{"Awaiting review"} size={sub_sz} weight={500} ink=>{pal(app).text_secondary} />
+      }}
+    />
+    if run.test_summary != "" {
+      <Words in={card} text=>{run.test_summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
+    }
+    match run.pr_url {
+      Some(u) if u != "" =>
+      if loop_core::is_http_url(u) {
+        let _ = DsLink(card, app, u, size=body_sz, on_press=fn() { app.open_pr_url(u) })
+      } else {
+        <Words in={card} text=>{u} size={sub_sz} ink=>{pal(app).text_quaternary} wrap />
+      }
+      _ => ()
+    }
+    HLine(card, app)
+    <ui::Col
+      in={card}
+      gap={s8}
+      children={fn(mg : view::View) -> Unit {
         <Words
-          in={col}
-          text=>{"No sandbox build runs yet. Approve a solution to start a build and open a pull request."}
-          size={t_base}
+          in={mg}
+          text=>{"Open Loop never auto-merges. Paste the verified merge commit SHA after reviewing."}
+          size={sub_sz}
           ink=>{pal(app).text_tertiary}
           wrap
         />
+        if mobile {
+          <ui::Col
+            in={mg}
+            gap={s10}
+            children={fn(mc : view::View) -> Unit {
+              let _ = DsField(mc, app, app.field_merge_sha, placeholder="Verified merge commit SHA", label="Merge commit SHA", touch=true)
+              <ui::Row in={mc} rigid>
+                <DsButton
+                  app={app}
+                  label=>{"Record Human Merge"}
+                  size={.Touch}
+                  tone={.Primary}
+                  full_width
+                  disabled=>{app.is_busy()}
+                  on_press=>{app.record_merge(run_id)}
+                />
+              </ui::Row>
+            }}
+          />
+        } else {
+          <ui::Row
+            in={mg}
+            gap={s8}
+            align={.Middle}
+            children={fn(mr : view::View) -> Unit {
+              let f = DsField(mr, app, app.field_merge_sha, placeholder="Verified merge commit SHA (7-40 hex)", label="Merge commit SHA")
+              let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = DsButton(
+                mr,
+                app=app,
+                label=fn() { "Record Human Merge" },
+                size=BtnSize::Sm,
+                tone=BtnTone::Primary,
+                disabled=fn() { app.is_busy() },
+                on_press=fn() { app.record_merge(run_id) },
+              )
+            }}
+          />
+        }
+      }}
+    />
+  })
+}
+
+fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
+  let mut has_prev = false
+  <ui::Col
+    in={parent}
+    gap={s16}
+    children={fn(col : view::View) -> Unit {
+      if detail.solutions.length() > 0 {
+        build_proposals_list(col, app, detail, mobile)
+        has_prev = true
+      } else if detail.suggestions.length() > 0 {
+        build_proposals_list(col, app, detail, mobile)
+        has_prev = true
+      }
+      if detail.reflections.length() > 0 {
+        if has_prev { HLine(col, app) }
+        build_reflections_list(col, app, detail, mobile)
+        has_prev = true
+      }
+      if detail.signals.length() > 0 {
+        if has_prev { HLine(col, app) }
+        build_signals_list(col, app, detail, mobile, 4)
+        has_prev = true
+      }
+      if !has_prev {
+        <Words
+          in={col}
+          text=>{"No cycle activity yet. Advance the loop or ingest live signals via /mcp."}
+          size={if mobile { tm_base } else { t_base }}
+          ink=>{pal(app).text_tertiary}
+          wrap
+        />
+      }
+    }}
+  />
+}
+
+fn build_runs_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
+  let body_sz = if mobile { tm_base } else { t_base }
+  let sub_sz = if mobile { tm_sm } else { t_sm }
+  <ui::Col
+    in={parent}
+    gap={s12}
+    children={fn(col : view::View) -> Unit {
+      if detail.runs.length() == 0 {
+        <Words in={col} text=>{"No sandbox builds yet. Approve a solution to start a build."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
       } else {
         let mut idx = 0
         for run in detail.runs {
-          if idx > 0 {
-            HLine(col, app)
-          }
-          let run_id = run.id
-          let pr_title = match detail.loop_item.active_pr_number {
-            Some(n) if run.status == "pr_opened" => "PR #\{n}"
-            _ => "Cycle \{run.cycle} build"
-          }
+          if idx > 0 { HLine(col, app) }
           let status_txt = if run.status == "pr_opened" { "Awaiting review" } else if run.status == "merged" { "Merged" } else { run.status }
-
           <ui::Col
             in={col}
-            gap={s8}
+            gap={s4}
             children={fn(rc : view::View) -> Unit {
-              <ui::Row
-                in={rc}
-                gap={s8}
-                align={.Middle}
-                rigid
-                children={fn(top : view::View) -> Unit {
-                  <Words in={top} text=>{pr_title} size={t_base} weight={500} ink=>{pal(app).text_primary} tabular />
-                  <Words in={top} text=>{run.branch} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
-                  <ui::Spacer in={top} />
-                  <Words in={top} text=>{status_txt} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
-                }}
-              />
+              <ui::Row in={rc} gap={s8} align={.Middle} rigid>
+                <Words text=>{"Cycle \{run.cycle} build"} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
+                <Words text=>{run.branch} size={sub_sz} ink=>{pal(app).text_quaternary} shrinks />
+                <ui::Spacer />
+                <Words text=>{status_txt} size={sub_sz} weight={500} ink=>{pal(app).text_secondary} />
+              </ui::Row>
               if run.test_summary != "" {
-                <Words in={rc} text=>{run.test_summary} size={t_base} ink=>{pal(app).text_secondary} wrap />
-              }
-              match run.pr_url {
-                Some(u) if u != "" =>
-                if loop_core::is_http_url(u) {
-                  let _ = DsLink(rc, app, u, on_press=fn() { app.open_pr_url(u) })
-                } else {
-                  <Words in={rc} text=>{u} size={t_sm} ink=>{pal(app).text_quaternary} wrap />
-                }
-                _ => ()
-              }
-              if run.status == "pr_opened" {
-                <ui::Box in={rc} height={s4} rigid />
-                HLine(rc, app)
-                <ui::Col
-                  in={rc}
-                  pad_y={s8}
-                  gap={s10}
-                  children={fn(mg : view::View) -> Unit {
-                    <Words in={mg} text=>{"Record verified human merge"} size={t_base} weight={500} ink=>{pal(app).text_primary} />
-                    <Words
-                      in={mg}
-                      text=>{"Open Loop never auto-merges. Enter the verified merge commit SHA after reviewing the pull request."}
-                      size={t_sm}
-                      ink=>{pal(app).text_tertiary}
-                      wrap
-                    />
-                    if compact {
-                      <ui::Col
-                        in={mg}
-                        gap={s12}
-                        children={fn(mc : view::View) -> Unit {
-                          let _ = DsField(mc, app, app.field_merge_sha, placeholder="Verified merge commit SHA (7-40 hex)", label="Merge commit SHA")
-                          <ui::Row in={mc} gap={s8} align={.Middle} rigid>
-                            <DsButton
-                              app={app}
-                              label=>{"Record Human Merge"}
-                              size={.Sm}
-                              tone={.Primary}
-                              disabled=>{app.is_busy()}
-                              on_press=>{app.record_merge(run_id)}
-                            />
-                          </ui::Row>
-                        }}
-                      />
-                    } else {
-                      <ui::Row
-                        in={mg}
-                        gap={s8}
-                        align={.Middle}
-                        children={fn(mr : view::View) -> Unit {
-                          let f = DsField(mr, app, app.field_merge_sha, placeholder="Verified merge commit SHA (7-40 hex)", label="Merge commit SHA")
-                          let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                          let _ = DsButton(
-                            mr,
-                            app=app,
-                            label=fn() { "Record Human Merge" },
-                            size=BtnSize::Sm,
-                            tone=BtnTone::Primary,
-                            disabled=fn() { app.is_busy() },
-                            on_press=fn() { app.record_merge(run_id) },
-                          )
-                        }}
-                      />
-                    }
-                  }}
-                />
+                <Words in={rc} text=>{run.test_summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
               }
             }}
           />
@@ -838,115 +1030,90 @@ fn build_runs_pane(
   />
 }
 
-fn build_suggestions_pane(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
+fn build_proposals_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
+  let body_sz = if mobile { tm_base } else { t_base }
+  let sub_sz = if mobile { tm_sm } else { t_sm }
+  let mut idx = 0
   <ui::Col
     in={parent}
     gap={s12}
     children={fn(col : view::View) -> Unit {
-      if detail.suggestions.length() == 0 {
-        <Words
+      for sol in detail.solutions {
+        if idx > 0 { HLine(col, app) }
+        let sol_id = sol.id
+        <ui::Row
           in={col}
-          text=>{"No suggestions synthesized yet. Advance the loop or ingest live signals."}
-          size={t_base}
-          ink=>{pal(app).text_tertiary}
-          wrap
+          gap={s12}
+          along={.Start}
+          children={fn(r : view::View) -> Unit {
+            let _ = r.box(fn(left : view::View) -> Unit {
+              let _ = left.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s4))
+              <Words in={left} text=>{"Solution"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} />
+              <Words in={left} text=>{sol.title} size={body_sz} weight={500} ink=>{pal(app).text_primary} wrap />
+              <Words in={left} text=>{sol.summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
+              <Words in={left} text=>{"Verification: \{sol.verification_plan}"} size={sub_sz} ink=>{pal(app).text_quaternary} wrap />
+            })
+            if sol.status == "approved" {
+              <Words in={r} text=>{"Approved"} size={sub_sz} weight={500} ink=>{pal(app).success} />
+            } else {
+              <DsButton
+                in={r}
+                app={app}
+                label=>{"Approve & Build"}
+                size={.Sm}
+                tone={.Primary}
+                disabled=>{app.is_busy()}
+                on_press=>{app.approve_solution(sol_id)}
+              />
+            }
+          }}
         />
-      } else {
-        let mut idx = 0
-        for s in detail.suggestions {
-          if idx > 0 {
-            HLine(col, app)
-          }
-          let sid = s.id
-          <ui::Row
-            in={col}
-            gap={s12}
-            along={.Start}
-            children={fn(r : view::View) -> Unit {
-              let _ = r.box(fn(left : view::View) -> Unit {
-                let _ = left.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s4))
-                <ui::Row in={left} gap={s8} align={.Middle} rigid>
-                  <Words text=>{s.title} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
-                  <Words text=>{"\{s.confidence_pct}% confidence"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
-                </ui::Row>
-                <Words in={left} text=>{s.rationale} size={t_base} ink=>{pal(app).text_secondary} wrap />
-              })
-              if s.status == "selected" {
-                <Words in={r} text=>{"Selected"} size={t_sm} weight={500} ink=>{pal(app).success} />
-              } else {
-                <DsButton
-                  in={r}
-                  app={app}
-                  label=>{"Select"}
-                  size={.Xs}
-                  tone={.Secondary}
-                  disabled=>{app.is_busy()}
-                  on_press=>{app.select_suggestion(sid)}
-                />
-              }
-            }}
-          />
-          idx = idx + 1
-        }
+        idx = idx + 1
+      }
+      for s in detail.suggestions {
+        if idx > 0 { HLine(col, app) }
+        let sid = s.id
+        <ui::Row
+          in={col}
+          gap={s12}
+          along={.Start}
+          children={fn(r : view::View) -> Unit {
+            let _ = r.box(fn(left : view::View) -> Unit {
+              let _ = left.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s4))
+              <ui::Row in={left} gap={s8} align={.Middle} rigid>
+                <Words text=>{"Suggestion"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} />
+                <Words text=>{"\{s.confidence_pct}% confidence"} size={sub_sz} ink=>{pal(app).text_quaternary} tabular />
+              </ui::Row>
+              <Words in={left} text=>{s.title} size={body_sz} weight={500} ink=>{pal(app).text_primary} wrap />
+              <Words in={left} text=>{s.rationale} size={body_sz} ink=>{pal(app).text_secondary} wrap />
+            })
+            if s.status == "selected" {
+              <Words in={r} text=>{"Selected"} size={sub_sz} weight={500} ink=>{pal(app).success} />
+            } else {
+              <DsButton
+                in={r}
+                app={app}
+                label=>{"Select"}
+                size={.Xs}
+                tone={.Secondary}
+                disabled=>{app.is_busy()}
+                on_press=>{app.select_suggestion(sid)}
+              />
+            }
+          }}
+        />
+        idx = idx + 1
+      }
+      if idx == 0 {
+        <Words in={col} text=>{"No suggestions or solutions yet."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
       }
     }}
   />
 }
 
-fn build_solutions_pane(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
-  <ui::Col
-    in={parent}
-    gap={s12}
-    children={fn(col : view::View) -> Unit {
-      if detail.solutions.length() == 0 {
-        <Words
-          in={col}
-          text=>{"No solution plans yet. Select a suggestion to generate an implementation plan."}
-          size={t_base}
-          ink=>{pal(app).text_tertiary}
-          wrap
-        />
-      } else {
-        let mut idx = 0
-        for sol in detail.solutions {
-          if idx > 0 {
-            HLine(col, app)
-          }
-          let sol_id = sol.id
-          <ui::Row
-            in={col}
-            gap={s12}
-            along={.Start}
-            children={fn(r : view::View) -> Unit {
-              let _ = r.box(fn(left : view::View) -> Unit {
-                let _ = left.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(s4))
-                <Words in={left} text=>{sol.title} size={t_base} weight={500} ink=>{pal(app).text_primary} wrap />
-                <Words in={left} text=>{sol.summary} size={t_base} ink=>{pal(app).text_secondary} wrap />
-                <Words in={left} text=>{"Verification: \{sol.verification_plan}"} size={t_sm} ink=>{pal(app).text_quaternary} wrap />
-              })
-              if sol.status == "approved" {
-                <Words in={r} text=>{"Approved"} size={t_sm} weight={500} ink=>{pal(app).success} />
-              } else {
-                <DsButton
-                  in={r}
-                  app={app}
-                  label=>{"Approve & Build"}
-                  size={.Sm}
-                  tone={.Primary}
-                  disabled=>{app.is_busy()}
-                  on_press=>{app.approve_solution(sol_id)}
-                />
-              }
-            }}
-          />
-          idx = idx + 1
-        }
-      }
-    }}
-  />
-}
-
-fn build_reflections_pane(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
+fn build_reflections_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
+  let body_sz = if mobile { tm_base } else { t_base }
+  let sub_sz = if mobile { tm_sm } else { t_sm }
   <ui::Col
     in={parent}
     gap={s12}
@@ -954,17 +1121,15 @@ fn build_reflections_pane(parent : view::View, app : App, detail : loop_core::Lo
       if detail.reflections.length() == 0 {
         <Words
           in={col}
-          text=>{"No reflections recorded yet. After a verified human merge and fresh sample, Open Loop evaluates the delta here."}
-          size={t_base}
+          text=>{"No reflections yet. After a verified human merge and fresh metric sample, Open Loop evaluates the delta here."}
+          size={body_sz}
           ink=>{pal(app).text_tertiary}
           wrap
         />
       } else {
         let mut idx = 0
         for rf in detail.reflections {
-          if idx > 0 {
-            HLine(col, app)
-          }
+          if idx > 0 { HLine(col, app) }
           let verdict_lbl = match rf.verdict {
             loop_core::MetricVerdict::Improved => "Improved"
             loop_core::MetricVerdict::Regressed => "Regressed"
@@ -983,12 +1148,13 @@ fn build_reflections_pane(parent : view::View, app : App, detail : loop_core::Lo
             gap={s4}
             children={fn(rc : view::View) -> Unit {
               <ui::Row in={rc} gap={s8} align={.Middle} rigid>
-                <Words text=>{"Cycle \{rf.cycle}: \{rf.metric_before} → \{rf.metric_after}"} size={t_base} weight={500} ink=>{pal(app).text_primary} tabular />
+                <Words text=>{"Cycle \{rf.cycle} reflection"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} tabular />
                 <ui::Spacer />
-                <Words text=>{verdict_lbl} size={t_sm} weight={500} ink={verdict_ink} />
+                <Words text=>{verdict_lbl} size={sub_sz} weight={500} ink={verdict_ink} />
               </ui::Row>
-              <Words in={rc} text=>{rf.learning} size={t_base} ink=>{pal(app).text_secondary} wrap />
-              <Words in={rc} text=>{"Next action: \{rf.next_action}"} size={t_sm} ink=>{pal(app).text_quaternary} wrap />
+              <Words in={rc} text=>{"\{rf.metric_before} → \{rf.metric_after}"} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
+              <Words in={rc} text=>{rf.learning} size={body_sz} ink=>{pal(app).text_secondary} wrap />
+              <Words in={rc} text=>{"Next: \{rf.next_action}"} size={sub_sz} ink=>{pal(app).text_quaternary} wrap />
             }}
           />
           idx = idx + 1
@@ -998,40 +1164,69 @@ fn build_reflections_pane(parent : view::View, app : App, detail : loop_core::Lo
   />
 }
 
-fn build_signals_pane(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
+fn build_signals_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool, limit : Int) -> Unit {
+  let body_sz = if mobile { tm_base } else { t_base }
+  let sub_sz = if mobile { tm_sm } else { t_sm }
   <ui::Col
     in={parent}
     gap={s8}
     children={fn(col : view::View) -> Unit {
+      <SectionLabel in={col} app={app} text="Recent signals" size={sub_sz} />
       if detail.signals.length() == 0 {
         <Words
           in={col}
-          text=>{"No signals ingested yet. Push via POST /api/v1/loops/{id}/signals or MCP open_loop_ingest_signal."}
-          size={t_base}
+          text=>{"No signals ingested yet. Push via POST /api/v1/loops/{id}/signals or MCP."}
+          size={body_sz}
           ink=>{pal(app).text_tertiary}
           wrap
         />
       } else {
         let mut idx = 0
         for sig in detail.signals {
-          if idx > 0 {
-            HLine(col, app)
-          }
+          if idx >= limit { break }
+          if idx > 0 { HLine(col, app) }
           let val_txt = match sig.metric_value {
             Some(v) => "\{v}"
             None => "—"
           }
           <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
-            <Words text=>{sig.summary} size={t_base} ink=>{pal(app).text_primary} shrinks />
+            <Words text=>{sig.summary} size={body_sz} ink=>{pal(app).text_primary} shrinks />
             <ui::Spacer />
-            <Words text=>{sig.source} size={t_sm} ink=>{pal(app).text_quaternary} />
-            <Words text=>{val_txt} size={t_base} weight={500} ink=>{pal(app).text_primary} tabular />
+            <Words text=>{sig.source} size={sub_sz} ink=>{pal(app).text_quaternary} />
+            <Words text=>{val_txt} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
           </ui::Row>
           idx = idx + 1
         }
       }
     }}
   />
+}
+
+fn build_welcome_empty(parent : view::View, app : App, mobile : Bool) -> Unit {
+  let _ = parent.box(fn(center_wrap : view::View) -> Unit {
+    let _ = center_wrap.fill().center().padding(view::Live::Is((s20, g24, s20, g24)))
+    let _ = center_wrap.box(fn(col : view::View) -> Unit {
+      let _ = col.max_width(view::Live::Is(Some(420.0))).gap(view::Live::Is(s12)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = col.says(view::Live::Is(Some(view::said(view::Role::Group, label="Empty State"))))
+      <Words in={col} text=>{"Continuous Product Optimization"} size={if mobile { tm_title } else { t_title }} weight={500} ink=>{pal(app).text_primary} />
+      <Words
+        in={col}
+        text=>{"Signals synthesize into suggestions, solution plans, isolated sandbox pull requests, and post-merge reflections. Every pull request stays human-gated."}
+        size={if mobile { tm_base } else { t_base }}
+        ink=>{pal(app).text_secondary}
+        wrap
+      />
+      <ui::Row in={col} gap={s8} align={.Middle} rigid>
+        <DsButton
+          app={app}
+          label=>{"Create First Loop"}
+          size={if mobile { .Touch } else { .Sm }}
+          tone={.Primary}
+          on_press=>{app.open_create()}
+        />
+      </ui::Row>
+    })
+  })
 }
 
 // ── Sheet Dialogs (Create Loop + API Token) ──
@@ -1068,7 +1263,16 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
           })
           let _ = DsField(d, app, app.field_name, placeholder="Loop name (e.g. Checkout API p95)", label="Loop name")
           let _ = DsField(d, app, app.field_repo, placeholder="Repository (owner/name)", label="Repository")
-          let _ = DsField(d, app, app.field_metric, placeholder="Metric name (e.g. p95_latency_ms)", label="Metric name")
+          <ui::Row
+            in={d}
+            gap={s8}
+            children={fn(r : view::View) -> Unit {
+              let f1 = DsField(r, app, app.field_metric, placeholder="Metric (p95_latency_ms)", label="Metric name")
+              let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let f2 = DsField(r, app, app.field_template, placeholder="latency / security / custom", label="Template")
+              let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            }}
+          />
           <ui::Row
             in={d}
             gap={s8}
