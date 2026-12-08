@@ -15,6 +15,7 @@ pub type LoopStage {
   AwaitingPrReview
   Reflecting
   Converged
+  Exhausted
   Paused
 }
 
@@ -74,6 +75,8 @@ pub type Loop {
     active_pr_url: Option(String),
     active_pr_number: Option(Int),
     pending_merge_sha: Option(String),
+    post_merge_metric: Option(Int),
+    cadence_ms: Int,
     probe_url: Option(String),
     sandbox: SandboxConfig,
     created_at_ms: Int,
@@ -485,6 +488,7 @@ pub fn stage_to_string(stage: LoopStage) -> String {
     AwaitingPrReview -> "awaiting_pr_review"
     Reflecting -> "reflecting"
     Converged -> "converged"
+    Exhausted -> "exhausted"
     Paused -> "paused"
   }
 }
@@ -498,6 +502,7 @@ pub fn stage_from_string(s: String) -> Result(LoopStage, String) {
     "awaiting_pr_review" -> Ok(AwaitingPrReview)
     "reflecting" -> Ok(Reflecting)
     "converged" -> Ok(Converged)
+    "exhausted" -> Ok(Exhausted)
     "paused" -> Ok(Paused)
     other -> Error("unknown stage: " <> other)
   }
@@ -540,6 +545,7 @@ pub fn transition(
       case loop.stage {
         Paused -> Error("loop is already paused")
         Converged -> Error("cannot pause a converged loop")
+        Exhausted -> Error("cannot pause an exhausted loop")
         prior ->
           Ok(
             Loop(
@@ -572,6 +578,7 @@ pub fn transition(
                   stage: Reflecting,
                   paused_from: None,
                   pending_merge_sha: Some(trimmed),
+                  post_merge_metric: None,
                   updated_at_ms: now_ms,
                 ),
               )
@@ -644,6 +651,7 @@ pub fn transition(
               ..loop,
               stage: Reflecting,
               pending_merge_sha: Some(trimmed),
+              post_merge_metric: None,
               updated_at_ms: now_ms,
             ),
           )
@@ -667,6 +675,7 @@ pub fn transition(
           active_pr_url: None,
           active_pr_number: None,
           pending_merge_sha: None,
+          post_merge_metric: None,
           updated_at_ms: now_ms,
         ),
       )
@@ -674,11 +683,12 @@ pub fn transition(
       Ok(
         Loop(
           ..loop,
-          stage: Paused,
-          paused_from: Some(Observing),
+          stage: Exhausted,
+          paused_from: None,
           active_pr_url: None,
           active_pr_number: None,
           pending_merge_sha: None,
+          post_merge_metric: None,
           updated_at_ms: now_ms,
         ),
       )
@@ -699,6 +709,7 @@ pub fn transition(
               active_pr_url: None,
               active_pr_number: None,
               pending_merge_sha: None,
+              post_merge_metric: None,
               updated_at_ms: now_ms,
             ),
           )
@@ -748,6 +759,8 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("active_pr_url", json.nullable(l.active_pr_url, json.string)),
     #("active_pr_number", json.nullable(l.active_pr_number, json.int)),
     #("pending_merge_sha", json.nullable(l.pending_merge_sha, json.string)),
+    #("post_merge_metric", json.nullable(l.post_merge_metric, json.int)),
+    #("cadence_ms", json.int(l.cadence_ms)),
     #("probe_url", json.nullable(l.probe_url, json.string)),
     #("sandbox", sandbox_to_json(l.sandbox)),
     #("created_at_ms", json.int(l.created_at_ms)),
@@ -787,6 +800,12 @@ pub fn loop_decoder() -> Decoder(Loop) {
     None,
     decode.optional(decode.string),
   )
+  use post_merge_metric <- decode.optional_field(
+    "post_merge_metric",
+    None,
+    decode.optional(decode.int),
+  )
+  use cadence_ms <- decode.optional_field("cadence_ms", 0, decode.int)
   use probe_url <- decode.optional_field(
     "probe_url",
     None,
@@ -826,6 +845,8 @@ pub fn loop_decoder() -> Decoder(Loop) {
         active_pr_url:,
         active_pr_number:,
         pending_merge_sha:,
+        post_merge_metric:,
+        cadence_ms:,
         probe_url:,
         sandbox:,
         created_at_ms:,
@@ -855,6 +876,8 @@ fn placeholder_loop() -> Loop {
     active_pr_url: None,
     active_pr_number: None,
     pending_merge_sha: None,
+    post_merge_metric: None,
+    cadence_ms: 0,
     probe_url: None,
     sandbox: default_sandbox(),
     created_at_ms: 0,

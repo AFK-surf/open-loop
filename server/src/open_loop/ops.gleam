@@ -158,6 +158,13 @@ pub fn all() -> List(Op) {
           "Maximum autonomous cycles (default 10)",
         ),
         Param(
+          "cadence_seconds",
+          Body,
+          IntType,
+          False,
+          "Autonomous tick cadence in seconds (0 = manual advance, 1..86400 = 24/7 loop)",
+        ),
+        Param(
           "sandbox_driver",
           Body,
           Str,
@@ -419,6 +426,12 @@ fn run_loop_create(
     True -> Ok(Nil)
     False -> Error(InvalidArgument("max_cycles must be between 1 and 1000"))
   })
+  let cadence_seconds = opt_int(args, "cadence_seconds") |> option.unwrap(0)
+  use _ <- result.try(case cadence_seconds >= 0 && cadence_seconds <= 86_400 {
+    True -> Ok(Nil)
+    False ->
+      Error(InvalidArgument("cadence_seconds must be between 0 and 86400"))
+  })
   let driver_raw =
     opt_string(args, "sandbox_driver")
     |> option.unwrap(ctx.default_sandbox_driver)
@@ -461,6 +474,8 @@ fn run_loop_create(
       active_pr_url: None,
       active_pr_number: None,
       pending_merge_sha: None,
+      post_merge_metric: None,
+      cadence_ms: cadence_seconds * 1000,
       probe_url:,
       sandbox: model.SandboxConfig(..default_sbx, driver:, l4es_target:),
       created_at_ms: now,
@@ -469,6 +484,13 @@ fn run_loop_create(
   use saved <- result.try(
     store.put_loop(ctx.store, loop) |> result.map_error(map_store_error),
   )
+  case saved.cadence_ms > 0 {
+    True -> {
+      let _ = registry.worker_for(ctx.registry, saved.id)
+      Nil
+    }
+    False -> Nil
+  }
   events.publish(
     ctx.hub,
     Event(

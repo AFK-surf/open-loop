@@ -15,10 +15,10 @@ import open_loop/http as app_http
 import open_loop/llm
 import open_loop/model.{
   type Loop, AwaitingPrReview, BuildRun, Building, ContinueNextCycle, Converged,
-  GoalConverged, HumanMergedPr, Improved, Latency, Loop, MaxCyclesReached,
-  Neutral, Observing, PauseRequested, Paused, Planning, PrOpened, Reflecting,
-  Reflection, Regressed, ResumeRequested, Signal, SignalsReady, SolutionApproved,
-  Suggesting, SuggestionSelected,
+  Exhausted, GoalConverged, HumanMergedPr, Improved, Latency, Loop,
+  MaxCyclesReached, Neutral, Observing, PauseRequested, Paused, Planning,
+  PrOpened, Reflecting, Reflection, Regressed, ResumeRequested, Signal,
+  SignalsReady, SolutionApproved, Suggesting, SuggestionSelected,
 }
 import open_loop/ops
 import open_loop/registry
@@ -51,6 +51,8 @@ fn sample_loop() -> Loop {
     active_pr_url: None,
     active_pr_number: None,
     pending_merge_sha: None,
+    post_merge_metric: None,
+    cadence_ms: 0,
     probe_url: None,
     sandbox: model.default_sandbox(),
     created_at_ms: 1000,
@@ -180,17 +182,16 @@ pub fn state_machine_full_cycle_and_no_auto_merge_test() {
   assert l6.active_pr_url == None
   assert l6.pending_merge_sha == None
 
-  // MaxCyclesReached pauses cleanly back to Observing (clears pending_merge_sha so Resume never re-reflects)
+  // MaxCyclesReached transitions to terminal Exhausted (cannot be bypassed by Resume or Pause)
   let l6_reflecting =
     Loop(..l6, stage: Reflecting, pending_merge_sha: Some("1234567"))
   let assert Error(_) = model.transition(l6_reflecting, ContinueNextCycle, 1010)
   let assert Ok(l6_max) =
     model.transition(l6_reflecting, MaxCyclesReached, 1010)
-  assert l6_max.stage == Paused
-  assert l6_max.paused_from == Some(Observing)
+  assert l6_max.stage == Exhausted
   assert l6_max.pending_merge_sha == None
-  let assert Ok(l6_resumed) = model.transition(l6_max, ResumeRequested, 1011)
-  assert l6_resumed.stage == Observing
+  let assert Error(_) = model.transition(l6_max, ResumeRequested, 1011)
+  let assert Error(_) = model.transition(l6_max, PauseRequested, 1011)
 
   let assert Ok(l7) = model.transition(l6_reflecting, GoalConverged, 1012)
   assert l7.stage == Converged
@@ -1081,6 +1082,100 @@ pub fn l4es_pause_mid_build_tears_down_zero_leaked_instances_test() {
   let assert Error(td_err) =
     sandbox.with_sandbox(l4es_prov, spec, fn(_h) { Error("work failed") })
   assert string.contains(td_err, "teardown failed")
+
+  let _ = remove_dir_recursive(tmp_dir)
+  Nil
+}
+
+pub fn autonomous_cadence_and_post_merge_fresh_sample_gate_test() {
+  let tmp_dir = "/tmp/open-loop-cadence-" <> random_hex(6)
+  let #(st, _deps, ctx) =
+    start_test_runtime(tmp_dir, None, vcs.dry_run_vcs_provider())
+
+  // Seed an autonomous loop with 40ms cadence and initial signal (ZERO manual advance calls!)
+  let auto_loop =
+    Loop(
+      ..sample_loop(),
+      id: "loop_auto_1",
+      max_cycles: 1,
+      cadence_ms: 40,
+      sandbox: model.SandboxConfig(..model.default_sandbox(), driver: "local"),
+    )
+  let assert Ok(_) = store.put_loop(st, auto_loop)
+  let assert Ok(_) =
+    store.put_signal(
+      st,
+      Signal(
+        id: "sig_auto_0",
+        loop_id: "loop_auto_1",
+        source: "probe",
+        summary: "initial latency 460ms",
+        metric_value: Some(460),
+        severity: "warn",
+        created_at_ms: 1001,
+      ),
+    )
+
+  // Boot autonomous loops via registry -> worker autonomously drives Observing -> AwaitingPrReview
+  registry.boot_autonomous_loops(ctx.registry, st)
+  let awaiting = wait_for_stage(st, "loop_auto_1", AwaitingPrReview, 80)
+  assert awaiting.stage == AwaitingPrReview
+  let assert Ok([run]) = store.list_runs(st, "loop_auto_1")
+
+  // Human merges PR -> enters Reflecting with post_merge_metric = None
+  let mrg_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/loop_auto_1/runs/" <> run.id <> "/merged",
+        [#("content-type", "application/json")],
+        "{\"commit_sha\":\"abcdef12\"}",
+      ),
+      ctx,
+    )
+  assert mrg_resp.status == 200
+
+  // Wait 120ms (3 ticks) WITHOUT a fresh post-merge signal: MUST hold in Reflecting with 0 reflections
+  process.sleep(120)
+  let assert Ok(held) = store.get_loop(st, "loop_auto_1")
+  assert held.stage == Reflecting
+  let assert Ok([]) = store.list_reflections(st, "loop_auto_1")
+
+  // Ingest a fresh post-merge signal that does NOT reach target (350 > 200) on max_cycles=1
+  // -> worker autonomously reflects and transitions to terminal Exhausted!
+  let _ =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/loop_auto_1/signals",
+        [#("content-type", "application/json")],
+        "{\"source\":\"probe\",\"summary\":\"post-merge latency 350ms\",\"metric_value\":350,\"severity\":\"info\"}",
+      ),
+      ctx,
+    )
+  let final_loop = wait_for_stage(st, "loop_auto_1", Exhausted, 80)
+  assert final_loop.stage == Exhausted
+  let assert Ok([ref]) = store.list_reflections(st, "loop_auto_1")
+  assert ref.metric_after == 350
+  assert ref.verdict == Improved
+
+  // Terminal Exhausted blocks both Resume and Pause (cannot bypass max_cycles!)
+  assert app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/loop_auto_1/resume",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    ).status
+    == 409
+  assert app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/loop_auto_1/pause",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    ).status
+    == 409
 
   let _ = remove_dir_recursive(tmp_dir)
   Nil

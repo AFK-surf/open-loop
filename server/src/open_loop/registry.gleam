@@ -16,7 +16,7 @@ import gleam/otp/factory_supervisor
 import gleam/otp/supervision
 import gleam/string
 import logging
-import open_loop/model.{Building, Loop}
+import open_loop/model.{Building, Converged, Exhausted, Loop, Paused}
 import open_loop/store
 import open_loop/worker.{type RuntimeDeps, type Worker, type WorkerError}
 
@@ -110,6 +110,28 @@ pub fn worker_for(
   loop_id: String,
 ) -> Result(Worker, WorkerError) {
   process.call(registry.subject, 5000, GetOrStart(loop_id:, reply: _))
+}
+
+/// Start workers for all persisted active autonomous loops (`cadence_ms > 0`) after server boot.
+pub fn boot_autonomous_loops(registry: Registry, st: store.Store) -> Nil {
+  case store.list_loops(st) {
+    Ok(loops) ->
+      list.each(loops, fn(loop) {
+        case loop.cadence_ms > 0, loop.stage {
+          True, Paused | True, Converged | True, Exhausted -> Nil
+          True, _ -> {
+            let _ = worker_for(registry, loop.id)
+            Nil
+          }
+          False, _ -> Nil
+        }
+      })
+    Error(err) ->
+      logging.log(
+        logging.Warning,
+        "boot_autonomous_loops skipped: " <> string.inspect(err),
+      )
+  }
 }
 
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {

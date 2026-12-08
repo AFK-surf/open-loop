@@ -192,6 +192,7 @@ fn start_server() -> Nil {
     |> supervisor.start
   {
     Ok(_) -> {
+      registry.boot_autonomous_loops(reg, st)
       logging.log(
         logging.Info,
         "open-loop "
