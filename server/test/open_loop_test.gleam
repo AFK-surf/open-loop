@@ -1383,50 +1383,40 @@ pub fn github_vcs_auto_merge_roundtrip_test() {
 pub fn web_asset_compression_and_etag_negotiation_test() {
   let tmp_dir = "/tmp/open_loop_assets_" <> random_hex(6)
   let assert Ok(Nil) = ensure_dir_erl(tmp_dir)
-  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/app.wasm", "raw-wasm-body")
-  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/app.wasm.gz", "gz-body")
-  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/app.wasm.br", "br-body")
+  let raw_wasm = string.repeat("open-loop-wasm-payload-0123456789", 16)
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/app.wasm", raw_wasm)
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/tiny.js", "v2();")
   let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/inter.woff2", "font-bytes")
 
-  // br preferred over gzip on equal quality
-  let assert Ok(#(ct_br, etag_br, cc_br, enc_br, body_br)) =
+  // Compressible >= 256B asset serves on-demand gzip derived directly from canonical raw bytes
+  let assert Ok(#(ct_gz, etag_gz, cc_gz, enc_gz, body_gz)) =
     web_asset_from_dir_erl(tmp_dir, "/app.wasm", "gzip, deflate, br")
-  assert ct_br == "application/wasm"
-  assert enc_br == "br"
-  assert cc_br == "no-cache"
-  assert string.ends_with(etag_br, "-br\"")
-  assert body_br == <<"br-body":utf8>>
-
-  // br;q=0 falls back to gzip
-  let assert Ok(#(_, etag_gz, _, enc_gz, body_gz)) =
-    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "br;q=0, gzip")
+  assert ct_gz == "application/wasm"
   assert enc_gz == "gzip"
+  assert cc_gz == "no-cache"
   assert string.ends_with(etag_gz, "-gz\"")
-  assert etag_gz != etag_br
-  assert body_gz == <<"gz-body":utf8>>
+  assert bit_array_size_erl(body_gz) < bit_array_size_erl(<<raw_wasm:utf8>>)
+  assert gunzip_erl(body_gz) == <<raw_wasm:utf8>>
 
-  // higher q selects gzip over br
-  let assert Ok(#(_, _, _, enc_q, _)) =
-    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "br;q=0.4, gzip;q=0.9")
-  assert enc_q == "gzip"
-
-  // q=0 for both falls back to identity
+  // gzip;q=0 falls back to identity with distinct ETag
   let assert Ok(#(_, etag_id, _, enc_id, body_id)) =
-    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "br;q=0.0, gzip;q=0")
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "gzip;q=0")
   assert enc_id == ""
-  assert etag_id != etag_br && etag_id != etag_gz
-  assert body_id == <<"raw-wasm-body":utf8>>
+  assert etag_id != etag_gz
+  assert body_id == <<raw_wasm:utf8>>
 
-  // higher explicit identity q selects identity over lower-q br (RFC 9110 §12.5.3)
+  // higher explicit identity q selects identity over lower-q gzip (RFC 9110 §12.5.3)
   let assert Ok(#(_, _, _, enc_id_pref, body_id_pref)) =
-    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "br;q=0.1, identity;q=1")
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "gzip;q=0.1, identity;q=1")
   assert enc_id_pref == ""
-  assert body_id_pref == <<"raw-wasm-body":utf8>>
+  assert body_id_pref == <<raw_wasm:utf8>>
 
-  // wildcard with identity;q=0 selects br when present, and returns NotAcceptable when only raw exists
+  // wildcard with identity;q=0 selects gzip for compressible assets and 406 when only raw exists
   let assert Ok(#(_, _, _, enc_star, _)) =
     web_asset_from_dir_erl(tmp_dir, "/app.wasm", "*;q=1, identity;q=0")
-  assert enc_star == "br"
+  assert enc_star == "gzip"
+  assert web_asset_from_dir_erl(tmp_dir, "/tiny.js", "*;q=1, identity;q=0")
+    == Error(http.NotAcceptable)
   assert web_asset_from_dir_erl(tmp_dir, "/inter.woff2", "*;q=1, identity;q=0")
     == Error(http.NotAcceptable)
   assert web_asset_from_dir_erl(tmp_dir, "/app.wasm", "*;q=0")
@@ -1434,19 +1424,14 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   assert web_asset_from_dir_erl(tmp_dir, "/missing.wasm", "*;q=0")
     == Error(http.NotFound)
 
-  // Direct requests for .br / .gz / dotfiles are rejected with NotFound
-  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.br", "")
-    == Error(http.NotFound)
-  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.gz", "")
-    == Error(http.NotFound)
-  let assert Ok(Nil) =
-    write_atomic_erl(tmp_dir <> "/.open-loop-compressed.json", "{}")
-  assert web_asset_from_dir_erl(tmp_dir, "/.open-loop-compressed.json", "")
-    == Error(http.NotFound)
-
-  // Orphan .gz without its canonical raw source file must return NotFound even for gzip
-  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/retired.js.gz", "old-gz")
-  assert web_asset_from_dir_erl(tmp_dir, "/retired.js", "gzip")
+  // Dotfiles are blocked with NotFound; sibling .gz on disk is never served as a stale version
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/tiny.js.gz", "stale-v1")
+  let assert Ok(#(_, _, _, enc_tiny, body_tiny)) =
+    web_asset_from_dir_erl(tmp_dir, "/tiny.js", "gzip")
+  assert enc_tiny == ""
+  assert body_tiny == <<"v2();":utf8>>
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/.hidden.json", "{}")
+  assert web_asset_from_dir_erl(tmp_dir, "/.hidden.json", "")
     == Error(http.NotFound)
 
   // Unfingerprinted inter.woff2 uses no-cache for safe revalidation across upgrades
@@ -1541,6 +1526,12 @@ fn web_asset_from_dir_erl(
   path: String,
   accept_encoding: String,
 ) -> Result(#(String, String, String, String, BitArray), http.AssetError)
+
+@external(erlang, "erlang", "byte_size")
+fn bit_array_size_erl(bits: BitArray) -> Int
+
+@external(erlang, "zlib", "gunzip")
+fn gunzip_erl(bits: BitArray) -> BitArray
 
 @external(erlang, "gleam@bit_array", "to_string")
 fn bit_array_to_string(bits: BitArray) -> Result(String, Nil)

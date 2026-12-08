@@ -82,20 +82,19 @@ assert st == 200 and ihdrs.get("content-type") == "image/svg+xml" and b"<svg" in
 st, _, js = req("GET", "/open_loop.js")
 assert st == 200 and b"open_loop.request" in js and b"startBootPrefetch" in js, f"unexpected /open_loop.js: status={st}"
 
-# Pre-compressed loop_web.wasm negotiation (gzip, q=0 identity fallback, per-encoding ETag, block direct .gz/.br)
-st_raw, h_raw, wasm_raw = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip;q=0, br;q=0"})
+# On-demand cached gzip negotiation for loop_web.wasm (q=0 identity fallback, per-encoding ETag 304, *;q=0 -> 406)
+st_raw, h_raw, wasm_raw = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip;q=0"})
 assert st_raw == 200 and h_raw.get("content-type") == "application/wasm" and not h_raw.get("content-encoding"), h_raw
 assert wasm_raw[:4] == b"\x00asm", "invalid raw wasm magic"
-st_gz, h_gz, wasm_gz = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip"})
+st_gz, h_gz, wasm_gz = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip, deflate, br"})
 assert st_gz == 200 and h_gz.get("content-encoding") == "gzip" and h_gz.get("vary") == "accept-encoding", h_gz
 assert len(wasm_gz) < len(wasm_raw), f"expected gzip ({len(wasm_gz)}) < raw ({len(wasm_raw)})"
 assert gzip.decompress(wasm_gz) == wasm_raw, "gzip wasm payload mismatch"
 assert h_gz.get("etag") != h_raw.get("etag"), "expected distinct ETag for gzip vs raw"
 st_gz304, _, _ = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip", "if-none-match": h_gz["etag"]})
 assert st_gz304 == 304, f"expected 304 for gzip ETag, got {st_gz304}"
-st_direct_gz, _, _ = req("GET", "/loop_web.wasm.gz")
-st_direct_br, _, _ = req("GET", "/loop_web.wasm.br")
-assert st_direct_gz == 404 and st_direct_br == 404, f"expected 404 for direct compressed siblings: gz={st_direct_gz} br={st_direct_br}"
+st_406, h_406, _ = req("GET", "/loop_web.wasm", headers={"accept-encoding": "*;q=0"})
+assert st_406 == 406 and h_406.get("vary") == "accept-encoding", f"expected 406 for *;q=0: {st_406} {h_406}"
 
 # OpenAPI 3.1 projection
 st, _, oapi_raw = req("GET", "/openapi.json")

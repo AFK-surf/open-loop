@@ -125,13 +125,14 @@ web_asset_from_dir(BaseDir, Path, AcceptEncoding) ->
 
 web_asset_from_dir(BaseDir, <<"/", Path/binary>>, AcceptEncoding, UseCache) ->
     Segments = binary:split(Path, <<"/">>, [global]),
-    case is_blocked_asset_path(Path, Segments) of
+    case is_blocked_asset_path(Segments) of
         true -> {error, not_found};
         false ->
             Candidates = preferred_encodings(AcceptEncoding),
             case resolve_encoded_asset(BaseDir, Path, Segments, Candidates, UseCache) of
                 {ok, Asset} -> {ok, Asset};
-                {error, nil} ->
+                {error, not_found} -> {error, not_found};
+                {error, not_acceptable} ->
                     Joined = unicode:characters_to_binary(filename:join([BaseDir | Segments])),
                     case filelib:is_regular(Joined) of
                         true -> {error, not_acceptable};
@@ -142,30 +143,27 @@ web_asset_from_dir(BaseDir, <<"/", Path/binary>>, AcceptEncoding, UseCache) ->
 web_asset_from_dir(_, _, _, _) ->
     {error, not_found}.
 
-is_blocked_asset_path(Path, Segments) ->
-    Ext = string:lowercase(filename:extension(Path)),
-    Ext =:= <<".br">> orelse Ext =:= <<".gz">> orelse
-        lists:any(
-            fun
-                (<<>>) -> true;
-                (<<".", _/binary>>) -> true;
-                (_) -> false
-            end,
-            Segments
-        ).
+is_blocked_asset_path(Segments) ->
+    lists:any(
+        fun
+            (<<>>) -> true;
+            (<<".", _/binary>>) -> true;
+            (_) -> false
+        end,
+        Segments
+    ).
 
 preferred_encodings(AcceptEncoding) when is_binary(AcceptEncoding) ->
     case string:trim(AcceptEncoding) of
         <<>> ->
             [<<>>];
         NonEmpty ->
-            {BrOpt, GzOpt, IdOpt, StarOpt} = parse_accept_encoding(NonEmpty),
+            {GzOpt, IdOpt, StarOpt} = parse_accept_encoding(NonEmpty),
             StarQ = option_q(StarOpt, 0.0),
-            BrQ = option_q(BrOpt, StarQ),
             GzQ = option_q(GzOpt, StarQ),
             {ExplicitId, FallbackId} = case {IdOpt, StarOpt} of
-                {{set, Q}, _} -> {[{<<>>, Q, 3}], []};
-                {unset, {set, SQ}} -> {[{<<>>, SQ, 3}], []};
+                {{set, Q}, _} -> {[{<<>>, Q, 2}], []};
+                {unset, {set, SQ}} -> {[{<<>>, SQ, 2}], []};
                 {unset, unset} -> {[], [<<>>]}
             end,
             Ranked = lists:sort(
@@ -176,7 +174,7 @@ preferred_encodings(AcceptEncoding) when is_binary(AcceptEncoding) ->
                         true -> P1 < P2
                     end
                 end,
-                [Item || Item = {_, Q, _} <- [{<<"br">>, BrQ, 1}, {<<"gzip">>, GzQ, 2}] ++ ExplicitId, Q > 0.0]
+                [Item || Item = {_, Q, _} <- [{<<"gzip">>, GzQ, 1}] ++ ExplicitId, Q > 0.0]
             ),
             [Enc || {Enc, _, _} <- Ranked] ++ FallbackId
     end;
@@ -189,16 +187,15 @@ option_q(unset, Default) -> Default.
 parse_accept_encoding(Header) ->
     Parts = binary:split(Header, <<",">>, [global]),
     lists:foldl(
-        fun(Part, {BrOpt, GzOpt, IdOpt, StarOpt}) ->
+        fun(Part, {GzOpt, IdOpt, StarOpt}) ->
             case parse_encoding_item(string:trim(Part)) of
-                {<<"br">>, Q} -> {{set, Q}, GzOpt, IdOpt, StarOpt};
-                {<<"gzip">>, Q} -> {BrOpt, {set, Q}, IdOpt, StarOpt};
-                {<<"identity">>, Q} -> {BrOpt, GzOpt, {set, Q}, StarOpt};
-                {<<"*">>, Q} -> {BrOpt, GzOpt, IdOpt, {set, Q}};
-                _ -> {BrOpt, GzOpt, IdOpt, StarOpt}
+                {<<"gzip">>, Q} -> {{set, Q}, IdOpt, StarOpt};
+                {<<"identity">>, Q} -> {GzOpt, {set, Q}, StarOpt};
+                {<<"*">>, Q} -> {GzOpt, IdOpt, {set, Q}};
+                _ -> {GzOpt, IdOpt, StarOpt}
             end
         end,
-        {unset, unset, unset, unset},
+        {unset, unset, unset},
         Parts
     ).
 
@@ -240,54 +237,75 @@ parse_q_float(Bin) ->
     end.
 
 resolve_encoded_asset(_BaseDir, _Path, _Segments, [], _UseCache) ->
-    {error, nil};
+    {error, not_acceptable};
 resolve_encoded_asset(BaseDir, Path, Segments, [Enc | Rest], UseCache) ->
     case load_encoded_asset(BaseDir, Path, Segments, Enc, UseCache) of
         {ok, Asset} -> {ok, Asset};
-        {error, nil} -> resolve_encoded_asset(BaseDir, Path, Segments, Rest, UseCache)
+        {error, not_found} -> {error, not_found};
+        {error, unencoded} -> resolve_encoded_asset(BaseDir, Path, Segments, Rest, UseCache)
     end.
 
 load_encoded_asset(BaseDir, Path, Segments, Enc, true) ->
     Key = {open_loop_web_asset, BaseDir, Path, Enc},
     case persistent_term:get(Key, miss) of
         miss ->
-            case read_encoded_asset(BaseDir, Path, Segments, Enc) of
+            case build_encoded_asset(BaseDir, Path, Segments, Enc) of
                 {ok, Asset} ->
                     persistent_term:put(Key, Asset),
                     {ok, Asset};
-                {error, nil} ->
-                    {error, nil}
+                Err ->
+                    Err
             end;
         Asset ->
             {ok, Asset}
     end;
 load_encoded_asset(BaseDir, Path, Segments, Enc, false) ->
-    read_encoded_asset(BaseDir, Path, Segments, Enc).
+    build_encoded_asset(BaseDir, Path, Segments, Enc).
 
-read_encoded_asset(BaseDir, Path, Segments, Enc) ->
+build_encoded_asset(BaseDir, Path, Segments, Enc) ->
     Joined = unicode:characters_to_binary(filename:join([BaseDir | Segments])),
-    case Enc =:= <<>> orelse filelib:is_regular(Joined) of
-        false ->
-            {error, nil};
-        true ->
-            FilePath = encoded_file_path(Joined, Enc),
-            case file:read_file(FilePath) of
+    case file:read_file(Joined) of
+        {ok, RawBytes} ->
+            Ext = string:lowercase(filename:extension(Path)),
+            case encode_asset_bytes(Ext, RawBytes, Enc) of
                 {ok, Bytes} ->
                     Hash = binary:encode_hex(crypto:hash(sha256, Bytes), lowercase),
                     Prefix = binary:part(Hash, 0, 32),
                     Suffix = etag_suffix(Enc),
                     ETag = <<$", Prefix/binary, Suffix/binary, $">>,
-                    {ok, {content_type(filename:extension(Path)), ETag, cache_control(Path), Enc, Bytes}};
-                {error, _} ->
-                    {error, nil}
-            end
+                    {ok, {content_type(Ext), ETag, cache_control(Path), Enc, Bytes}};
+                skip ->
+                    {error, unencoded}
+            end;
+        {error, _} ->
+            {error, not_found}
     end.
 
-encoded_file_path(FilePath, <<"br">>) -> <<FilePath/binary, ".br">>;
-encoded_file_path(FilePath, <<"gzip">>) -> <<FilePath/binary, ".gz">>;
-encoded_file_path(FilePath, _) -> FilePath.
+encode_asset_bytes(Ext, RawBytes, <<"gzip">>) ->
+    case is_compressible_ext(Ext) andalso byte_size(RawBytes) >= 256 of
+        true ->
+            Gz = zlib:gzip(RawBytes),
+            case byte_size(Gz) < byte_size(RawBytes) of
+                true -> {ok, Gz};
+                false -> skip
+            end;
+        false ->
+            skip
+    end;
+encode_asset_bytes(_Ext, RawBytes, <<>>) ->
+    {ok, RawBytes};
+encode_asset_bytes(_Ext, _RawBytes, _) ->
+    skip.
 
-etag_suffix(<<"br">>) -> <<"-br">>;
+is_compressible_ext(<<".wasm">>) -> true;
+is_compressible_ext(<<".js">>) -> true;
+is_compressible_ext(<<".mjs">>) -> true;
+is_compressible_ext(<<".html">>) -> true;
+is_compressible_ext(<<".svg">>) -> true;
+is_compressible_ext(<<".json">>) -> true;
+is_compressible_ext(<<".css">>) -> true;
+is_compressible_ext(_) -> false.
+
 etag_suffix(<<"gzip">>) -> <<"-gz">>;
 etag_suffix(_) -> <<>>.
 
