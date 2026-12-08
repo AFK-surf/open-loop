@@ -1417,18 +1417,37 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   assert etag_id != etag_br && etag_id != etag_gz
   assert body_id == <<"raw-wasm-body":utf8>>
 
-  // Direct requests for .br / .gz pre-compressed siblings are rejected
-  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.br", "") == Error(Nil)
-  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.gz", "") == Error(Nil)
+  // higher explicit identity q selects identity over lower-q br (RFC 9110 §12.5.3)
+  let assert Ok(#(_, _, _, enc_id_pref, body_id_pref)) =
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "br;q=0.1, identity;q=1")
+  assert enc_id_pref == ""
+  assert body_id_pref == <<"raw-wasm-body":utf8>>
 
-  // inter.woff2 is immutable
+  // wildcard with identity;q=0 selects br when present, and returns NotAcceptable when only raw exists
+  let assert Ok(#(_, _, _, enc_star, _)) =
+    web_asset_from_dir_erl(tmp_dir, "/app.wasm", "*;q=1, identity;q=0")
+  assert enc_star == "br"
+  assert web_asset_from_dir_erl(tmp_dir, "/inter.woff2", "*;q=1, identity;q=0")
+    == Error(http.NotAcceptable)
+  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm", "*;q=0")
+    == Error(http.NotAcceptable)
+  assert web_asset_from_dir_erl(tmp_dir, "/missing.wasm", "*;q=0")
+    == Error(http.NotFound)
+
+  // Direct requests for .br / .gz pre-compressed siblings are rejected with NotFound
+  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.br", "")
+    == Error(http.NotFound)
+  assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.gz", "")
+    == Error(http.NotFound)
+
+  // Unfingerprinted inter.woff2 uses no-cache for safe revalidation across upgrades
   let assert Ok(#(ct_font, _, cc_font, enc_font, _)) =
     web_asset_from_dir_erl(tmp_dir, "/inter.woff2", "br, gzip")
   assert ct_font == "font/woff2"
   assert enc_font == ""
-  assert cc_font == "public, max-age=31536000, immutable"
+  assert cc_font == "no-cache"
 
-  // HTTP handler emits Vary: accept-encoding and supports comma-separated If-None-Match 304
+  // HTTP handler emits Vary: accept-encoding, supports weak If-None-Match & *, and returns 406 on *;q=0
   let #(ctx, data_dir) = start_test_ctx(None)
   let r1 =
     simulate.request(ghttp.Get, "/")
@@ -1441,11 +1460,25 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   let r2 =
     simulate.request(ghttp.Get, "/")
     |> request.set_header("host", "127.0.0.1")
-    |> request.set_header("if-none-match", "\"other\", " <> etag)
+    |> request.set_header("if-none-match", "\"other\", W/" <> etag)
     |> http.handle_wisp(ctx)
   assert r2.status == 304
   let assert Ok(vary304) = response.get_header(r2, "vary")
   assert vary304 == "accept-encoding"
+  let r_star =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> request.set_header("if-none-match", "*")
+    |> http.handle_wisp(ctx)
+  assert r_star.status == 304
+  let r_406 =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> request.set_header("accept-encoding", "*;q=0")
+    |> http.handle_wisp(ctx)
+  assert r_406.status == 406
+  let assert Ok(vary406) = response.get_header(r_406, "vary")
+  assert vary406 == "accept-encoding"
 
   let _ = remove_dir_erl(tmp_dir)
   let _ = remove_dir_erl(data_dir)
@@ -1492,7 +1525,7 @@ fn web_asset_from_dir_erl(
   dir: String,
   path: String,
   accept_encoding: String,
-) -> Result(#(String, String, String, String, BitArray), Nil)
+) -> Result(#(String, String, String, String, BitArray), http.AssetError)
 
 @external(erlang, "gleam@bit_array", "to_string")
 fn bit_array_to_string(bits: BitArray) -> Result(String, Nil)

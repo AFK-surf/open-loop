@@ -1,6 +1,7 @@
 // Open Loop browser bridge: handles /api/v1/* fetch (with optional Bearer token),
-// parallel boot prefetch for /api/v1/loops (+ first loop detail),
-// and authenticated /api/v1/events SSE streaming for the Invar wasm32 app.
+// parallel boot prefetch for /api/v1/loops (+ first loop detail) with synchronous
+// Frame-1 handoff when already settled, initial theme sync matching web/index.html,
+// and authenticated /api/v1/events SSE streaming with post-connect reconciliation.
 (() => {
   const H = window.__mbhost;
   if (!H) return;
@@ -8,8 +9,20 @@
   const PREFETCH_TTL_MS = 10000;
   const answers = [];
   const prefetched = new Map();
+  let bootPrefetchUsed = false;
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const push = (msg) => { answers.push(msg); ready(); };
+
+  const initialDark = () => {
+    try {
+      const cls = document.documentElement.className;
+      if (cls === 'd') return '1';
+      if (cls === 'l') return '0';
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? '1' : '0';
+    } catch (_) {
+      return '0';
+    }
+  };
 
   const readToken = () => {
     try { return (window.sessionStorage && window.sessionStorage.getItem(TOKEN_KEY)) || ''; }
@@ -18,6 +31,7 @@
   const writeToken = (tok) => {
     const clean = String(tok || '').trim();
     prefetched.clear();
+    bootPrefetchUsed = false;
     try {
       if (window.sessionStorage) {
         if (clean) window.sessionStorage.setItem(TOKEN_KEY, clean);
@@ -46,15 +60,23 @@
       .catch((e) => ({ status: 0, body: JSON.stringify({ code: 'offline', message: String(e) }) }));
   };
 
+  const trackPrefetch = (path, tok) => {
+    const entry = { token: tok, ts: Date.now(), resolved: null, promise: null };
+    entry.promise = fetchResponse('GET', path, '', tok).then((res) => {
+      entry.resolved = res;
+      return res;
+    });
+    prefetched.set(path, entry);
+    return entry;
+  };
+
   // Start fetching initial loop list (+ first loop detail) immediately in parallel
-  // with WASM compilation so Frame 1 renders populated data without a second wait.
+  // with WASM compilation so Frame 1 renders populated data synchronously when ready.
   const startBootPrefetch = () => {
     if (typeof fetch !== 'function' || location.protocol === 'file:') return;
     const tok = readToken();
-    const loopsPath = '/api/v1/loops';
-    const loopsPromise = fetchResponse('GET', loopsPath, '', tok);
-    prefetched.set(loopsPath, { token: tok, ts: Date.now(), promise: loopsPromise });
-    loopsPromise.then((res) => {
+    const loopsEntry = trackPrefetch('/api/v1/loops', tok);
+    loopsEntry.promise.then((res) => {
       if (res.status !== 200 || tok !== readToken()) return;
       try {
         const parsed = JSON.parse(res.body);
@@ -62,8 +84,7 @@
         if (!first || typeof first.id !== 'string' || !first.id) return;
         const detailPath = `/api/v1/loops/${encodeURIComponent(first.id)}`;
         if (prefetched.has(detailPath)) return;
-        const detailPromise = fetchResponse('GET', detailPath, '', tok);
-        prefetched.set(detailPath, { token: tok, ts: Date.now(), promise: detailPromise });
+        trackPrefetch(detailPath, tok);
       } catch (_) {}
     }).catch(() => {});
   };
@@ -83,7 +104,12 @@
       const entry = prefetched.get(path);
       prefetched.delete(path);
       if (entry && entry.token === readToken() && (Date.now() - entry.ts) <= PREFETCH_TTL_MS) {
-        entry.promise.then((res) => push({ id, status: res.status, body: res.body }));
+        bootPrefetchUsed = true;
+        if (entry.resolved !== null) {
+          push({ id, status: entry.resolved.status, body: entry.resolved.body });
+        } else {
+          entry.promise.then((res) => push({ id, status: res.status, body: res.body }));
+        }
         return;
       }
     }
@@ -123,6 +149,11 @@
       }
       if (hasConnectedOnce) {
         push({ sse: '{}', event: 'reconnected' });
+      } else if (bootPrefetchUsed) {
+        // Reconcile any mutations that landed between boot prefetch and SSE open.
+        prefetched.clear();
+        bootPrefetchUsed = false;
+        push({ sse: '{}', event: 'connected' });
       }
       hasConnectedOnce = true;
       const reader = resp.body.getReader();
@@ -163,6 +194,7 @@
       if (name === 'open_loop.answers') return answers.length ? JSON.stringify(answers.splice(0)) : '';
       if (name === 'open_loop.origin') return location.origin;
       if (name === 'open_loop.has_token') return readToken() ? '1' : '';
+      if (name === 'open_loop.initial_dark') return initialDark();
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {

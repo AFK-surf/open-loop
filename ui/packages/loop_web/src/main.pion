@@ -13,12 +13,13 @@ fn main() -> Unit {
     transport.handle(cmd, emit)
   })
   let app = loop_ui::App::new(worker, live_mode=true)
-  ignore(ui::on_before_frame(fn() { transport.poll() }))
+  ignore(ui::on_before_frame(fn() { let _ = transport.poll() }))
   ui::run(
     "Open Loop",
     fn(root : view::View) {
-      loop_ui::build_app(root, app)
       app.start()
+      transport.drain_ready()
+      loop_ui::build_app(root, app)
     },
     theme=lg::ui_theme,
   )

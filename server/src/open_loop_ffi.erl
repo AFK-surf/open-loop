@@ -126,48 +126,74 @@ web_asset_from_dir(BaseDir, Path, AcceptEncoding) ->
 web_asset_from_dir(BaseDir, <<"/", Path/binary>>, AcceptEncoding, UseCache) ->
     Segments = binary:split(Path, <<"/">>, [global]),
     case is_blocked_asset_path(Path, Segments) of
-        true -> {error, nil};
+        true -> {error, not_found};
         false ->
             Candidates = preferred_encodings(AcceptEncoding),
-            resolve_encoded_asset(BaseDir, Path, Segments, Candidates, UseCache)
+            case resolve_encoded_asset(BaseDir, Path, Segments, Candidates, UseCache) of
+                {ok, Asset} -> {ok, Asset};
+                {error, nil} ->
+                    Joined = unicode:characters_to_binary(filename:join([BaseDir | Segments])),
+                    case filelib:is_regular(Joined) of
+                        true -> {error, not_acceptable};
+                        false -> {error, not_found}
+                    end
+            end
     end;
 web_asset_from_dir(_, _, _, _) ->
-    {error, nil}.
+    {error, not_found}.
 
 is_blocked_asset_path(Path, Segments) ->
     Ext = string:lowercase(filename:extension(Path)),
     Ext =:= <<".br">> orelse Ext =:= <<".gz">> orelse
         lists:any(fun(S) -> lists:member(S, [<<>>, <<".">>, <<"..">>]) end, Segments).
 
-preferred_encodings(AcceptEncoding) ->
-    {BrQ, GzQ} = parse_accept_encoding(AcceptEncoding),
-    Ranked = lists:sort(
-        fun({_, Q1, P1}, {_, Q2, P2}) ->
-            if
-                Q1 > Q2 -> true;
-                Q1 < Q2 -> false;
-                true -> P1 < P2
-            end
-        end,
-        [Item || Item = {_, Q, _} <- [{<<"br">>, BrQ, 1}, {<<"gzip">>, GzQ, 2}], Q > 0.0]
-    ),
-    [Enc || {Enc, _, _} <- Ranked] ++ [<<>>].
+preferred_encodings(AcceptEncoding) when is_binary(AcceptEncoding) ->
+    case string:trim(AcceptEncoding) of
+        <<>> ->
+            [<<>>];
+        NonEmpty ->
+            {BrOpt, GzOpt, IdOpt, StarOpt} = parse_accept_encoding(NonEmpty),
+            StarQ = option_q(StarOpt, 0.0),
+            BrQ = option_q(BrOpt, StarQ),
+            GzQ = option_q(GzOpt, StarQ),
+            {ExplicitId, FallbackId} = case {IdOpt, StarOpt} of
+                {{set, Q}, _} -> {[{<<>>, Q, 3}], []};
+                {unset, {set, SQ}} -> {[{<<>>, SQ, 3}], []};
+                {unset, unset} -> {[], [<<>>]}
+            end,
+            Ranked = lists:sort(
+                fun({_, Q1, P1}, {_, Q2, P2}) ->
+                    if
+                        Q1 > Q2 -> true;
+                        Q1 < Q2 -> false;
+                        true -> P1 < P2
+                    end
+                end,
+                [Item || Item = {_, Q, _} <- [{<<"br">>, BrQ, 1}, {<<"gzip">>, GzQ, 2}] ++ ExplicitId, Q > 0.0]
+            ),
+            [Enc || {Enc, _, _} <- Ranked] ++ FallbackId
+    end;
+preferred_encodings(_) ->
+    [<<>>].
 
-parse_accept_encoding(Header) when is_binary(Header) ->
+option_q({set, Q}, _Default) -> Q;
+option_q(unset, Default) -> Default.
+
+parse_accept_encoding(Header) ->
     Parts = binary:split(Header, <<",">>, [global]),
     lists:foldl(
-        fun(Part, {BrQ, GzQ}) ->
+        fun(Part, {BrOpt, GzOpt, IdOpt, StarOpt}) ->
             case parse_encoding_item(string:trim(Part)) of
-                {<<"br">>, Q} -> {Q, GzQ};
-                {<<"gzip">>, Q} -> {BrQ, Q};
-                _ -> {BrQ, GzQ}
+                {<<"br">>, Q} -> {{set, Q}, GzOpt, IdOpt, StarOpt};
+                {<<"gzip">>, Q} -> {BrOpt, {set, Q}, IdOpt, StarOpt};
+                {<<"identity">>, Q} -> {BrOpt, GzOpt, {set, Q}, StarOpt};
+                {<<"*">>, Q} -> {BrOpt, GzOpt, IdOpt, {set, Q}};
+                _ -> {BrOpt, GzOpt, IdOpt, StarOpt}
             end
         end,
-        {0.0, 0.0},
+        {unset, unset, unset, unset},
         Parts
-    );
-parse_accept_encoding(_) ->
-    {0.0, 0.0}.
+    ).
 
 parse_encoding_item(<<>>) ->
     none;
@@ -253,7 +279,6 @@ etag_suffix(<<"br">>) -> <<"-br">>;
 etag_suffix(<<"gzip">>) -> <<"-gz">>;
 etag_suffix(_) -> <<>>.
 
-cache_control(<<"inter.woff2">>) -> <<"public, max-age=31536000, immutable">>;
 cache_control(<<"fonts/", _/binary>>) -> <<"public, max-age=31536000, immutable">>;
 cache_control(_) -> <<"no-cache">>.
 

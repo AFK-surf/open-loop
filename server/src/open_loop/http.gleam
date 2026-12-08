@@ -332,6 +332,11 @@ fn check_json_content_type(req: wisp.Request) -> Result(Nil, wisp.Response) {
   }
 }
 
+pub type AssetError {
+  NotFound
+  NotAcceptable
+}
+
 fn serve_web(req: wisp.Request) -> wisp.Response {
   let asset_path = case req.path {
     "/" | "" -> "/index.html"
@@ -341,20 +346,21 @@ fn serve_web(req: wisp.Request) -> wisp.Response {
     request.get_header(req, "accept-encoding") |> result.unwrap("")
   let asset = case web_asset(asset_path, accept_encoding) {
     Ok(found) -> Ok(found)
-    Error(_) ->
+    Error(NotAcceptable) -> Error(NotAcceptable)
+    Error(NotFound) ->
       case string.contains(asset_path, ".") {
-        True -> Error(Nil)
+        True -> Error(NotFound)
         False -> web_asset("/index.html", accept_encoding)
       }
   }
   case asset {
-    Error(_) -> json_error(404, "not_found", "asset not found")
+    Error(NotFound) -> json_error(404, "not_found", "asset not found")
+    Error(NotAcceptable) ->
+      json_error(406, "not_acceptable", "no acceptable content encoding")
+      |> response.set_header("vary", "accept-encoding")
     Ok(#(content_type, etag, cache_control, content_encoding, bytes)) -> {
       let matches_etag = case request.get_header(req, "if-none-match") {
-        Ok(given) ->
-          given
-          |> string.split(",")
-          |> list.any(fn(tag) { string.trim(tag) == etag })
+        Ok(given) -> if_none_match_matches(given, etag)
         Error(_) -> False
       }
       let base = case matches_etag {
@@ -376,6 +382,23 @@ fn serve_web(req: wisp.Request) -> wisp.Response {
         enc -> response.set_header(base, "content-encoding", enc)
       }
     }
+  }
+}
+
+fn if_none_match_matches(header: String, etag: String) -> Bool {
+  let target = strip_weak_prefix(string.trim(etag))
+  header
+  |> string.split(",")
+  |> list.any(fn(raw) {
+    let tag = string.trim(raw)
+    tag == "*" || strip_weak_prefix(tag) == target
+  })
+}
+
+fn strip_weak_prefix(tag: String) -> String {
+  case string.starts_with(tag, "W/") {
+    True -> string.drop_start(tag, 2)
+    False -> tag
   }
 }
 
@@ -412,4 +435,4 @@ fn json_error(status: Int, code: String, message: String) -> wisp.Response {
 fn web_asset(
   path: String,
   accept_encoding: String,
-) -> Result(#(String, String, String, String, BitArray), Nil)
+) -> Result(#(String, String, String, String, BitArray), AssetError)

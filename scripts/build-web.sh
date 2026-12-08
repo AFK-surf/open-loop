@@ -45,6 +45,7 @@ has_brotli=0
 if command -v brotli > /dev/null 2>&1; then has_brotli=1; fi
 shopt -s nullglob
 for f in "$OUT"/*.wasm "$OUT"/*.js "$OUT"/*.mjs "$OUT"/*.html "$OUT"/*.svg "$OUT"/*.json "$OUT"/*.css; do
+  rm -f "$f.gz" "$f.br"
   raw_sz=$(wc -c < "$f")
   [ "$raw_sz" -ge 256 ] || continue
   gzip -6 -c "$f" > "$f.gz"
