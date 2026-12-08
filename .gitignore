@@ -1,0 +1,19 @@
+# Server (Gleam / OTP / beamc)
+server/build/
+server/.gleam/
+*.beam
+erl_crash.dump
+
+# UI (Pion / Invar / wasm32)
+ui/out/
+ui/dist/
+ui/packages/loop_web/dist/
+ui/packages/loop_shots/out/
+.pion-cache/
+
+# Local runtime data & sandboxes
+.open-loop/
+worktrees/
+shots/
+*.log
+.DS_Store
