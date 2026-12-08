@@ -280,11 +280,15 @@ pub fn record_merge(
   run_id: String,
   commit_sha: Option(String),
 ) -> Result(Loop, WorkerError) {
-  process.call(worker.subject, 20_000, RecordMerge(
-    run_id:,
-    commit_sha:,
-    reply: _,
-  ))
+  let reply = process.new_subject()
+  process.send(worker.subject, RecordMerge(run_id:, commit_sha:, reply:))
+  case process.receive(reply, 90_000) {
+    Ok(res) -> res
+    Error(_) ->
+      Error(WorkerConflict(
+        "merge request timed out waiting for GitHub; poll loop status to confirm whether merge completed",
+      ))
+  }
 }
 
 pub fn create_reflection(
@@ -567,24 +571,50 @@ fn on_tick(state: State, epoch: Int) -> State {
   }
 }
 
+fn needs_remote_chat_upgrade(state: State, chat_ref: String) -> Bool {
+  state.deps.monoid.name != "local"
+  && string.starts_with(chat_ref, "monoid://local/")
+}
+
 fn ensure_monoid_chat(
   state: State,
   loop: Loop,
   now: Int,
 ) -> Result(#(Loop, String, Bool), WorkerError) {
-  case loop.monoid_chat {
-    Some(chat_ref) -> Ok(#(loop, chat_ref, False))
-    None -> {
-      let prompt = monoid.observe_prompt(loop)
-      use chat_ref <- result.try(
-        state.deps.monoid.ensure_chat(loop, prompt)
-        |> result.map_error(WorkerInternal),
-      )
-      let bound = Loop(..loop, monoid_chat: Some(chat_ref), updated_at_ms: now)
-      use saved <- result.try(save_loop(state, bound))
-      publish_loop(state, "loop.chat_bound", saved, now)
-      Ok(#(saved, chat_ref, True))
+  let create_and_bind = fn() {
+    let prompt = case loop.stage {
+      Observing -> monoid.observe_prompt(loop)
+      other ->
+        "Open Loop attached to '"
+        <> loop.name
+        <> "' (loop_id="
+        <> loop.id
+        <> ", repo="
+        <> loop.repo
+        <> ", cycle="
+        <> int.to_string(loop.cycle)
+        <> ", stage="
+        <> model.stage_to_string(other)
+        <> "). Current stage task follows."
     }
+    use chat_ref <- result.try(
+      state.deps.monoid.ensure_chat(loop, prompt)
+      |> result.map_error(WorkerInternal),
+    )
+    let bound = Loop(..loop, monoid_chat: Some(chat_ref), updated_at_ms: now)
+    use saved <- result.try(save_loop(state, bound))
+    publish_loop(state, "loop.chat_bound", saved, now)
+    Ok(#(saved, chat_ref, True))
+  }
+  case loop.monoid_chat {
+    Some(chat_ref) ->
+      case needs_remote_chat_upgrade(state, chat_ref) {
+        // Loop was previously created in zero-config local mode; upgrade to a real remote Monoid chat
+        // using the loop's stable idempotency key when OPEN_LOOP_MONOID_MCP_URL is later configured.
+        True -> create_and_bind()
+        False -> Ok(#(loop, chat_ref, False))
+      }
+    None -> create_and_bind()
   }
 }
 
@@ -1201,50 +1231,86 @@ fn step_building_check(
                 Error(e) -> #(state, Error(WorkerConflict(e)))
               }
             }
-            Some(chat_ref), Some(run) -> {
-              // If the server restarted after persisting Building but before `send_turn` completed,
-              // `log_excerpt` is still `"dispatching"`: re-dispatch build_prompt idempotently.
-              let should_dispatch =
-                run.log_excerpt == "dispatching" || force_prompt
-              case should_dispatch {
-                False -> #(
-                  state,
-                  Ok(AdvanceOutcome(
-                    loop:,
-                    action: "awaiting_monoid_pr",
-                    suggestion: None,
-                    solution: None,
-                    run: Some(run),
-                    reflection: None,
-                  )),
-                )
+            Some(chat_ref0), Some(run0) -> {
+              // If the loop previously ran in local mode and now has a real remote Monoid MCP URL,
+              // upgrade the placeholder `monoid://local/...` ref before dispatching the build prompt.
+              let upgraded = case needs_remote_chat_upgrade(state, chat_ref0) {
                 True ->
-                  case
-                    store.list_solutions(state.deps.store, state.loop_id)
-                    |> result.map_error(map_store_err)
-                  {
-                    Error(e) -> #(state, Error(e))
-                    Ok(solutions) -> {
-                      let next_state = case
-                        list.find(solutions, fn(s) { s.id == run.solution_id })
-                      {
-                        Ok(sol) ->
-                          dispatch_build_async(state, loop, sol, run, chat_ref)
-                        Error(_) -> state
-                      }
-                      #(
-                        next_state,
-                        Ok(AdvanceOutcome(
-                          loop:,
-                          action: "awaiting_monoid_pr",
-                          suggestion: None,
-                          solution: None,
-                          run: Some(run),
-                          reflection: None,
-                        )),
-                      )
+                  case ensure_monoid_chat(state, loop, now) {
+                    Ok(#(loop1, real_ref, _)) -> {
+                      let run1 =
+                        BuildRun(
+                          ..run0,
+                          monoid_chat: Some(real_ref),
+                          log_excerpt: "dispatching",
+                        )
+                      let saved_run =
+                        store.put_run(state.deps.store, run1)
+                        |> result.unwrap(run1)
+                      Ok(#(loop1, real_ref, saved_run, True))
                     }
+                    Error(e) -> Error(e)
                   }
+                False -> Ok(#(loop, chat_ref0, run0, False))
+              }
+              case upgraded {
+                Error(e) -> #(state, Error(e))
+                Ok(#(loop1, chat_ref, run, was_upgraded)) -> {
+                  // If the server restarted after persisting Building but before `send_turn` completed,
+                  // `log_excerpt` is still `"dispatching"`: re-dispatch build_prompt idempotently.
+                  let should_dispatch =
+                    was_upgraded
+                    || run.log_excerpt == "dispatching"
+                    || force_prompt
+                  case should_dispatch {
+                    False -> #(
+                      state,
+                      Ok(AdvanceOutcome(
+                        loop: loop1,
+                        action: "awaiting_monoid_pr",
+                        suggestion: None,
+                        solution: None,
+                        run: Some(run),
+                        reflection: None,
+                      )),
+                    )
+                    True ->
+                      case
+                        store.list_solutions(state.deps.store, state.loop_id)
+                        |> result.map_error(map_store_err)
+                      {
+                        Error(e) -> #(state, Error(e))
+                        Ok(solutions) -> {
+                          let next_state = case
+                            list.find(solutions, fn(s) {
+                              s.id == run.solution_id
+                            })
+                          {
+                            Ok(sol) ->
+                              dispatch_build_async(
+                                state,
+                                loop1,
+                                sol,
+                                run,
+                                chat_ref,
+                              )
+                            Error(_) -> state
+                          }
+                          #(
+                            next_state,
+                            Ok(AdvanceOutcome(
+                              loop: loop1,
+                              action: "awaiting_monoid_pr",
+                              suggestion: None,
+                              solution: None,
+                              run: Some(run),
+                              reflection: None,
+                            )),
+                          )
+                        }
+                      }
+                  }
+                }
               }
             }
           }
@@ -1870,6 +1936,28 @@ fn mark_active_run_merged(
   }
 }
 
+fn notify_monoid_reflect(
+  state: State,
+  saved: Loop,
+  sha: String,
+  now: Int,
+) -> #(State, Loop) {
+  case ensure_monoid_chat(state, saved, now) {
+    Ok(#(bound_loop, chat_ref, _)) -> {
+      let next_state =
+        dispatch_monoid_prompt(
+          state,
+          chat_ref,
+          "reflecting:" <> int.to_string(bound_loop.cycle) <> ":wait",
+          monoid.reflect_prompt(bound_loop, sha, bound_loop.post_merge_metric),
+          True,
+        )
+      #(next_state, bound_loop)
+    }
+    Error(_) -> #(state, saved)
+  }
+}
+
 fn finish_pr_merge(
   state: State,
   loop: Loop,
@@ -1889,18 +1977,9 @@ fn finish_pr_merge(
   case res {
     Error(e) -> #(state, Error(e))
     Ok(#(saved, merged_run)) -> {
-      let next_state = case saved.monoid_chat {
-        Some(chat_ref) ->
-          dispatch_monoid_prompt(
-            state,
-            chat_ref,
-            "reflecting:" <> int.to_string(saved.cycle) <> ":wait",
-            monoid.reflect_prompt(saved, sha, saved.post_merge_metric),
-            True,
-          )
-        None -> state
-      }
-      #(next_state, Ok(#(saved, merged_run)))
+      let #(next_state, final_loop) =
+        notify_monoid_reflect(state, saved, sha, now)
+      #(next_state, Ok(#(final_loop, merged_run)))
     }
   }
 }
@@ -2526,18 +2605,9 @@ fn do_record_merge(
   case res {
     Error(e) -> #(state, Error(e))
     Ok(#(saved, sha)) -> {
-      let next_state = case saved.monoid_chat {
-        Some(chat_ref) ->
-          dispatch_monoid_prompt(
-            state,
-            chat_ref,
-            "reflecting:" <> int.to_string(saved.cycle) <> ":wait",
-            monoid.reflect_prompt(saved, sha, saved.post_merge_metric),
-            True,
-          )
-        None -> state
-      }
-      #(next_state, Ok(saved))
+      let #(next_state, final_loop) =
+        notify_monoid_reflect(state, saved, sha, now_ms())
+      #(next_state, Ok(final_loop))
     }
   }
 }

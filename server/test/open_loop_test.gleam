@@ -1276,6 +1276,56 @@ pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
   assert string.contains(rec_merge_body, "agent build log preserved")
 }
 
+pub fn local_placeholder_chat_upgrades_to_remote_monoid_test() {
+  let created_sub = process.new_subject()
+  let remote_monoid =
+    monoid.MonoidClient(
+      name: "monoid_mcp",
+      ensure_chat: fn(loop, _prompt) {
+        process.send(created_sub, loop.id)
+        Ok("https://monoid.example.com/c/upgraded-" <> loop.id)
+      },
+      send_turn: fn(_chat_ref, _prompt) { Ok(Nil) },
+      archive_chat: fn(_chat_ref) { Ok(Nil) },
+    )
+  let #(ctx, _tmp) =
+    start_test_ctx_custom(None, remote_monoid, vcs.dry_run_vcs_provider())
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Upgrade Chat\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+
+  // Simulate a loop previously persisted in zero-config local mode with `monoid://local/<id>`
+  let assert Ok(loop0) = store.get_loop(ctx.store, loop_id)
+  let assert Ok(_) =
+    store.put_loop(
+      ctx.store,
+      Loop(..loop0, monoid_chat: Some("monoid://local/" <> loop_id)),
+    )
+
+  // Advancing with remote Monoid MCP configured upgrades the placeholder to a real remote chat!
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv.status == 200
+  let adv_body = simulate.read_body(adv)
+  assert string.contains(
+    adv_body,
+    "https://monoid.example.com/c/upgraded-" <> loop_id,
+  )
+  let assert Ok(got_id) = process.receive(created_sub, 1000)
+  assert got_id == loop_id
+}
+
 // --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------
 
 pub fn github_vcs_auto_merge_roundtrip_test() {
