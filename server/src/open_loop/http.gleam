@@ -386,13 +386,49 @@ fn serve_web(req: wisp.Request) -> wisp.Response {
 }
 
 fn if_none_match_matches(header: String, etag: String) -> Bool {
-  let target = strip_weak_prefix(string.trim(etag))
-  header
-  |> string.split(",")
-  |> list.any(fn(raw) {
-    let tag = string.trim(raw)
-    tag == "*" || strip_weak_prefix(tag) == target
-  })
+  let trimmed = string.trim(header)
+  case trimmed == "*" {
+    True -> True
+    False -> {
+      let target = strip_weak_prefix(string.trim(etag))
+      parse_etag_list(trimmed)
+      |> list.any(fn(tag) { strip_weak_prefix(tag) == target })
+    }
+  }
+}
+
+fn parse_etag_list(raw: String) -> List(String) {
+  split_etag_graphemes(string.to_graphemes(raw), False, False, [], [])
+}
+
+fn split_etag_graphemes(
+  chars: List(String),
+  in_quote: Bool,
+  escaped: Bool,
+  cur: List(String),
+  acc: List(String),
+) -> List(String) {
+  case chars {
+    [] -> finish_etag_token(cur, acc)
+    [ch, ..rest] if escaped ->
+      split_etag_graphemes(rest, in_quote, False, [ch, ..cur], acc)
+    ["\\", ..rest] if in_quote ->
+      split_etag_graphemes(rest, True, True, ["\\", ..cur], acc)
+    ["\"", ..rest] ->
+      split_etag_graphemes(rest, !in_quote, False, ["\"", ..cur], acc)
+    [",", ..rest] if !in_quote ->
+      split_etag_graphemes(rest, False, False, [], finish_etag_token(cur, acc))
+    [ch, ..rest] ->
+      split_etag_graphemes(rest, in_quote, False, [ch, ..cur], acc)
+  }
+}
+
+fn finish_etag_token(cur: List(String), acc: List(String)) -> List(String) {
+  let tok = cur |> list.reverse |> string.concat |> string.trim
+  case tok {
+    "" -> acc
+    _ -> [tok, ..acc]
+  }
 }
 
 fn strip_weak_prefix(tag: String) -> String {

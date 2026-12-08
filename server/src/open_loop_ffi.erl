@@ -259,16 +259,21 @@ load_encoded_asset(BaseDir, Path, Segments, Enc, false) ->
 
 read_encoded_asset(BaseDir, Path, Segments, Enc) ->
     Joined = unicode:characters_to_binary(filename:join([BaseDir | Segments])),
-    FilePath = encoded_file_path(Joined, Enc),
-    case file:read_file(FilePath) of
-        {ok, Bytes} ->
-            Hash = binary:encode_hex(crypto:hash(sha256, Bytes), lowercase),
-            Prefix = binary:part(Hash, 0, 32),
-            Suffix = etag_suffix(Enc),
-            ETag = <<$", Prefix/binary, Suffix/binary, $">>,
-            {ok, {content_type(filename:extension(Path)), ETag, cache_control(Path), Enc, Bytes}};
-        {error, _} ->
-            {error, nil}
+    case Enc =:= <<>> orelse filelib:is_regular(Joined) of
+        false ->
+            {error, nil};
+        true ->
+            FilePath = encoded_file_path(Joined, Enc),
+            case file:read_file(FilePath) of
+                {ok, Bytes} ->
+                    Hash = binary:encode_hex(crypto:hash(sha256, Bytes), lowercase),
+                    Prefix = binary:part(Hash, 0, 32),
+                    Suffix = etag_suffix(Enc),
+                    ETag = <<$", Prefix/binary, Suffix/binary, $">>,
+                    {ok, {content_type(filename:extension(Path)), ETag, cache_control(Path), Enc, Bytes}};
+                {error, _} ->
+                    {error, nil}
+            end
     end.
 
 encoded_file_path(FilePath, <<"br">>) -> <<FilePath/binary, ".br">>;

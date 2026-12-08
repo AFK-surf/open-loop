@@ -18,7 +18,7 @@ fn main() -> Unit {
     "Open Loop",
     fn(root : view::View) {
       app.start()
-      transport.drain_ready()
+      app.drain_ready(transport)
       loop_ui::build_app(root, app)
     },
     theme=lg::ui_theme,

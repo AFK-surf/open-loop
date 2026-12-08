@@ -1440,6 +1440,11 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.gz", "")
     == Error(http.NotFound)
 
+  // Orphan .gz without its canonical raw source file must return NotFound even for gzip
+  let assert Ok(Nil) = write_atomic_erl(tmp_dir <> "/retired.js.gz", "old-gz")
+  assert web_asset_from_dir_erl(tmp_dir, "/retired.js", "gzip")
+    == Error(http.NotFound)
+
   // Unfingerprinted inter.woff2 uses no-cache for safe revalidation across upgrades
   let assert Ok(#(ct_font, _, cc_font, enc_font, _)) =
     web_asset_from_dir_erl(tmp_dir, "/inter.woff2", "br, gzip")
@@ -1447,7 +1452,7 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   assert enc_font == ""
   assert cc_font == "no-cache"
 
-  // HTTP handler emits Vary: accept-encoding, supports weak If-None-Match & *, and returns 406 on *;q=0
+  // HTTP handler emits Vary: accept-encoding, parses quoted If-None-Match & *, and returns 406 on *;q=0
   let #(ctx, data_dir) = start_test_ctx(None)
   let r1 =
     simulate.request(ghttp.Get, "/")
@@ -1457,10 +1462,16 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   let assert Ok(vary) = response.get_header(r1, "vary")
   assert vary == "accept-encoding"
   let assert Ok(etag) = response.get_header(r1, "etag")
+  let r_quoted_star =
+    simulate.request(ghttp.Get, "/")
+    |> request.set_header("host", "127.0.0.1")
+    |> request.set_header("if-none-match", "\"a,*,b\"")
+    |> http.handle_wisp(ctx)
+  assert r_quoted_star.status == 200
   let r2 =
     simulate.request(ghttp.Get, "/")
     |> request.set_header("host", "127.0.0.1")
-    |> request.set_header("if-none-match", "\"other\", W/" <> etag)
+    |> request.set_header("if-none-match", "\"a,b\", W/" <> etag)
     |> http.handle_wisp(ctx)
   assert r2.status == 304
   let assert Ok(vary304) = response.get_header(r2, "vary")
