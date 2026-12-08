@@ -145,7 +145,14 @@ web_asset_from_dir(_, _, _, _) ->
 is_blocked_asset_path(Path, Segments) ->
     Ext = string:lowercase(filename:extension(Path)),
     Ext =:= <<".br">> orelse Ext =:= <<".gz">> orelse
-        lists:any(fun(S) -> lists:member(S, [<<>>, <<".">>, <<"..">>]) end, Segments).
+        lists:any(
+            fun
+                (<<>>) -> true;
+                (<<".", _/binary>>) -> true;
+                (_) -> false
+            end,
+            Segments
+        ).
 
 preferred_encodings(AcceptEncoding) when is_binary(AcceptEncoding) ->
     case string:trim(AcceptEncoding) of

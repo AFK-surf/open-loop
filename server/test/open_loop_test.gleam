@@ -1434,10 +1434,14 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   assert web_asset_from_dir_erl(tmp_dir, "/missing.wasm", "*;q=0")
     == Error(http.NotFound)
 
-  // Direct requests for .br / .gz pre-compressed siblings are rejected with NotFound
+  // Direct requests for .br / .gz / dotfiles are rejected with NotFound
   assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.br", "")
     == Error(http.NotFound)
   assert web_asset_from_dir_erl(tmp_dir, "/app.wasm.gz", "")
+    == Error(http.NotFound)
+  let assert Ok(Nil) =
+    write_atomic_erl(tmp_dir <> "/.open-loop-compressed.json", "{}")
+  assert web_asset_from_dir_erl(tmp_dir, "/.open-loop-compressed.json", "")
     == Error(http.NotFound)
 
   // Orphan .gz without its canonical raw source file must return NotFound even for gzip
@@ -1471,7 +1475,7 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   let r2 =
     simulate.request(ghttp.Get, "/")
     |> request.set_header("host", "127.0.0.1")
-    |> request.set_header("if-none-match", "\"a,b\", \"end\\\\\", W/" <> etag)
+    |> request.set_header("if-none-match", "\"a,b\", \"end\\\", W/" <> etag)
     |> http.handle_wisp(ctx)
   assert r2.status == 304
   let assert Ok(vary304) = response.get_header(r2, "vary")
