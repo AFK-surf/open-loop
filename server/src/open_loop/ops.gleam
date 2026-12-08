@@ -128,6 +128,13 @@ pub fn all() -> List(Op) {
         Param("name", Body, Str, True, "Human-readable loop name"),
         Param("repo", Body, Str, True, "Target repository (owner/name)"),
         Param(
+          "base_branch",
+          Body,
+          Str,
+          False,
+          "Target repository base branch (default main)",
+        ),
+        Param(
           "template",
           Body,
           Str,
@@ -296,8 +303,8 @@ pub fn all() -> List(Op) {
       mcp_name: "solution_approve",
       method: Post,
       path: "/api/v1/loops/{id}/solutions/{solution_id}/approve",
-      success_status: 200,
-      summary: "Approve a solution, run isolated sandbox build, and open a PR for human review",
+      success_status: 202,
+      summary: "Approve a solution and start an isolated sandbox build (never auto-merges)",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
         Param("solution_id", Path, Str, True, "Solution identifier"),
@@ -394,6 +401,11 @@ fn run_loop_create(
   use repo <- result.try(
     model.validate_repo(repo_raw) |> result.map_error(InvalidArgument),
   )
+  let base_branch_raw = opt_string(args, "base_branch") |> option.unwrap("main")
+  use base_branch <- result.try(
+    model.validate_branch_name(base_branch_raw)
+    |> result.map_error(InvalidArgument),
+  )
   use metric_name <- result.try(req_string_bounded(args, "metric_name", 120))
   use target_value <- result.try(req_int(args, "target_value"))
   use baseline_value <- result.try(req_int(args, "baseline_value"))
@@ -436,6 +448,7 @@ fn run_loop_create(
       id:,
       name: string.trim(name),
       repo:,
+      base_branch:,
       template:,
       stage: Observing,
       paused_from: None,
@@ -712,7 +725,7 @@ fn run_solution_approve(
     |> result.map_error(map_worker_error),
   )
   Ok(OpResult(
-    status: 200,
+    status: 202,
     body: json.object([
       #("loop", model.loop_to_json(loop)),
       #("run", model.build_run_to_json(run)),

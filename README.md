@@ -41,13 +41,14 @@ Then open <http://127.0.0.1:8080>.
 | `OPEN_LOOP_TOKEN` | *(unset)* | Bearer token required for `/api/v1/*` (except `/api/v1/health`), `/mcp`, and `/api/v1/events`. In tokenless loopback mode, non-loopback `Host` headers are rejected with `403` to prevent DNS rebinding. |
 | `OPEN_LOOP_DATA_DIR` | `.open-loop/data` | Local atomic JSON storage directory. |
 | `OPEN_LOOP_SANDBOX_DRIVER` | `l4es` | Default sandbox driver for new loops (`l4es` or `local`). |
+| `OPEN_LOOP_BUILD_COMMAND` | *(unset)* | Coding-agent / build command executed inside the sandbox (`OPEN_LOOP_REPO`, `OPEN_LOOP_BASE_BRANCH`, `OPEN_LOOP_BRANCH`, `OPEN_LOOP_CODING_AGENT`, `OPEN_LOOP_SOLUTION_TITLE`, `OPEN_LOOP_VERIFICATION_PLAN` passed via env). Required for live GitHub PR mode. |
 | `OPEN_LOOP_L4ES_TARGET` | *(unset)* | L4ES SSH front-door template (`{name}.<workspace>@<host>`). |
 | `OPEN_LOOP_L4ES_KEY_FILE` | *(unset)* | Optional SSH private key path (`-i`) for L4ES sandboxes. |
-| `OPEN_LOOP_L4ES_KNOWN_HOSTS` | *(unset)* | Optional `UserKnownHostsFile` path for L4ES sandboxes. |
-| `OPEN_LOOP_LLM_BASE_URL` | *(unset)* | OpenAI-compatible API base URL (falls back to deterministic heuristic mode when unset). |
+| `OPEN_LOOP_L4ES_KNOWN_HOSTS` | *(unset)* | Optional `UserKnownHostsFile` path for L4ES sandboxes (enables `StrictHostKeyChecking=yes`). |
+| `OPEN_LOOP_LLM_BASE_URL` | *(unset)* | OpenAI-compatible API base URL (uses deterministic heuristic mode when unset; fails explicitly when configured). |
 | `OPEN_LOOP_LLM_API_KEY` | *(unset)* | Bearer API key for the OpenAI-compatible LLM provider. |
 | `OPEN_LOOP_LLM_MODEL` | *(unset)* | Model name for Chat Completions (e.g. `gpt-4.1`, `claude-sonnet-4-5`). |
-| `OPEN_LOOP_GITHUB_TOKEN` | *(unset)* | GitHub token for opening PRs and polling human merge status (Open Loop structurally has no merge operation). |
+| `OPEN_LOOP_GITHUB_TOKEN` | *(unset)* | GitHub token for opening PRs and verifying human merges (runs in explicit `dry-run://` mode when unset; structurally has no merge operation). |
 | `OPEN_LOOP_GITHUB_API_BASE` | `https://api.github.com` | GitHub REST API v3 base URL (useful for GitHub Enterprise or mock testing). |
 
 ## Development

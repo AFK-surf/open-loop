@@ -21,6 +21,7 @@ pub fn run(version: String) -> Bool {
       id: "smoke_1",
       name: "Smoke Loop",
       repo: "acme/web",
+      base_branch: "main",
       template: Custom,
       stage: Building,
       paused_from: None,

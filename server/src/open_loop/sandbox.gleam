@@ -1,13 +1,14 @@
 //// SandboxProvider port and first-class L4ES + local isolated workspace drivers.
 ////
-//// All external commands execute via execve (`open_loop_exec_ffi:exec_argv/4`) with
-//// explicit argument lists — never `/bin/sh -c` with interpolated user input.
+//// Local execution uses direct execve (`open_loop_exec_ffi:exec_argv/5`) with explicit
+//// cwd and scrubbed server secrets. Remote L4ES sandbox execution POSIX-quotes every
+//// argument before passing it over SSH to prevent remote shell injection.
 
 import gleam/bit_array
 import gleam/erlang/process
 import gleam/int
 import gleam/list
-import gleam/option.{type Option, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 
@@ -16,6 +17,7 @@ pub type SandboxSpec {
     sandbox_name: String,
     size: Option(String),
     repo: String,
+    base_branch: String,
     branch: String,
     coding_agent: String,
     solution_title: String,
@@ -35,8 +37,10 @@ pub type SandboxProvider {
   SandboxProvider(
     driver: String,
     provision: fn(SandboxSpec) -> Result(SandboxHandle, String),
-    exec: fn(SandboxHandle, List(String), Int) -> Result(ExecResult, String),
+    exec: fn(SandboxHandle, List(String), List(#(String, String)), Int) ->
+      Result(ExecResult, String),
     teardown: fn(SandboxHandle) -> Result(Nil, String),
+    handle_for_name: fn(String) -> SandboxHandle,
   )
 }
 
@@ -70,6 +74,11 @@ fn sanitize_name_part(s: String, max_len: Int) -> String {
   |> string.slice(0, max_len)
 }
 
+/// POSIX single-quote escaping for remote SSH shell arguments.
+pub fn shell_quote(arg: String) -> String {
+  "'" <> string.replace(arg, "'", "'\\''") <> "'"
+}
+
 /// Guarantee teardown runs whether `work` succeeds or fails.
 pub fn with_sandbox(
   provider: SandboxProvider,
@@ -95,12 +104,17 @@ pub fn l4es_sandbox_dest(
   string.replace(target_template, "{name}", sandbox_name)
 }
 
-/// Pure argv builder for L4ES SSH calls (zero shell interpolation).
+/// Pure argv builder for L4ES SSH calls.
+/// Enforces `StrictHostKeyChecking=yes` when a `known_hosts_file` is provided.
 pub fn l4es_ssh_args(
   cfg: L4esConfig,
   destination: String,
   remote_argv: List(String),
 ) -> List(String) {
+  let host_key_policy = case cfg.known_hosts_file {
+    Some(kh) if kh != "" -> "yes"
+    _ -> "accept-new"
+  }
   let base = [
     "-T",
     "-o",
@@ -110,7 +124,7 @@ pub fn l4es_ssh_args(
     "-o",
     "ServerAliveCountMax=4",
     "-o",
-    "StrictHostKeyChecking=accept-new",
+    "StrictHostKeyChecking=" <> host_key_policy,
     "-o",
     "IdentitiesOnly=yes",
   ]
@@ -126,6 +140,23 @@ pub fn l4es_ssh_args(
   list.append(with_kh, [destination, ..remote_argv])
 }
 
+/// Build remote shell command with safely POSIX-quoted env assignments and argv.
+fn build_remote_command(
+  argv: List(String),
+  env: List(#(String, String)),
+) -> List(String) {
+  let env_tokens =
+    list.map(env, fn(pair) {
+      let #(k, v) = pair
+      k <> "=" <> shell_quote(v)
+    })
+  let arg_tokens = list.map(argv, shell_quote)
+  case env_tokens {
+    [] -> arg_tokens
+    _ -> list.flatten([["env"], env_tokens, arg_tokens])
+  }
+}
+
 /// Real L4ES microVM provider using the `{name}.<workspace>@<host>` SSH front door.
 pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
   let front_door = l4es_front_door(cfg.target_template)
@@ -137,7 +168,7 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
         _ -> ["create", spec.sandbox_name]
       }
       let args = l4es_ssh_args(cfg, front_door, create_cmd)
-      case run_exec(cfg.ssh_executable, args, 60_000) {
+      case run_exec(cfg.ssh_executable, args, "", [], 60_000) {
         Ok(ExecResult(0, _)) ->
           Ok(SandboxHandle(
             driver: "l4es",
@@ -154,8 +185,9 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
         Error(reason) -> Error("l4es create error: " <> reason)
       }
     },
-    exec: fn(handle, remote_argv, timeout_ms) {
-      let args = l4es_ssh_args(cfg, handle.endpoint, remote_argv)
+    exec: fn(handle, remote_argv, env, timeout_ms) {
+      let safe_remote = build_remote_command(remote_argv, env)
+      let args = l4es_ssh_args(cfg, handle.endpoint, safe_remote)
       exec_with_cold_boot_retry(
         cfg.ssh_executable,
         args,
@@ -166,7 +198,7 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
     },
     teardown: fn(handle) {
       let args = l4es_ssh_args(cfg, front_door, ["rm", handle.name, "--force"])
-      case run_exec(cfg.ssh_executable, args, 30_000) {
+      case run_exec(cfg.ssh_executable, args, "", [], 30_000) {
         Ok(ExecResult(0, _)) -> Ok(Nil)
         Ok(ExecResult(code, out)) ->
           Error(
@@ -178,6 +210,13 @@ pub fn l4es_provider(cfg: L4esConfig) -> SandboxProvider {
         Error(reason) -> Error("l4es rm error: " <> reason)
       }
     },
+    handle_for_name: fn(name) {
+      SandboxHandle(
+        driver: "l4es",
+        name:,
+        endpoint: l4es_sandbox_dest(cfg.target_template, name),
+      )
+    },
   )
 }
 
@@ -188,7 +227,7 @@ fn exec_with_cold_boot_retry(
   retries_left: Int,
   delay_ms: Int,
 ) -> Result(ExecResult, String) {
-  case run_exec(exe, args, timeout_ms) {
+  case run_exec(exe, args, "", [], timeout_ms) {
     // L4ES cold-booted microVMs can briefly return SSH exit 255 before sshd accepts.
     Ok(ExecResult(255, _)) if retries_left > 0 -> {
       case delay_ms > 0 {
@@ -207,7 +246,7 @@ fn exec_with_cold_boot_retry(
   }
 }
 
-/// Isolated local workspace provider for environments without L4ES and deterministic tests.
+/// Isolated local workspace provider (runs inside handle.endpoint with server secrets scrubbed).
 pub fn local_provider(work_root: String) -> SandboxProvider {
   SandboxProvider(
     driver: "local",
@@ -216,22 +255,134 @@ pub fn local_provider(work_root: String) -> SandboxProvider {
       use _ <- result.try(ensure_dir(dir))
       Ok(SandboxHandle(driver: "local", name: spec.sandbox_name, endpoint: dir))
     },
-    exec: fn(handle, argv, timeout_ms) {
+    exec: fn(handle, argv, env, timeout_ms) {
       case argv {
-        [] -> Ok(ExecResult(0, "noop in " <> handle.endpoint))
-        [exe, ..rest] -> run_exec(exe, rest, timeout_ms)
+        [] -> Error("empty sandbox command")
+        [exe, ..rest] -> run_exec(exe, rest, handle.endpoint, env, timeout_ms)
       }
     },
     teardown: fn(handle) { remove_dir_recursive(handle.endpoint) },
+    handle_for_name: fn(name) {
+      SandboxHandle(driver: "local", name:, endpoint: work_root <> "/" <> name)
+    },
   )
+}
+
+/// Execute the build step inside an already-provisioned sandbox.
+/// - When `build_command` is configured (OPEN_LOOP_BUILD_COMMAND), runs it with structured
+///   `OPEN_LOOP_*` env vars carrying every `SandboxSpec` field (zero shell interpolation).
+/// - In live GitHub mode (`is_live_vcs == True`), requires `build_command` so Open Loop never
+///   attempts to open a PR for an unpushed branch.
+/// - In dry-run mode (`is_live_vcs == False`) with no `build_command`, performs an honest
+///   sandbox workspace check and labels the test summary explicitly as dry-run.
+pub fn execute_build(
+  provider: SandboxProvider,
+  handle: SandboxHandle,
+  spec: SandboxSpec,
+  build_command: Option(String),
+  is_live_vcs: Bool,
+) -> Result(#(String, String), String) {
+  let env = [
+    #("OPEN_LOOP_REPO", spec.repo),
+    #("OPEN_LOOP_BASE_BRANCH", spec.base_branch),
+    #("OPEN_LOOP_BRANCH", spec.branch),
+    #("OPEN_LOOP_CODING_AGENT", spec.coding_agent),
+    #("OPEN_LOOP_SOLUTION_TITLE", spec.solution_title),
+    #("OPEN_LOOP_VERIFICATION_PLAN", spec.verification_plan),
+    #("OPEN_LOOP_SANDBOX_NAME", spec.sandbox_name),
+  ]
+  case build_command, is_live_vcs {
+    Some(cmd), _ -> {
+      let argv = parse_command_argv(cmd)
+      use res <- result.try(provider.exec(handle, argv, env, 300_000))
+      case res.exit_code == 0 {
+        True ->
+          Ok(#(
+            "build command succeeded in " <> provider.driver <> " sandbox",
+            res.output,
+          ))
+        False ->
+          Error(
+            "build command failed (exit "
+            <> int.to_string(res.exit_code)
+            <> "): "
+            <> truncate(res.output, 400),
+          )
+      }
+    }
+    None, True ->
+      Error(
+        "live GitHub PR build requires OPEN_LOOP_BUILD_COMMAND to clone, run coding agent, verify, and push branch "
+        <> spec.branch,
+      )
+    None, False ->
+      case provider.driver {
+        "local" -> {
+          let spec_text =
+            "repo="
+            <> spec.repo
+            <> "\nbase_branch="
+            <> spec.base_branch
+            <> "\nbranch="
+            <> spec.branch
+            <> "\ncoding_agent="
+            <> spec.coding_agent
+            <> "\nsolution="
+            <> spec.solution_title
+            <> "\nverification="
+            <> spec.verification_plan
+            <> "\n"
+          use _ <- result.try(
+            write_atomic(handle.endpoint <> "/OPEN_LOOP_SPEC.txt", <<
+              spec_text:utf8,
+            >>),
+          )
+          Ok(#(
+            "dry-run local sandbox spec prepared (set OPEN_LOOP_GITHUB_TOKEN + OPEN_LOOP_BUILD_COMMAND for live PRs)",
+            spec_text,
+          ))
+        }
+        _ -> {
+          use res <- result.try(provider.exec(
+            handle,
+            ["uname", "-a"],
+            env,
+            60_000,
+          ))
+          case res.exit_code == 0 {
+            True ->
+              Ok(#(
+                "dry-run l4es microVM reachable (set OPEN_LOOP_GITHUB_TOKEN + OPEN_LOOP_BUILD_COMMAND for live PRs)",
+                res.output,
+              ))
+            False ->
+              Error(
+                "l4es sandbox probe failed (exit "
+                <> int.to_string(res.exit_code)
+                <> "): "
+                <> truncate(res.output, 240),
+              )
+          }
+        }
+      }
+  }
+}
+
+fn parse_command_argv(cmd: String) -> List(String) {
+  cmd
+  |> string.trim
+  |> string.split(" ")
+  |> list.filter(fn(part) { part != "" })
 }
 
 fn run_exec(
   exe: String,
   args: List(String),
+  cwd: String,
+  env: List(#(String, String)),
   timeout_ms: Int,
 ) -> Result(ExecResult, String) {
-  case exec_argv(exe, args, [], timeout_ms) {
+  case exec_argv(exe, args, cwd, env, timeout_ms) {
     Ok(#(code, bits)) ->
       Ok(ExecResult(
         exit_code: code,
@@ -252,12 +403,16 @@ fn truncate(s: String, max_len: Int) -> String {
 fn exec_argv(
   executable: String,
   args: List(String),
+  cwd: String,
   env: List(#(String, String)),
   timeout_ms: Int,
 ) -> Result(#(Int, BitArray), String)
 
 @external(erlang, "open_loop_ffi", "ensure_dir")
 fn ensure_dir(dir: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_ffi", "write_atomic")
+fn write_atomic(path: String, content: BitArray) -> Result(Nil, String)
 
 @external(erlang, "open_loop_ffi", "remove_dir_recursive")
 fn remove_dir_recursive(dir: String) -> Result(Nil, String)

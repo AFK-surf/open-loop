@@ -1,12 +1,27 @@
-//// Supervised OTP registry managing per-loop Worker actors (one single-writer actor per loop_id).
+//// Supervised OTP registry managing per-loop Worker actors via `factory_supervisor`.
+////
+//// Responsibilities:
+////   1. Startup reconciliation: any loop left in `Building` from a prior crash/SIGTERM
+////      has its interrupted sandbox torn down and transitions cleanly via `BuildFailed`.
+////   2. On-demand worker lookup/spawn under `factory_supervisor` (only for loops that
+////      actually exist in `store`, never spawning unbounded actors for bogus IDs).
+////   3. Automatic cleanup when a worker stops (e.g. on `Converged`) or crashes.
 
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
-import gleam/option.{Some}
+import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
+import gleam/otp/factory_supervisor
 import gleam/otp/supervision
 import gleam/string
+import logging
+import open_loop/model.{BuildFailed, BuildRun, Building, Loop}
+import open_loop/store
 import open_loop/worker.{type RuntimeDeps, type Worker, type WorkerError}
+
+pub type WorkerSupName =
+  process.Name(factory_supervisor.Message(#(String, RuntimeDeps), Worker))
 
 pub opaque type Registry {
   Registry(subject: Subject(Message))
@@ -20,6 +35,7 @@ pub opaque type Message {
 type State {
   State(
     deps: RuntimeDeps,
+    worker_sup: WorkerSupName,
     workers: Dict(String, #(Pid, Worker)),
     by_pid: Dict(Pid, String),
   )
@@ -29,42 +45,63 @@ pub fn from_name(name: process.Name(Message)) -> Registry {
   Registry(subject: process.named_subject(name))
 }
 
-pub fn start(
-  deps: RuntimeDeps,
-) -> Result(actor.Started(Registry), actor.StartError) {
-  actor.new_with_initialiser(1000, fn(self) {
-    let selector =
-      process.new_selector()
-      |> process.select(self)
-      |> process.select_monitors(WorkerDown)
-    actor.initialised(State(deps:, workers: dict.new(), by_pid: dict.new()))
-    |> actor.selecting(selector)
-    |> actor.returning(Registry(subject: self))
-    |> Ok
-  })
-  |> actor.on_message(handle)
-  |> actor.start
+pub fn worker_supervisor_spec(
+  name: WorkerSupName,
+) -> supervision.ChildSpecification(
+  factory_supervisor.Supervisor(#(String, RuntimeDeps), Worker),
+) {
+  factory_supervisor.worker_child(worker.start_supervised)
+  |> factory_supervisor.named(name)
+  |> factory_supervisor.restart_strategy(supervision.Temporary)
+  |> factory_supervisor.supervised
 }
 
-pub fn supervised(
+fn start_with_name(
   deps: RuntimeDeps,
-  name: process.Name(Message),
-) -> supervision.ChildSpecification(Registry) {
-  supervision.worker(fn() {
-    actor.new_with_initialiser(1000, fn(self) {
+  worker_sup: WorkerSupName,
+  name: Option(process.Name(Message)),
+) -> Result(actor.Started(Registry), actor.StartError) {
+  let builder =
+    actor.new_with_initialiser(5000, fn(self) {
+      reconcile_interrupted_builds(deps)
       let selector =
         process.new_selector()
         |> process.select(self)
         |> process.select_monitors(WorkerDown)
-      actor.initialised(State(deps:, workers: dict.new(), by_pid: dict.new()))
+      let handle = case name {
+        Some(n) -> from_name(n)
+        None -> Registry(subject: self)
+      }
+      actor.initialised(State(
+        deps:,
+        worker_sup:,
+        workers: dict.new(),
+        by_pid: dict.new(),
+      ))
       |> actor.selecting(selector)
-      |> actor.returning(from_name(name))
+      |> actor.returning(handle)
       |> Ok
     })
-    |> actor.named(name)
     |> actor.on_message(handle)
-    |> actor.start
-  })
+  case name {
+    Some(n) -> builder |> actor.named(n) |> actor.start
+    None -> builder |> actor.start
+  }
+}
+
+pub fn start(
+  deps: RuntimeDeps,
+  worker_sup: WorkerSupName,
+) -> Result(actor.Started(Registry), actor.StartError) {
+  start_with_name(deps, worker_sup, None)
+}
+
+pub fn supervised(
+  deps: RuntimeDeps,
+  worker_sup: WorkerSupName,
+  name: process.Name(Message),
+) -> supervision.ChildSpecification(Registry) {
+  supervision.worker(fn() { start_with_name(deps, worker_sup, Some(name)) })
 }
 
 pub fn worker_for(
@@ -83,27 +120,57 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           actor.continue(state)
         }
         Error(_) ->
-          case worker.start(loop_id, state.deps, Some(process.self())) {
-            Ok(started) -> {
-              // Monitor without linking so a fault in one loop worker never crashes the registry.
-              process.unlink(started.pid)
-              let _ = process.monitor(started.pid)
-              let next_workers =
-                dict.insert(state.workers, loop_id, #(started.pid, started.data))
-              let next_by_pid = dict.insert(state.by_pid, started.pid, loop_id)
-              process.send(reply, Ok(started.data))
-              actor.continue(
-                State(..state, workers: next_workers, by_pid: next_by_pid),
+          case store.get_loop(state.deps.store, loop_id) {
+            Error(store.NotFound) -> {
+              process.send(
+                reply,
+                Error(worker.WorkerNotFound("loop not found")),
               )
+              actor.continue(state)
+            }
+            Error(store.InvalidId(id)) -> {
+              process.send(
+                reply,
+                Error(worker.WorkerInvalid("invalid identifier: " <> id)),
+              )
+              actor.continue(state)
             }
             Error(err) -> {
               process.send(
                 reply,
                 Error(worker.WorkerInternal(
-                  "failed to start loop worker: " <> string.inspect(err),
+                  "storage error: " <> string.inspect(err),
                 )),
               )
               actor.continue(state)
+            }
+            Ok(_) -> {
+              let sup = factory_supervisor.get_by_name(state.worker_sup)
+              case factory_supervisor.start_child(sup, #(loop_id, state.deps)) {
+                Ok(started) -> {
+                  let _ = process.monitor(started.pid)
+                  let next_workers =
+                    dict.insert(state.workers, loop_id, #(
+                      started.pid,
+                      started.data,
+                    ))
+                  let next_by_pid =
+                    dict.insert(state.by_pid, started.pid, loop_id)
+                  process.send(reply, Ok(started.data))
+                  actor.continue(
+                    State(..state, workers: next_workers, by_pid: next_by_pid),
+                  )
+                }
+                Error(err) -> {
+                  process.send(
+                    reply,
+                    Error(worker.WorkerInternal(
+                      "failed to start loop worker: " <> string.inspect(err),
+                    )),
+                  )
+                  actor.continue(state)
+                }
+              }
             }
           }
       }
@@ -122,3 +189,73 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     WorkerDown(process.PortDown(..)) -> actor.continue(state)
   }
 }
+
+/// Reconcile any loops left in `Building` on disk after a server restart or crash:
+/// tear down orphaned sandboxes best-effort, mark running BuildRuns as `interrupted`,
+/// and transition the loop cleanly back to `Observing` via `BuildFailed`.
+pub fn reconcile_interrupted_builds(deps: RuntimeDeps) -> Nil {
+  let now = now_ms()
+  case store.list_loops(deps.store) {
+    Error(err) ->
+      logging.log(
+        logging.Warning,
+        "startup reconciliation skipped (list_loops error): "
+          <> string.inspect(err),
+      )
+    Ok(loops) ->
+      list.each(loops, fn(loop) {
+        case loop {
+          Loop(stage: Building, ..) -> {
+            case store.list_runs(deps.store, loop.id) {
+              Ok(runs) ->
+                runs
+                |> list.filter(fn(r) { r.status == "running" })
+                |> list.each(fn(r) {
+                  let interrupted =
+                    BuildRun(
+                      ..r,
+                      status: "interrupted",
+                      test_summary: "interrupted by server restart",
+                      finished_at_ms: Some(now),
+                    )
+                  let _ = store.put_run(deps.store, interrupted)
+                  case deps.resolve_sandbox(loop) {
+                    Ok(provider) -> {
+                      let handle = provider.handle_for_name(r.sandbox_name)
+                      let _ =
+                        process.spawn_unlinked(fn() {
+                          let _ = provider.teardown(handle)
+                          Nil
+                        })
+                      Nil
+                    }
+                    Error(_) -> Nil
+                  }
+                })
+              Error(_) -> Nil
+            }
+            case
+              model.transition(
+                loop,
+                BuildFailed("interrupted by server restart"),
+                now,
+              )
+            {
+              Ok(recovered) -> {
+                let _ = store.put_loop(deps.store, recovered)
+                logging.log(
+                  logging.Info,
+                  "reconciled interrupted Building loop " <> loop.id,
+                )
+              }
+              Error(_) -> Nil
+            }
+          }
+          _ -> Nil
+        }
+      })
+  }
+}
+
+@external(erlang, "open_loop_ffi", "now_ms")
+fn now_ms() -> Int

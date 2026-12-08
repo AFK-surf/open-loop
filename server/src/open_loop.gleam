@@ -1,4 +1,4 @@
-//// CLI entry point and OTP RestForOne supervision tree (`open-loop [serve | smoke | version]`).
+//// CLI entry point and single-root OTP RestForOne supervision tree (`open-loop [serve | smoke | version]`).
 
 import envoy
 import gleam/bit_array
@@ -87,6 +87,7 @@ fn start_server() -> Nil {
   }
   let l4es_key = opt_env("OPEN_LOOP_L4ES_KEY_FILE")
   let l4es_kh = opt_env("OPEN_LOOP_L4ES_KNOWN_HOSTS")
+  let build_command = opt_env("OPEN_LOOP_BUILD_COMMAND")
   let default_sandbox_driver = case opt_env("OPEN_LOOP_SANDBOX_DRIVER") {
     None -> "l4es"
     Some(raw) ->
@@ -113,7 +114,7 @@ fn start_server() -> Nil {
         opt_env("OPEN_LOOP_GITHUB_API_BASE")
           |> option.unwrap("https://api.github.com"),
       )
-    None -> vcs.local_vcs_provider()
+    None -> vcs.dry_run_vcs_provider()
   }
 
   let resolve_sandbox = fn(loop: Loop) -> Result(SandboxProvider, String) {
@@ -142,6 +143,7 @@ fn start_server() -> Nil {
 
   let store_name = process.new_name("open_loop_store")
   let hub_name = process.new_name("open_loop_events")
+  let worker_sup_name = process.new_name("open_loop_workers")
   let reg_name = process.new_name("open_loop_registry")
 
   let st = store.from_name(store_name)
@@ -153,6 +155,7 @@ fn start_server() -> Nil {
       store: st,
       hub:,
       resolve_sandbox:,
+      build_command:,
       llm: llm_provider,
       vcs: vcs_provider,
     )
@@ -169,14 +172,16 @@ fn start_server() -> Nil {
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
-  // Single cohesive RestForOne OTP supervision tree:
-  //   store -> events -> registry -> mist
-  // A crash in store restarts downstream actors in order; named subjects avoid stale PIDs.
+  // Single-root OTP RestForOne supervision tree:
+  //   store -> events -> worker_factory_supervisor -> registry -> mist
+  // A restart in store shuts down all workers synchronously before restarting registry,
+  // eliminating dual-writer races and stale PIDs.
   case
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(data_dir, store_name))
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(registry.supervised(deps, reg_name))
+    |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))
+    |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
     |> supervisor.add(
       mist.new(http.serve(_, ctx, secret_key_base))
       |> mist.bind(bind)

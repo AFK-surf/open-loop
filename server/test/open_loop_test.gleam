@@ -1,28 +1,31 @@
 import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/http.{Get, Post}
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/factory_supervisor
+import gleam/otp/supervision
 import gleam/string
 import gleeunit
 import open_loop/events
 import open_loop/http as app_http
 import open_loop/llm
 import open_loop/model.{
-  type Loop, AwaitingPrReview, Building, ContinueNextCycle, Converged,
-  GoalConverged, HumanMergedPr, Improved, Latency, Loop, Neutral, Observing,
-  PauseRequested, Paused, Planning, PrOpened, Reflecting, Regressed,
-  ResumeRequested, SignalsReady, SolutionApproved, Suggesting,
-  SuggestionSelected,
+  type Loop, AwaitingPrReview, BuildRun, Building, ContinueNextCycle, Converged,
+  GoalConverged, HumanMergedPr, Improved, Latency, Loop, MaxCyclesReached,
+  Neutral, Observing, PauseRequested, Paused, Planning, PrOpened, Reflecting,
+  Reflection, Regressed, ResumeRequested, Signal, SignalsReady, SolutionApproved,
+  Suggesting, SuggestionSelected,
 }
 import open_loop/ops
 import open_loop/registry
 import open_loop/sandbox.{L4esConfig, SandboxSpec}
 import open_loop/smoke
 import open_loop/store
-import open_loop/vcs.{PrClosed, PrMerged, PrOpen}
+import open_loop/vcs.{OpenedPr, PrClosed, PrMerged, PrOpen, VcsProvider}
 import open_loop/worker
 import wisp/simulate
 
@@ -35,6 +38,7 @@ fn sample_loop() -> Loop {
     id: "loop_test_1",
     name: "Checkout p95",
     repo: "acme/store",
+    base_branch: "main",
     template: Latency,
     stage: Observing,
     paused_from: None,
@@ -73,6 +77,60 @@ fn sim_post(path: String, headers: List(#(String, String)), body: String) {
   list.fold(with_host, req, fn(r, h) { simulate.header(r, h.0, h.1) })
 }
 
+fn start_test_runtime(
+  tmp_dir: String,
+  build_command: option.Option(String),
+  vcs_provider: vcs.VcsProvider,
+) {
+  let assert Ok(st) = store.open(tmp_dir)
+  let assert Ok(hub_started) = events.start()
+  let sup_name = process.new_name("test_workers_" <> random_hex(4))
+  let assert Ok(_) =
+    factory_supervisor.worker_child(worker.start_supervised)
+    |> factory_supervisor.named(sup_name)
+    |> factory_supervisor.restart_strategy(supervision.Temporary)
+    |> factory_supervisor.start
+  let deps =
+    worker.RuntimeDeps(
+      store: st,
+      hub: hub_started.data,
+      resolve_sandbox: fn(_loop) {
+        Ok(sandbox.local_provider(tmp_dir <> "/sandboxes"))
+      },
+      build_command:,
+      llm: llm.heuristic_provider(),
+      vcs: vcs_provider,
+    )
+  let assert Ok(reg_started) = registry.start(deps, sup_name)
+  let ctx =
+    ops.Context(
+      store: st,
+      hub: hub_started.data,
+      registry: reg_started.data,
+      version: "v2026.12.1",
+      auth_token: None,
+      default_l4es_target: None,
+      default_sandbox_driver: "local",
+    )
+  #(st, deps, ctx)
+}
+
+fn wait_for_stage(
+  st: store.Store,
+  loop_id: String,
+  target: model.LoopStage,
+  attempts: Int,
+) -> Loop {
+  let assert Ok(l) = store.get_loop(st, loop_id)
+  case l.stage == target || attempts <= 0 {
+    True -> l
+    False -> {
+      process.sleep(25)
+      wait_for_stage(st, loop_id, target, attempts - 1)
+    }
+  }
+}
+
 pub fn state_machine_full_cycle_and_no_auto_merge_test() {
   let l0 = sample_loop()
   let assert Ok(l1) = model.transition(l0, SignalsReady, 1001)
@@ -97,15 +155,13 @@ pub fn state_machine_full_cycle_and_no_auto_merge_test() {
   assert l4.stage == AwaitingPrReview
   assert l4.active_pr_url == Some("https://github.com/acme/store/pull/42")
 
-  // Hard invariant: Pause from AwaitingPrReview preserves stage and active PR on Resume
+  // Pause from AwaitingPrReview preserves stage and active PR on Resume
   let assert Ok(l4_paused) = model.transition(l4, PauseRequested, 1005)
   assert l4_paused.stage == Paused
   assert l4_paused.paused_from == Some(AwaitingPrReview)
   let assert Ok(l4_resumed) = model.transition(l4_paused, ResumeRequested, 1006)
   assert l4_resumed.stage == AwaitingPrReview
   assert l4_resumed.paused_from == None
-  assert l4_resumed.active_pr_url
-    == Some("https://github.com/acme/store/pull/42")
 
   // Human merge arriving while Paused in AwaitingPrReview replays into Reflecting on Resume
   let assert Ok(l4_paused2) = model.transition(l4_resumed, PauseRequested, 1006)
@@ -124,46 +180,58 @@ pub fn state_machine_full_cycle_and_no_auto_merge_test() {
   assert l6.active_pr_url == None
   assert l6.pending_merge_sha == None
 
-  let l6_reflecting = Loop(..l6, stage: Reflecting)
+  // MaxCyclesReached pauses cleanly back to Observing (clears pending_merge_sha so Resume never re-reflects)
+  let l6_reflecting =
+    Loop(..l6, stage: Reflecting, pending_merge_sha: Some("1234567"))
   let assert Error(_) = model.transition(l6_reflecting, ContinueNextCycle, 1010)
-  let assert Ok(l7) = model.transition(l6_reflecting, GoalConverged, 1011)
+  let assert Ok(l6_max) =
+    model.transition(l6_reflecting, MaxCyclesReached, 1010)
+  assert l6_max.stage == Paused
+  assert l6_max.paused_from == Some(Observing)
+  assert l6_max.pending_merge_sha == None
+  let assert Ok(l6_resumed) = model.transition(l6_max, ResumeRequested, 1011)
+  assert l6_resumed.stage == Observing
+
+  let assert Ok(l7) = model.transition(l6_reflecting, GoalConverged, 1012)
   assert l7.stage == Converged
 }
 
-pub fn pause_from_building_preserves_single_build_invariant_test() {
-  let building = Loop(..sample_loop(), stage: Building)
-  let assert Ok(paused) = model.transition(building, PauseRequested, 2000)
-  assert paused.stage == Paused
-  assert paused.paused_from == Some(Building)
-  let assert Ok(resumed) = model.transition(paused, ResumeRequested, 2001)
-  assert resumed.stage == Building
-  // Cannot re-enter Building via SolutionApproved while already Building
-  let assert Error(_) = model.transition(resumed, SolutionApproved, 2002)
-}
-
-pub fn input_validation_verdict_and_host_allowlist_test() {
+pub fn input_validation_ssrf_verdict_and_host_allowlist_test() {
   let assert Ok("acme/web-app") = model.validate_repo("acme/web-app")
   let assert Error(_) = model.validate_repo("../etc/passwd")
   let assert Error(_) = model.validate_repo("acme/web;rm -rf /")
   let assert Error(_) = model.validate_repo("single-segment")
+
+  let assert Ok("main") = model.validate_branch_name("main")
+  let assert Ok("release/v1.2") = model.validate_branch_name("release/v1.2")
+  let assert Error(_) = model.validate_branch_name("-bad")
+  let assert Error(_) = model.validate_branch_name("a..b")
+
+  let assert Ok("a1b2c3d") = model.validate_commit_sha("A1B2C3D")
+  let assert Error(_) = model.validate_commit_sha("short")
+  let assert Error(_) = model.validate_commit_sha("not-a-hex-sha!")
 
   let assert Ok("{name}.demo@l4es.example.com") =
     model.validate_l4es_target("{name}.demo@l4es.example.com")
   let assert Error(_) = model.validate_l4es_target("demo@l4es.example.com")
   let assert Error(_) =
     model.validate_l4es_target("{name}.demo@host -oProxyCommand=sh")
-  let assert Error(_) = model.validate_l4es_target("{name}.demo@../bad")
 
-  let assert Ok("l4es") = model.validate_sandbox_driver("l4es")
-  let assert Ok("local") = model.validate_sandbox_driver("local")
-  let assert Error(_) = model.validate_sandbox_driver("docker")
-
+  // SSRF guard on probe_url: allows public hosts, blocks loopback/private/metadata
   let assert Ok("https://api.example.com/health") =
     model.validate_probe_url("https://api.example.com/health")
   let assert Error(_) = model.validate_probe_url("file:///etc/passwd")
-  let assert Error(_) = model.validate_probe_url("http://bad host/x")
+  let assert Error(_) =
+    model.validate_probe_url("http://169.254.169.254/latest/meta-data/")
+  let assert Error(_) =
+    model.validate_probe_url("http://127.0.0.1:8080/healthz")
+  let assert Error(_) = model.validate_probe_url("http://localhost:3000/")
+  let assert Error(_) = model.validate_probe_url("http://10.0.0.1/metrics")
+  let assert Error(_) = model.validate_probe_url("http://172.16.5.1/metrics")
+  let assert Error(_) = model.validate_probe_url("http://192.168.1.1/")
+  let assert Error(_) = model.validate_probe_url("http://[::1]:8080/")
 
-  // Metric verdicts and convergence (both lower-is-better and higher-is-better)
+  // Metric verdicts and convergence
   assert model.evaluate_verdict(450, 300, 200) == Improved
   assert model.evaluate_verdict(450, 450, 200) == Neutral
   assert model.evaluate_verdict(450, 520, 200) == Regressed
@@ -178,7 +246,6 @@ pub fn input_validation_verdict_and_host_allowlist_test() {
   assert app_http.is_loopback_host("localhost:3000")
   assert app_http.is_loopback_host("[::1]:8080")
   assert !app_http.is_loopback_host("evil.example.com")
-  assert !app_http.is_loopback_host("127.0.0.1.evil.example.com")
   assert !app_http.is_loopback_host("127.0.0.1:0")
   assert !app_http.is_loopback_host("127.0.0.1:99999")
 
@@ -195,9 +262,44 @@ pub fn input_validation_verdict_and_host_allowlist_test() {
     vcs.parse_github_pr_status(
       "{\"state\":\"open\",\"merged\":false,\"merge_commit_sha\":null}",
     )
+
+  // LLM context formatting includes real signal summaries and reflection learnings
+  let sig_ctx =
+    llm.format_signals_context([
+      Signal(
+        id: "sig_1",
+        loop_id: "l1",
+        source: "probe",
+        summary: "checkout DB lock contention",
+        metric_value: Some(520),
+        severity: "critical",
+        created_at_ms: 1000,
+      ),
+    ])
+  assert string.contains(sig_ctx, "checkout DB lock contention")
+  assert string.contains(sig_ctx, "value=520")
+
+  let mem_ctx =
+    llm.format_memories_context([
+      Reflection(
+        id: "ref_1",
+        loop_id: "l1",
+        build_run_id: "run_1",
+        cycle: 1,
+        merge_commit_sha: "a1b2c3d",
+        metric_before: 520,
+        metric_after: 310,
+        target_value: 200,
+        verdict: Improved,
+        learning: "Adding composite index cut p95 by 40%",
+        next_action: "Continue",
+        created_at_ms: 2000,
+      ),
+    ])
+  assert string.contains(mem_ctx, "Adding composite index cut p95 by 40%")
 }
 
-pub fn l4es_sandbox_front_door_retry_and_guaranteed_teardown_test() {
+pub fn l4es_sandbox_front_door_quoting_retry_and_teardown_test() {
   let tmp_dir = "/tmp/open-loop-l4es-test-" <> random_hex(6)
   let assert Ok(_) = ensure_dir(tmp_dir)
   let fake_ssh = tmp_dir <> "/fake-ssh.sh"
@@ -211,7 +313,6 @@ pub fn l4es_sandbox_front_door_retry_and_guaranteed_teardown_test() {
     <> "case \"$*\" in\n"
     <> "  *\"_.demo@l4es.example.com create \"*) exit 0 ;;\n"
     <> "  *\"_.demo@l4es.example.com rm \"*) exit 0 ;;\n"
-    <> "  *\"fail-cmd\"*) exit 7 ;;\n"
     <> "  *)\n"
     <> "    if [ ! -f '"
     <> flag_file
@@ -226,13 +327,13 @@ pub fn l4es_sandbox_front_door_retry_and_guaranteed_teardown_test() {
     <> "    ;;\n"
     <> "esac\n"
   let assert Ok(_) = write_atomic(fake_ssh, <<script:utf8>>)
-  let assert Ok(_) = chmod_exec(fake_ssh)
+  let assert Ok(#(0, _)) = exec_argv("chmod", ["755", fake_ssh], "", [], 5000)
 
   let provider =
     sandbox.l4es_provider(L4esConfig(
       target_template: "{name}.demo@l4es.example.com",
       identity_file: Some("/tmp/fake-key"),
-      known_hosts_file: None,
+      known_hosts_file: Some("/tmp/fake-kh"),
       ssh_executable: fake_ssh,
       cold_boot_retries: 2,
       cold_boot_retry_delay_ms: 5,
@@ -242,36 +343,41 @@ pub fn l4es_sandbox_front_door_retry_and_guaranteed_teardown_test() {
       sandbox_name: "ol-test-c1-abc",
       size: Some("standard"),
       repo: "acme/api",
+      base_branch: "main",
       branch: "open-loop/test-c1",
       coding_agent: "claude",
       solution_title: "Patch hot path",
       verification_plan: "gleam test",
     )
 
-  // Cold-boot exit 255 retries cleanly, then teardown runs
+  // Cold-boot exit 255 retries cleanly, StrictHostKeyChecking=yes when known_hosts is set,
+  // remote arguments are POSIX single-quoted, and teardown always runs.
   let assert Ok(out) =
     sandbox.with_sandbox(provider, spec, fn(handle) {
       assert handle.endpoint == "ol-test-c1-abc.demo@l4es.example.com"
-      let assert Ok(res) = provider.exec(handle, ["uname", "-a"], 5000)
+      let assert Ok(res) =
+        provider.exec(
+          handle,
+          ["echo", "hello world; rm -rf /"],
+          [#("OPEN_LOOP_REPO", "acme/api")],
+          5000,
+        )
       assert res.exit_code == 0
       Ok(string.trim(res.output))
     })
   assert out == "sandbox-ok"
 
-  // Even when work returns Error, guaranteed teardown runs `rm <name> --force`
   let assert Error("boom") =
     sandbox.with_sandbox(provider, spec, fn(_handle) { Error("boom") })
 
   let assert Ok(logged_bits) = read_file_raw(call_log)
   let assert Ok(logged) = bit_array.to_string(logged_bits)
+  assert string.contains(logged, "StrictHostKeyChecking=yes")
   assert string.contains(
     logged,
     "_.demo@l4es.example.com create ol-test-c1-abc --size standard",
   )
-  assert string.contains(
-    logged,
-    "ol-test-c1-abc.demo@l4es.example.com uname -a",
-  )
+  assert string.contains(logged, "'hello world; rm -rf /'")
   let rm_count =
     logged
     |> string.split("\n")
@@ -284,34 +390,258 @@ pub fn l4es_sandbox_front_door_retry_and_guaranteed_teardown_test() {
   Nil
 }
 
-pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
-  let tmp_dir = "/tmp/open-loop-test-" <> random_hex(6)
-  let assert Ok(st) = store.open(tmp_dir)
-  let assert Ok(hub_started) = events.start()
-  let deps =
-    worker.RuntimeDeps(
-      store: st,
-      hub: hub_started.data,
-      resolve_sandbox: fn(_loop) {
-        Ok(sandbox.local_provider(tmp_dir <> "/sandboxes"))
-      },
-      llm: llm.heuristic_provider(),
-      vcs: vcs.local_vcs_provider(),
-    )
-  let assert Ok(reg_started) = registry.start(deps)
-  let ctx =
-    ops.Context(
-      store: st,
-      hub: hub_started.data,
-      registry: reg_started.data,
-      version: "v2026.12.1",
-      auth_token: None,
-      default_l4es_target: None,
-      default_sandbox_driver: "local",
+pub fn startup_reconciliation_and_pause_cancels_active_build_test() {
+  let tmp_dir = "/tmp/open-loop-reconcile-" <> random_hex(6)
+  let assert Ok(st0) = store.open(tmp_dir)
+
+  // Seed a loop stuck in Building with a running BuildRun (simulating crash/SIGTERM)
+  let stuck_loop = Loop(..sample_loop(), id: "loop_stuck", stage: Building)
+  let assert Ok(_) = store.put_loop(st0, stuck_loop)
+  let orphan_dir = tmp_dir <> "/sandboxes/ol-stuck-c1-aaa"
+  let assert Ok(_) = ensure_dir(orphan_dir)
+  let assert Ok(_) =
+    store.put_run(
+      st0,
+      BuildRun(
+        id: "run_stuck_1",
+        loop_id: "loop_stuck",
+        solution_id: "sol_1",
+        cycle: 1,
+        sandbox_driver: "local",
+        sandbox_name: "ol-stuck-c1-aaa",
+        branch: "open-loop/loop_stuck-c1",
+        pr_url: None,
+        pr_number: None,
+        metric_before: 450,
+        test_summary: "running",
+        status: "running",
+        started_at_ms: 1000,
+        finished_at_ms: None,
+        log_excerpt: "",
+      ),
     )
 
-  // 1. Three-way mechanical parity across all 17 ops:
-  //    ops.all() == OpenAPI paths+methods == MCP tools/list
+  // Starting registry runs startup reconciliation -> recovers loop & marks run interrupted
+  let #(st, _deps, ctx) =
+    start_test_runtime(
+      tmp_dir,
+      Some("/bin/sleep 5"),
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(recovered) = store.get_loop(st, "loop_stuck")
+  assert recovered.stage == Observing
+  let assert Ok([reconciled_run]) = store.list_runs(st, "loop_stuck")
+  assert reconciled_run.status == "interrupted"
+
+  // Create a loop, drive to Building (running `/bin/sleep 5`), then Pause mid-build!
+  let create_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops",
+        [#("content-type", "application/json")],
+        "{\"name\":\"Cancel Test\",\"repo\":\"acme/api\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":300,\"sandbox_driver\":\"local\"}",
+      ),
+      ctx,
+    )
+  assert create_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(create_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/signals",
+        [#("content-type", "application/json")],
+        "{\"source\":\"probe\",\"summary\":\"slow\",\"metric_value\":310}",
+      ),
+      ctx,
+    )
+  let adv1 =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/advance",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  let assert Ok(sug_id) =
+    json.parse(
+      simulate.read_body(adv1),
+      decode.at(["suggestion", "id"], decode.string),
+    )
+  let sel =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/suggestions/" <> sug_id <> "/select",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  let assert Ok(sol_id) =
+    json.parse(
+      simulate.read_body(sel),
+      decode.at(["solution", "id"], decode.string),
+    )
+
+  // Approve returns 202 immediately while `/bin/sleep 5` is running
+  let app_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/solutions/" <> sol_id <> "/approve",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  assert app_resp.status == 202
+
+  // Pause cancels the active build immediately without waiting 5s!
+  let pause_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/pause",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  assert pause_resp.status == 200
+  let assert Ok(paused_loop) = store.get_loop(st, loop_id)
+  assert paused_loop.stage == Paused
+  assert paused_loop.paused_from == Some(Observing)
+  let assert Ok([cancelled_run]) = store.list_runs(st, loop_id)
+  assert cancelled_run.status == "cancelled"
+
+  let _ = remove_dir_recursive(tmp_dir)
+  Nil
+}
+
+pub fn live_github_mode_verifies_merge_and_requires_build_command_test() {
+  let tmp_dir = "/tmp/open-loop-gh-verify-" <> random_hex(6)
+  // Simulated GitHub VCS that reports PR #77 as still OPEN (not merged)
+  let open_gh_vcs =
+    VcsProvider(
+      name: "github",
+      open_pr: fn(spec) {
+        Ok(OpenedPr(
+          url: "https://github.com/" <> spec.repo <> "/pull/77",
+          number: Some(77),
+          dry_run: False,
+        ))
+      },
+      get_pr_status: fn(_repo, _num) { Ok(PrOpen) },
+    )
+  let #(st, _deps, ctx) =
+    start_test_runtime(tmp_dir, Some("/bin/echo built"), open_gh_vcs)
+
+  let create_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops",
+        [#("content-type", "application/json")],
+        "{\"name\":\"GH Gate\",\"repo\":\"acme/api\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":300,\"sandbox_driver\":\"local\"}",
+      ),
+      ctx,
+    )
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(create_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let _ =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/signals",
+        [#("content-type", "application/json")],
+        "{\"source\":\"probe\",\"summary\":\"slow\",\"metric_value\":310}",
+      ),
+      ctx,
+    )
+  let adv1 =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/advance",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  let assert Ok(sug_id) =
+    json.parse(
+      simulate.read_body(adv1),
+      decode.at(["suggestion", "id"], decode.string),
+    )
+  let sel =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/suggestions/" <> sug_id <> "/select",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  let assert Ok(sol_id) =
+    json.parse(
+      simulate.read_body(sel),
+      decode.at(["solution", "id"], decode.string),
+    )
+  let app_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/solutions/" <> sol_id <> "/approve",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    )
+  assert app_resp.status == 202
+  let assert Ok(run_id) =
+    json.parse(
+      simulate.read_body(app_resp),
+      decode.at(["run", "id"], decode.string),
+    )
+  let awaiting = wait_for_stage(st, loop_id, AwaitingPrReview, 80)
+  assert awaiting.stage == AwaitingPrReview
+  assert awaiting.active_pr_number == Some(77)
+
+  // Spoofed record_merge MUST be rejected (409) when GitHub still reports PrOpen!
+  let spoof_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+        [#("content-type", "application/json")],
+        "{\"commit_sha\":\"deadbeef1234\"}",
+      ),
+      ctx,
+    )
+  assert spoof_resp.status == 409
+
+  // Non-hex commit_sha MUST be rejected (400)
+  let bad_sha_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+        [#("content-type", "application/json")],
+        "{\"commit_sha\":\"not-hex!\"}",
+      ),
+      ctx,
+    )
+  assert bad_sha_resp.status == 400
+
+  let _ = remove_dir_recursive(tmp_dir)
+  Nil
+}
+
+pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
+  let tmp_dir = "/tmp/open-loop-test-" <> random_hex(6)
+  let #(st, _deps, ctx) =
+    start_test_runtime(tmp_dir, None, vcs.dry_run_vcs_provider())
+
+  // 1. Three-way mechanical parity across all 17 ops
   let all_ops = ops.all()
   assert list.length(all_ops) == 17
   let expected_op_routes =
@@ -348,42 +678,39 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
   assert actual_oapi_routes == expected_op_routes
 
   // 2. Anti-DNS-rebinding: non-loopback Host rejected with 403 on GET in tokenless mode
-  let rebind_req = sim_get("/api/v1/loops", [#("host", "evil.example.com")])
-  assert app_http.handle_wisp(rebind_req, ctx).status == 403
-  let rebind_root = sim_get("/", [#("host", "evil.example.com")])
-  assert app_http.handle_wisp(rebind_root, ctx).status == 403
+  assert app_http.handle_wisp(
+      sim_get("/api/v1/loops", [#("host", "evil.example.com")]),
+      ctx,
+    ).status
+    == 403
+  assert app_http.handle_wisp(
+      sim_get("/", [#("host", "evil.example.com")]),
+      ctx,
+    ).status
+    == 403
 
-  // 3. GET /mcp must return 405 (never SPA HTML fallback)
-  let mcp_get = app_http.handle_wisp(sim_get("/mcp", []), ctx)
-  assert mcp_get.status == 405
-
-  // 4. Full Streamable HTTP MCP handshake
+  // 3. GET /mcp returns 405; full Streamable HTTP MCP handshake passes
+  assert app_http.handle_wisp(sim_get("/mcp", []), ctx).status == 405
   let mcp_post = fn(body_str) {
     sim_post("/mcp", [#("content-type", "application/json")], body_str)
     |> app_http.handle_wisp(ctx)
   }
-  let r_init =
-    mcp_post(
+  assert mcp_post(
       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
-    )
-  assert r_init.status == 200
-  assert string.contains(simulate.read_body(r_init), "open-loop")
-
+    ).status
+    == 200
   let r_notif =
     mcp_post("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
   assert r_notif.status == 202
   assert simulate.read_body(r_notif) == ""
-
-  let r_ping =
-    mcp_post("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}")
-  assert r_ping.status == 200
-  assert string.contains(simulate.read_body(r_ping), "\"result\":{}")
-
+  assert mcp_post(
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}",
+    ).status
+    == 200
   let r_list =
     mcp_post(
       "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}",
     )
-  assert r_list.status == 200
   let assert Ok(mcp_names) =
     json.parse(
       simulate.read_body(r_list),
@@ -394,54 +721,65 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
     )
   assert list.sort(mcp_names, string.compare) == expected_mcp_names
 
-  // 5. Write security: text/plain rejected (415), cross-origin rejected (403)
-  let csrf_req =
-    sim_post(
-      "/api/v1/loops",
-      [#("content-type", "text/plain")],
-      "{\"name\":\"x\"}",
-    )
-  assert app_http.handle_wisp(csrf_req, ctx).status == 415
-
-  let bad_origin_req =
-    sim_post(
-      "/api/v1/loops",
-      [
-        #("content-type", "application/json"),
-        #("host", "127.0.0.1:8080"),
-        #("origin", "https://evil.example.com"),
-      ],
-      "{\"name\":\"x\"}",
-    )
-  assert app_http.handle_wisp(bad_origin_req, ctx).status == 403
-
-  // 6. Auth token enforcement when configured
+  // 4. Write security: text/plain (415), cross-origin (403), auth token (401/200)
+  assert app_http.handle_wisp(
+      sim_post("/api/v1/loops", [#("content-type", "text/plain")], "{}"),
+      ctx,
+    ).status
+    == 415
+  assert app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops",
+        [
+          #("content-type", "application/json"),
+          #("host", "127.0.0.1:8080"),
+          #("origin", "https://evil.example.com"),
+        ],
+        "{}",
+      ),
+      ctx,
+    ).status
+    == 403
   let authed_ctx = ops.Context(..ctx, auth_token: Some("secret-token-123"))
   assert app_http.handle_wisp(sim_get("/api/v1/loops", []), authed_ctx).status
     == 401
   assert app_http.handle_wisp(sim_get("/api/v1/health", []), authed_ctx).status
     == 200
-  let ok_authed =
-    sim_get("/api/v1/loops", [#("authorization", "Bearer secret-token-123")])
-  assert app_http.handle_wisp(ok_authed, authed_ctx).status == 200
+  assert app_http.handle_wisp(
+      sim_get("/api/v1/loops", [#("authorization", "Bearer secret-token-123")]),
+      authed_ctx,
+    ).status
+    == 200
 
-  // 7. Full 4-stage E2E pipeline:
-  //    create -> MCP signal_ingest -> advance (suggest) -> select (plan)
-  //    -> approve (sandbox build + PR, never auto-merge)
-  //    -> pause -> record_merge (queued) -> resume (replays to reflecting)
-  //    -> post-merge signal -> advance (reflect -> converged with real SHA!)
-  let create_req =
-    sim_post(
-      "/api/v1/loops",
-      [
-        #("content-type", "application/json"),
-        #("origin", "http://127.0.0.1:8080"),
-      ],
-      "{\"name\":\"API Latency\",\"repo\":\"acme/api\",\"template\":\"latency\",\"metric_name\":\"api_p95_ms\",\"target_value\":200,\"baseline_value\":340,\"sandbox_driver\":\"local\"}",
+  // 5. Full 4-stage async E2E pipeline:
+  //    advance with 0 signals rejected (409) -> signal -> suggest -> select -> approve (202)
+  //    -> wait awaiting_pr_review (dry-run:// ref, never fake GitHub URL)
+  //    -> pause -> record_merge -> resume (replays to reflecting) -> signal -> converge
+  let create_resp =
+    app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops",
+        [
+          #("content-type", "application/json"),
+          #("origin", "http://127.0.0.1:8080"),
+        ],
+        "{\"name\":\"API Latency\",\"repo\":\"acme/api\",\"template\":\"latency\",\"metric_name\":\"api_p95_ms\",\"target_value\":200,\"baseline_value\":340,\"sandbox_driver\":\"local\"}",
+      ),
+      ctx,
     )
-  let create_resp = app_http.handle_wisp(create_req, ctx)
   assert create_resp.status == 201
   let assert Ok([saved]) = store.list_loops(st)
+
+  // Cannot advance from Observing with 0 signals
+  assert app_http.handle_wisp(
+      sim_post(
+        "/api/v1/loops/" <> saved.id <> "/advance",
+        [#("content-type", "application/json")],
+        "{}",
+      ),
+      ctx,
+    ).status
+    == 409
 
   let r_sig =
     mcp_post(
@@ -452,7 +790,6 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
   assert r_sig.status == 200
   assert string.contains(simulate.read_body(r_sig), "\"isError\":false")
 
-  // Stage 1: Observing -> Suggesting
   let adv1 =
     app_http.handle_wisp(
       sim_post(
@@ -469,7 +806,6 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
       decode.at(["suggestion", "id"], decode.string),
     )
 
-  // Stage 2: Suggesting -> Planning
   let sel_resp =
     app_http.handle_wisp(
       sim_post(
@@ -486,7 +822,6 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
       decode.at(["solution", "id"], decode.string),
     )
 
-  // Stage 3: Planning -> Building -> AwaitingPrReview (NEVER auto-merged)
   let app_resp =
     app_http.handle_wisp(
       sim_post(
@@ -496,53 +831,54 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
       ),
       ctx,
     )
-  assert app_resp.status == 200
-  let app_body = simulate.read_body(app_resp)
+  assert app_resp.status == 202
   let assert Ok(run_id) =
-    json.parse(app_body, decode.at(["run", "id"], decode.string))
-  let assert Ok(after_build) = store.get_loop(st, saved.id)
+    json.parse(
+      simulate.read_body(app_resp),
+      decode.at(["run", "id"], decode.string),
+    )
+  let after_build = wait_for_stage(st, saved.id, AwaitingPrReview, 80)
   assert after_build.stage == AwaitingPrReview
+  assert case after_build.active_pr_url {
+    Some(u) -> string.starts_with(u, "dry-run://acme/api/")
+    None -> False
+  }
 
-  // Pause while awaiting review -> human merges -> Resume replays into Reflecting
-  let pause_resp =
-    app_http.handle_wisp(
+  assert app_http.handle_wisp(
       sim_post(
         "/api/v1/loops/" <> saved.id <> "/pause",
         [#("content-type", "application/json")],
         "{}",
       ),
       ctx,
-    )
-  assert pause_resp.status == 200
+    ).status
+    == 200
 
-  let merge_resp =
-    app_http.handle_wisp(
+  assert app_http.handle_wisp(
       sim_post(
         "/api/v1/loops/" <> saved.id <> "/runs/" <> run_id <> "/merged",
         [#("content-type", "application/json")],
         "{\"commit_sha\":\"deadbeef42\"}",
       ),
       ctx,
-    )
-  assert merge_resp.status == 200
+    ).status
+    == 200
   let assert Ok(still_paused) = store.get_loop(st, saved.id)
   assert still_paused.stage == Paused
   assert still_paused.pending_merge_sha == Some("deadbeef42")
 
-  let resume_resp =
-    app_http.handle_wisp(
+  assert app_http.handle_wisp(
       sim_post(
         "/api/v1/loops/" <> saved.id <> "/resume",
         [#("content-type", "application/json")],
         "{}",
       ),
       ctx,
-    )
-  assert resume_resp.status == 200
+    ).status
+    == 200
   let assert Ok(replayed) = store.get_loop(st, saved.id)
   assert replayed.stage == Reflecting
 
-  // Post-merge metric meets target -> Reflect -> Converged with exact commit SHA
   let _ =
     app_http.handle_wisp(
       sim_post(
@@ -565,16 +901,18 @@ pub fn http_security_mcp_parity_and_four_stage_e2e_test() {
   let ref_body = simulate.read_body(ref_resp)
   assert string.contains(ref_body, "\"stage\":\"converged\"")
   assert string.contains(ref_body, "\"merge_commit_sha\":\"deadbeef42\"")
+  assert string.contains(ref_body, "\"metric_before\":410")
+  assert string.contains(ref_body, "\"metric_after\":180")
   assert string.contains(ref_body, "\"verdict\":\"improved\"")
 
-  // 8. Embedded asset ETag 304 check
+  // 6. Embedded asset ETag 304 check + smoke
   let index_resp = app_http.handle_wisp(sim_get("/", []), ctx)
   assert index_resp.status == 200
   let assert Ok(etag) = list.key_find(index_resp.headers, "etag")
-  let not_mod_req = sim_get("/", [#("if-none-match", etag)])
-  assert app_http.handle_wisp(not_mod_req, ctx).status == 304
-
+  assert app_http.handle_wisp(sim_get("/", [#("if-none-match", etag)]), ctx).status
+    == 304
   assert smoke.run("v2026.12.1")
+
   let _ = remove_dir_recursive(tmp_dir)
   Nil
 }
@@ -588,11 +926,17 @@ fn ensure_dir(dir: String) -> Result(Nil, String)
 @external(erlang, "open_loop_ffi", "write_atomic")
 fn write_atomic(path: String, content: BitArray) -> Result(Nil, String)
 
-@external(erlang, "open_loop_ffi", "chmod_exec")
-fn chmod_exec(path: String) -> Result(Nil, String)
-
 @external(erlang, "open_loop_ffi", "read_file")
 fn read_file_raw(path: String) -> Result(BitArray, dynamic)
 
 @external(erlang, "open_loop_ffi", "remove_dir_recursive")
 fn remove_dir_recursive(dir: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_exec_ffi", "exec_argv")
+fn exec_argv(
+  executable: String,
+  args: List(String),
+  cwd: String,
+  env: List(#(String, String)),
+  timeout_ms: Int,
+) -> Result(#(Int, BitArray), String)

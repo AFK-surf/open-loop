@@ -10,9 +10,10 @@ import gleam/http/request
 import gleam/httpc
 import gleam/int
 import gleam/json
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import logging
 
 pub type OpenPrSpec {
   OpenPrSpec(
@@ -25,7 +26,7 @@ pub type OpenPrSpec {
 }
 
 pub type OpenedPr {
-  OpenedPr(url: String, number: Int)
+  OpenedPr(url: String, number: Option(Int), dry_run: Bool)
 }
 
 pub type PrStatus {
@@ -58,7 +59,7 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
     open_pr: fn(spec) {
       let url = base <> "/repos/" <> spec.repo <> "/pulls"
       use req0 <- result.try(
-        request.to(url) |> result.replace_error("invalid GitHub URL: " <> url),
+        request.to(url) |> result.replace_error("invalid GitHub URL"),
       )
       let payload =
         json.to_string(
@@ -82,23 +83,41 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
         httpc.configure()
         |> httpc.timeout(15_000)
         |> httpc.dispatch(req)
-        |> result.map_error(fn(e) { string.inspect(e) }),
+        |> result.map_error(fn(e) {
+          logging.log(
+            logging.Warning,
+            "github open_pr transport error: " <> string.inspect(e),
+          )
+          "GitHub API request failed"
+        }),
       )
       case resp.status >= 200 && resp.status < 300 {
-        False ->
-          Error(
-            "GitHub open_pr failed (HTTP "
-            <> int.to_string(resp.status)
-            <> "): "
-            <> resp.body,
+        False -> {
+          logging.log(
+            logging.Warning,
+            "github open_pr HTTP "
+              <> int.to_string(resp.status)
+              <> ": "
+              <> string.slice(resp.body, 0, 300),
           )
+          Error(
+            "GitHub open_pr rejected (HTTP "
+            <> int.to_string(resp.status)
+            <> ")",
+          )
+        }
         True -> {
           let dec = {
             use html_url <- decode.field("html_url", decode.string)
             use number <- decode.field("number", decode.int)
-            decode.success(OpenedPr(url: html_url, number:))
+            decode.success(OpenedPr(
+              url: html_url,
+              number: Some(number),
+              dry_run: False,
+            ))
           }
-          json.parse(resp.body, dec) |> result.map_error(string.inspect)
+          json.parse(resp.body, dec)
+          |> result.map_error(fn(_) { "unexpected GitHub open_pr response" })
         }
       }
     },
@@ -106,7 +125,7 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
       let url =
         base <> "/repos/" <> repo <> "/pulls/" <> int.to_string(pr_number)
       use req0 <- result.try(
-        request.to(url) |> result.replace_error("invalid GitHub URL: " <> url),
+        request.to(url) |> result.replace_error("invalid GitHub URL"),
       )
       let req =
         req0
@@ -118,15 +137,26 @@ pub fn github_provider(token: String, api_base: String) -> VcsProvider {
         httpc.configure()
         |> httpc.timeout(15_000)
         |> httpc.dispatch(req)
-        |> result.map_error(fn(e) { string.inspect(e) }),
+        |> result.map_error(fn(e) {
+          logging.log(
+            logging.Warning,
+            "github get_pr_status transport error: " <> string.inspect(e),
+          )
+          "GitHub API request failed"
+        }),
       )
       case resp.status == 200 {
-        False ->
+        False -> {
+          logging.log(
+            logging.Warning,
+            "github get_pr_status HTTP " <> int.to_string(resp.status),
+          )
           Error(
             "GitHub get_pr_status failed (HTTP "
             <> int.to_string(resp.status)
             <> ")",
           )
+        }
         True -> parse_github_pr_status(resp.body)
       }
     },
@@ -145,7 +175,8 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
     decode.success(#(state, merged, sha))
   }
   use #(state, merged, sha) <- result.try(
-    json.parse(body, dec) |> result.map_error(string.inspect),
+    json.parse(body, dec)
+    |> result.map_error(fn(_) { "unexpected GitHub PR status JSON" }),
   )
   case merged, sha, string.lowercase(state) {
     True, Some(s), _ if s != "" -> Ok(PrMerged(s))
@@ -154,18 +185,16 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
   }
 }
 
-/// Local dry-run VCS provider used when no GitHub token is configured (always stops at PrOpen until human records merge).
-pub fn local_vcs_provider() -> VcsProvider {
+/// Explicit dry-run VCS provider used when OPEN_LOOP_GITHUB_TOKEN is unset.
+/// Emits a non-clickable `dry-run://` ref (never fabricates a real GitHub PR URL).
+pub fn dry_run_vcs_provider() -> VcsProvider {
   VcsProvider(
-    name: "local_dry_run",
+    name: "dry_run",
     open_pr: fn(spec) {
-      let pr_num = int.max(1, string.length(spec.head_branch))
       Ok(OpenedPr(
-        url: "https://github.com/"
-          <> spec.repo
-          <> "/pull/"
-          <> int.to_string(pr_num),
-        number: pr_num,
+        url: "dry-run://" <> spec.repo <> "/" <> spec.head_branch,
+        number: None,
+        dry_run: True,
       ))
     },
     get_pr_status: fn(_repo, _pr_number) { Ok(PrOpen) },

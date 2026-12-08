@@ -5,6 +5,7 @@ import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Subject}
 import gleam/json.{type Json}
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
@@ -78,16 +79,31 @@ pub fn from_name(name: process.Name(Message)) -> Store {
   Store(subject: process.named_subject(name))
 }
 
+fn start_with_name(
+  data_dir: String,
+  name: Option(process.Name(Message)),
+) -> Result(actor.Started(Store), actor.StartError) {
+  let builder =
+    actor.new_with_initialiser(1000, fn(self) {
+      let handle = case name {
+        Some(n) -> from_name(n)
+        None -> Store(subject: self)
+      }
+      actor.initialised(data_dir)
+      |> actor.returning(handle)
+      |> Ok
+    })
+    |> actor.on_message(handle)
+  case name {
+    Some(n) -> builder |> actor.named(n) |> actor.start
+    None -> builder |> actor.start
+  }
+}
+
 pub fn start_actor(
   data_dir: String,
 ) -> Result(actor.Started(Store), actor.StartError) {
-  actor.new_with_initialiser(1000, fn(self) {
-    actor.initialised(data_dir)
-    |> actor.returning(Store(subject: self))
-    |> Ok
-  })
-  |> actor.on_message(handle)
-  |> actor.start
+  start_with_name(data_dir, None)
 }
 
 pub fn supervised(
@@ -97,15 +113,7 @@ pub fn supervised(
   supervision.worker(fn() {
     case prepare_dirs(data_dir) {
       Error(e) -> Error(actor.InitFailed(string.inspect(e)))
-      Ok(_) ->
-        actor.new_with_initialiser(1000, fn(_self) {
-          actor.initialised(data_dir)
-          |> actor.returning(from_name(name))
-          |> Ok
-        })
-        |> actor.named(name)
-        |> actor.on_message(handle)
-        |> actor.start
+      Ok(_) -> start_with_name(data_dir, Some(name))
     }
   })
 }

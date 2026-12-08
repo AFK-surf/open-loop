@@ -1,77 +1,67 @@
-# Open Loop — Architecture & Product Design
+# Open Loop — Architecture & Design
 
-## 1. Product Goal
+Open Loop is an open-source, self-hosted continuous product improvement agent inspired by Google Stitch Loop (*"Find what moves the needle. Loop until it does"*).
 
-**Open Loop** is an open-source, self-hosted continuous product improvement agent inspired by Google Stitch Loop (*"Find what moves the needle. Loop until it does."*).
+## 1. Core Four-Stage Loop
 
-Unlike one-shot coding assistants that stop when a pull request is opened, Open Loop runs 24/7 after launch:
-1. **Signals → Suggestions**: Continuously ingests live signals (HTTP metric probes, webhooks, CLI/MCP push, GitHub signals) and synthesizes evidence-backed, metric-ranked **Suggestions**.
-2. **Solutions**: Explores the target repository and outlines concrete **Solutions** with architectural tradeoffs, file scope, expected metric lift, and verification plan.
-3. **Build (L4ES Sandboxed PR)**: Provisions an isolated microVM sandbox via **L4ES** (SSH front-door protocol `{name}.<workspace>@<l4es-host>`, plus an isolated local git-worktree driver for environments without L4ES), runs a pluggable coding agent, executes verification checks, tears down the sandbox unconditionally, and opens a **GitHub Pull Request**.
-   - **Hard Safety Invariant (Structural)**: Open Loop **never** auto-merges a PR. The VCS provider exposes only `open_pr` and `get_pr_status` (no merge operation exists), and the state machine forbids any transition from `Building` to `Reflecting` or `Converged`.
-4. **Reflect**: Tracks human PR merge (`merge_commit_sha`) via GitHub API or webhook/op, evaluates post-deploy metric delta and verdict (`improved` / `neutral` / `regressed`), persists learnings into **Loop Memory**, and advances to the next cycle if the goal metric has not converged.
-
-## 2. Layered Backend Architecture (Strict Unidirectional Dependencies)
-
-```text
-open_loop.gleam (CLI & OTP static_supervisor: RestForOne)
-  ├── store.gleam             (Atomic fsync file repository, serialized actor)
-  ├── events.gleam            (OTP PubSub SSE fan-out hub)
-  ├── registry.gleam          (Per-loop OTP Worker lifecycle & lookup)
-  │     └── worker.gleam      (Single-writer OTP Actor per Loop: cadence, active build handle, pause/resume replay)
-  │           ├── sandbox/    (SandboxProvider port: l4es.gleam + local.gleam, execve-only, guaranteed teardown)
-  │           ├── llm.gleam   (LlmProvider port: OpenAI-compatible HTTP client + Heuristic provider)
-  │           ├── github.gleam(VcsProvider port: open_pr + get_pr_status only — NO merge method)
-  │           └── probe.gleam (HTTP latency / JSON metric probe collector)
-  └── mist / http.gleam       (Unified security middleware: Host allowlist, Bearer auth, Origin/JSON guard)
-        └── ops.gleam         (Single Source of Truth -> REST /api/v1/*, OpenAPI 3.1, MCP /mcp)
-              │
-              ▼
-         model.gleam          (Pure domain types, JSON codecs, state-machine invariants, input validators)
+```
+Signals (probe / webhook / GitHub / CLI / MCP)
+   │
+   ▼
+Suggestions ──► Solutions (tradeoffs + file scope + verification plan)
+                    │
+                    ▼
+             Build (async L4ES microVM or local sandbox → coding agent → tests → GitHub PR)
+                    │
+                    ▼  [HUMAN REVIEW & MERGE GATE — NEVER AUTO-MERGED]
+                 Reflect (post-merge metric delta + Loop Memory → next cycle or Converged)
 ```
 
-### Architectural Principles
-1. **Single-Writer Per Loop**: Each loop is owned by one OTP `worker` actor. All stage transitions, active sandbox cancellation on `Pause`, and deferred PR merge replay on `Resume` happen inside that actor.
-2. **Minimal Orthogonal Ports**: External side effects cross exactly three small records (`SandboxProvider`, `LlmProvider`, `VcsProvider`). Production and tests execute the exact same orchestrator code against real or deterministic adapters.
-3. **Zero Shell Interpolation**: Subprocess execution (`open_loop_exec_ffi.erl`) uses Erlang `open_port({spawn_executable, ...}, [{args, Argv}])` (`execve`) directly — never `/bin/sh -c` with interpolated user strings.
-4. **Single-Source-of-Truth API (`ops.gleam`)**: Every user-facing capability is declared once in `ops.gleam` and mechanically projected to REST `/api/v1/*`, OpenAPI 3.1 `/openapi.json`, and MCP `/mcp`.
-5. **Unified Security Middleware (`http.gleam`)**:
-   - Loopback mode (`OPEN_LOOP_TOKEN` unset): every request (including `GET` and SSE) must present a loopback `Host` header (`127.0.0.1`, `localhost`, `[::1]`) to prevent DNS rebinding.
-   - Non-loopback `OPEN_LOOP_BIND`: server refuses to start unless `OPEN_LOOP_TOKEN` is set; all non-health API/MCP/SSE requests require constant-time `Authorization: Bearer <token>`.
-   - All `POST` mutations require `Content-Type: application/json` and matching same-origin `Origin` (when sent by a browser).
+## 2. Layered OTP Architecture (Unidirectional Dependencies)
 
-## 3. Technology Stack (Self-Developed Core)
+1. **Pure Domain (`server/src/open_loop/model.gleam`, mirrored in `ui/packages/loop_core/src/model.pion`)**
+   - Zero I/O, pure state machine enforcing:
+     - `Building` can NEVER transition directly to `Reflecting` or `Converged`.
+     - `AwaitingPrReview` enters `Reflecting` ONLY on verified `HumanMergedPr(commit_sha)`.
+     - `Pause` preserves `paused_from`; `HumanMergedPr` arriving while `Paused` in `AwaitingPrReview` is queued in `pending_merge_sha` and replayed on `Resume`.
+     - `MaxCyclesReached` transitions cleanly to `Paused(paused_from: Some(Observing))` and clears `pending_merge_sha` so resuming never re-reflects.
+     - Strict allowlists for `repo`, `base_branch`, `l4es_target`, `sandbox_driver`, `commit_sha`, and SSRF-safe public `probe_url`.
 
-- **Backend (`server/`)**: **Gleam + OTP 29**, compiled AOT to a **single native executable** via [`AFK-surf/beamc`](https://github.com/AFK-surf/beamc) (`v2026.12.10`) with the web control plane embedded (`--embed open_loop/priv=<web>`).
-- **Frontend & Verified Core (`ui/`)**: **Pion** (`AFK-surf/pion`) + **Invar** (`AFK-surf/invar`), compiled to **`wasm32` + WebGL2**.
-  - `ui/packages/loop_core`: Pure Pion (`[no_io]`) 4-stage state machine, invariants, metric evaluator, and JSON codecs.
-  - `ui/packages/loop_ui`: Invar `packages/lg` Apple dual-layer control plane (solid paper surfaces + floating Liquid Glass top bar, verified by `lg::assert_apple_ui`).
-  - `ui/packages/loop_web`: `wasm32` + WebGL2 entry point + `open_loop.js` bridge.
-  - `ui/packages/loop_shots` *(Phase 2)*: Native 3x offscreen PNG verification via `film::picture`.
+2. **Minimal Port Boundaries**
+   - `server/src/open_loop/sandbox.gleam` + `open_loop_exec_ffi.erl`:
+     - `SandboxProvider` (`provision`, `exec`, `teardown`, `handle_for_name`) + `with_sandbox` guaranteed-teardown combinator.
+     - **L4ES driver**: `{name}.<workspace>@<host>` SSH front-door (`create <name> --size <size>`, cold-boot SSH exit-255 retry, POSIX-quoted remote args, `StrictHostKeyChecking=yes` when `known_hosts` is configured, guaranteed `rm <name> --force`).
+     - **Local driver**: isolated per-run workspace directory (`cwd` pinned to sandbox dir, server secrets scrubbed from child env).
+     - `exec_argv/5` uses direct `execve` (`open_port({spawn_executable, ...})`), resolves non-slash binaries strictly via `PATH`, caps output at 1 MiB, and escalates timeout kills `SIGTERM -> SIGKILL`.
+     - Live GitHub PR builds require `OPEN_LOOP_BUILD_COMMAND` (coding-agent script receiving `OPEN_LOOP_*` env vars); without `OPEN_LOOP_GITHUB_TOKEN`, builds run in explicit `dry-run://` mode (never fabricating clickable GitHub URLs).
+   - `server/src/open_loop/llm.gleam`:
+     - `LlmProvider` (`propose_suggestions`, `design_solution`, `summarize_reflection`).
+     - Real OpenAI-compatible Chat Completions over `gleam_httpc` (30s timeout, injects recent signals & Loop Memory into prompts, surfaces errors explicitly without silent fallback) + deterministic `heuristic_provider` when no LLM env vars are configured.
+   - `server/src/open_loop/vcs.gleam`:
+     - `VcsProvider` exposes **ONLY** `open_pr` and `get_pr_status` — structurally zero merge capability.
+     - Real GitHub REST API v3 provider (15s timeout, also verifies human merges during `run.record_merge`) + explicit `dry_run_vcs_provider`.
+   - `server/src/open_loop/probe.gleam`:
+     - SSRF-safe HTTP latency collector (`follow_redirects: False`, 10s timeout).
 
-## 4. Core Domain Model & State Machine
+3. **Single-Root OTP `RestForOne` Supervision Tree (`server/src/open_loop.gleam`)**
+   - `store` (serialized atomic fsync file store, named `process.Name`)
+   - `events` (monitored SSE pub/sub hub, named `process.Name`)
+   - `factory_supervisor` (`Temporary` per-loop `worker` children, named `process.Name`)
+   - `registry` (reconciles any `Building` loops interrupted by crash/restart on init, spawns workers only for existing loops, evicts on `ProcessDown`)
+   - `mist` (HTTP/SSE server)
+   - Because `factory_supervisor` sits ahead of `registry` in `RestForOne`, any restart of `store` synchronously terminates all old workers before a new `registry` starts — eliminating dual-writer races and stale PIDs.
 
-```text
-Observing ──(signals ready)──▶ Suggesting ──(suggestion selected)──▶ Planning
-    ▲                                                                    │
-    │                                                           (solution approved)
-    │                                                                    ▼
-Reflecting ◀──(human merged PR)─────────── AwaitingPrReview ◀──(PR opened)── Building
-    │
-    ├──(metric converged to goal)──▶ Converged
-    └──(goal not yet met)──────────▶ Observing (cycle + 1, memory appended)
-```
+4. **Async Build Ownership (`server/src/open_loop/worker.gleam`)**
+   - Each active loop is owned by one single-writer `worker` actor.
+   - `solution.approve` transitions `Planning -> Building`, persists a `running` `BuildRun`, spawns a monitored unlinked build runner, and returns `202 Accepted` immediately.
+   - `loop.pause` during `Building` immediately kills the runner process, triggers best-effort sandbox teardown, marks the run `cancelled`, and pauses cleanly.
+   - On `BuildFinished`, the worker re-reads fresh state from `store` before persisting `AwaitingPrReview` or `BuildFailed`.
+   - When a loop reaches `Converged`, its worker stops cleanly so idle converged loops consume zero processes.
 
-- **Built-in Loop Templates**: `latency`, `security`, `accessibility`, `reliability`, `custom`.
-- **Invariants enforced identically in `loop_core` (Pion) and `server` (Gleam)**:
-  1. `Building` can only transition to `AwaitingPrReview` (with non-blank PR URL) or back to `Observing` on failure/cancellation — never directly to `Reflecting` or `Converged`.
-  2. `AwaitingPrReview` transitions to `Reflecting` only upon explicit `HumanMergedPr` with a non-blank merge commit SHA.
-  3. At most one active `BuildRun` per loop at any time.
-  4. `PauseRequested` records `paused_from` and cancels any active build process; `ResumeRequested` restores `paused_from` and replays any merge recorded while paused.
-  5. Cycle count never exceeds `max_cycles`.
+5. **Agent-First Single Source of Truth (`server/src/open_loop/ops.gleam`) & Unified HTTP Security (`http.gleam`)**
+   - Every user-facing capability (17 ops) is declared once in `ops.all()` and mechanically projected to REST `/api/v1/*`, OpenAPI 3.1 `/openapi.json`, and Streamable HTTP MCP `/mcp` (3-way parity enforced by automated tests).
+   - Unified security middleware: anti-DNS-rebinding loopback `Host` allowlist in tokenless mode (including GET & SSE), constant-time Bearer token auth (`OPEN_LOOP_TOKEN`), same-origin `Origin` + `Content-Type: application/json` mutation guard.
 
-## 5. Phased Execution Roadmap
-
-- **Phase 0 (Done — merged `6d30502`)**: Repo foundation, `ops.gleam` (REST + OpenAPI + MCP), atomic store, `beamc v2026.12.10` single-file binary, Pion/Invar `wasm32` shell, 50s single-job CI.
-- **Phase 1 (In Progress)**: Layered OTP supervision tree (`RestForOne`), per-loop `worker` actors, full 4-stage artifacts (`Suggestion`, `Solution`, `BuildRun`, `Reflection`), **L4ES** + local `SandboxProvider`, `LlmProvider`, `VcsProvider` (GitHub REST), HTTP metric probe, DNS rebinding guard, full `ops.gleam` lifecycle API & single-file 4-stage E2E.
-- **Phase 2 (Next)**: Full Invar control plane UI (4-stage pipeline inspector, suggestions/solutions/PR/reflection views, sparklines & before/after metric cards, loop creator & pause/resume/advance actions, token auth UX), `loop_shots` 3x `film::picture` offscreen evidence, and first release (`v2026.12.1`).
+6. **Single-File Distribution & Native GPU Web UI**
+   - `beamc` (`v2026.12.10`) AOT-compiles Gleam + OTP 29 + embedded `ui` assets into one standalone native binary with zero external database dependency.
+   - `ui/` is built with pure Pion + Invar (`packages/lg` Apple dual-layer solid paper surfaces + floating Liquid Glass controls) compiled to `wasm32` + WebGL2.

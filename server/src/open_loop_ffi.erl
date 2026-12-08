@@ -10,8 +10,7 @@
     write_atomic/2,
     list_json_files/1,
     delete_file/1,
-    remove_dir_recursive/1,
-    chmod_exec/1
+    remove_dir_recursive/1
 ]).
 
 plain_arguments() ->
@@ -105,12 +104,6 @@ remove_dir_recursive(Dir) ->
     case file:del_dir_r(unicode:characters_to_list(Dir)) of
         ok -> {ok, nil};
         {error, enoent} -> {ok, nil};
-        {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
-    end.
-
-chmod_exec(Path) ->
-    case file:change_mode(unicode:characters_to_list(Path), 8#755) of
-        ok -> {ok, nil};
         {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
     end.
 

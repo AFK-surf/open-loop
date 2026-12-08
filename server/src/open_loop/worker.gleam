@@ -1,8 +1,12 @@
 //// Per-loop OTP Worker Actor: single-writer owner of one loop's 4-stage lifecycle.
 ////
-//// Owns all state transitions, signal ingestion, LLM synthesis, isolated sandbox
-//// execution (L4ES or local) with guaranteed teardown, GitHub PR opening (NEVER
-//// merging), human merge verification/replay on resume, and metric reflection.
+//// Builds execute asynchronously in a monitored child process owned by the worker:
+////   - `approve_solution` transitions Planning -> Building, persists a `running` BuildRun,
+////     spawns the sandbox runner, and returns immediately (no mailbox blocking).
+////   - `pause` while Building immediately kills the runner process, triggers best-effort
+////     sandbox teardown, marks the run `cancelled`, and transitions cleanly to Paused.
+////   - When the runner finishes, `BuildFinished` re-reads fresh state from `store` before
+////     transitioning Building -> AwaitingPrReview (or BuildFailed -> Observing).
 
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
@@ -11,26 +15,31 @@ import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
 import gleam/string
+import logging
 import open_loop/events.{type Hub, Event}
 import open_loop/llm.{type LlmProvider}
 import open_loop/model.{
   type BuildRun, type Loop, type Reflection, type Signal, type Solution,
   type Suggestion, AwaitingPrReview, BuildFailed, BuildRun, Building,
-  ContinueNextCycle, Converged, GoalConverged, HumanMergedPr, Loop, Observing,
-  PauseRequested, Paused, Planning, PrClosedWithoutMerge, PrOpened, Reflecting,
-  Reflection, ResumeRequested, Signal, SignalsReady, Solution, SolutionApproved,
-  Suggesting, Suggestion, SuggestionSelected,
+  ContinueNextCycle, Converged, GoalConverged, HumanMergedPr, Loop,
+  MaxCyclesReached, Observing, PauseRequested, Paused, Planning,
+  PrClosedWithoutMerge, PrOpened, Reflecting, Reflection, ResumeRequested,
+  Signal, SignalsReady, Solution, SolutionApproved, Suggesting, Suggestion,
+  SuggestionSelected,
 }
 import open_loop/probe
 import open_loop/sandbox.{type SandboxProvider, SandboxSpec}
 import open_loop/store.{type Store}
-import open_loop/vcs.{type VcsProvider, OpenPrSpec, PrClosed, PrMerged, PrOpen}
+import open_loop/vcs.{
+  type OpenedPr, type VcsProvider, OpenPrSpec, PrClosed, PrMerged, PrOpen,
+}
 
 pub type RuntimeDeps {
   RuntimeDeps(
     store: Store,
     hub: Hub,
     resolve_sandbox: fn(Loop) -> Result(SandboxProvider, String),
+    build_command: Option(String),
     llm: LlmProvider,
     vcs: VcsProvider,
   )
@@ -58,6 +67,24 @@ pub type AdvanceOutcome {
   )
 }
 
+type BuildCompletion {
+  BuildCompletion(
+    driver: String,
+    test_summary: String,
+    log_out: String,
+    opened: OpenedPr,
+  )
+}
+
+type ActiveBuild {
+  ActiveBuild(
+    run: BuildRun,
+    runner_pid: Pid,
+    monitor: process.Monitor,
+    provider: SandboxProvider,
+  )
+}
+
 type Message {
   IngestSignal(
     source: String,
@@ -82,29 +109,30 @@ type Message {
     commit_sha: String,
     reply: Subject(Result(Loop, WorkerError)),
   )
-  OwnerDown(process.Down)
+  BuildFinished(run_id: String, outcome: Result(BuildCompletion, String))
+  RunnerDown(process.Down)
 }
 
 type State {
-  State(loop_id: String, deps: RuntimeDeps)
+  State(
+    loop_id: String,
+    deps: RuntimeDeps,
+    self: Subject(Message),
+    active_build: Option(ActiveBuild),
+  )
 }
 
-pub fn start(
-  loop_id: String,
-  deps: RuntimeDeps,
-  owner: Option(Pid),
+/// Entrypoint for `factory_supervisor.worker_child(worker.start_supervised)`.
+pub fn start_supervised(
+  arg: #(String, RuntimeDeps),
 ) -> Result(actor.Started(Worker), actor.StartError) {
+  let #(loop_id, deps) = arg
   actor.new_with_initialiser(1000, fn(self) {
-    let selector = case owner {
-      Some(owner_pid) -> {
-        let _ = process.monitor(owner_pid)
-        process.new_selector()
-        |> process.select(self)
-        |> process.select_monitors(OwnerDown)
-      }
-      None -> process.new_selector() |> process.select(self)
-    }
-    actor.initialised(State(loop_id:, deps:))
+    let selector =
+      process.new_selector()
+      |> process.select(self)
+      |> process.select_monitors(RunnerDown)
+    actor.initialised(State(loop_id:, deps:, self:, active_build: None))
     |> actor.selecting(selector)
     |> actor.returning(Worker(subject: self))
     |> Ok
@@ -138,7 +166,7 @@ pub fn resume(worker: Worker) -> Result(Loop, WorkerError) {
 }
 
 pub fn advance(worker: Worker) -> Result(AdvanceOutcome, WorkerError) {
-  process.call(worker.subject, 120_000, Advance(reply: _))
+  process.call(worker.subject, 60_000, Advance(reply: _))
 }
 
 pub fn select_suggestion(
@@ -155,7 +183,7 @@ pub fn approve_solution(
   worker: Worker,
   solution_id: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
-  process.call(worker.subject, 120_000, ApproveSolution(solution_id:, reply: _))
+  process.call(worker.subject, 15_000, ApproveSolution(solution_id:, reply: _))
 }
 
 pub fn record_merge(
@@ -163,7 +191,7 @@ pub fn record_merge(
   run_id: String,
   commit_sha: String,
 ) -> Result(Loop, WorkerError) {
-  process.call(worker.subject, 10_000, RecordMerge(
+  process.call(worker.subject, 20_000, RecordMerge(
     run_id:,
     commit_sha:,
     reply: _,
@@ -180,11 +208,9 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
     Pause(reply) -> {
-      process.send(
-        reply,
-        do_simple_transition(state, PauseRequested, "loop.paused"),
-      )
-      actor.continue(state)
+      let #(next_state, res) = do_pause(state)
+      process.send(reply, res)
+      actor.continue(next_state)
     }
     Resume(reply) -> {
       process.send(
@@ -194,22 +220,31 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
     Advance(reply) -> {
-      process.send(reply, do_advance(state))
-      actor.continue(state)
+      let #(next_state, res) = do_advance(state)
+      process.send(reply, res)
+      case res {
+        Ok(AdvanceOutcome(loop: Loop(stage: Converged, ..), ..)) -> actor.stop()
+        _ -> actor.continue(next_state)
+      }
     }
     SelectSuggestion(suggestion_id, reply) -> {
       process.send(reply, do_select_suggestion(state, suggestion_id))
       actor.continue(state)
     }
     ApproveSolution(solution_id, reply) -> {
-      process.send(reply, do_approve_solution(state, solution_id))
-      actor.continue(state)
+      let #(next_state, res) = do_approve_solution(state, solution_id)
+      process.send(reply, res)
+      actor.continue(next_state)
     }
     RecordMerge(run_id, commit_sha, reply) -> {
       process.send(reply, do_record_merge(state, run_id, commit_sha))
       actor.continue(state)
     }
-    OwnerDown(_) -> actor.stop()
+    BuildFinished(run_id, outcome) ->
+      actor.continue(on_build_finished(state, run_id, outcome))
+    RunnerDown(process.ProcessDown(pid:, reason:, ..)) ->
+      actor.continue(on_runner_down(state, pid, reason))
+    RunnerDown(process.PortDown(..)) -> actor.continue(state)
   }
 }
 
@@ -253,6 +288,59 @@ fn do_ingest_signal(
   Ok(#(saved_sig, saved_loop))
 }
 
+fn do_pause(state: State) -> #(State, Result(Loop, WorkerError)) {
+  case state.active_build {
+    None -> #(state, do_simple_transition(state, PauseRequested, "loop.paused"))
+    Some(ab) -> {
+      process.demonitor_process(ab.monitor)
+      process.kill(ab.runner_pid)
+      let handle = ab.provider.handle_for_name(ab.run.sandbox_name)
+      let _ =
+        process.spawn_unlinked(fn() {
+          case ab.provider.teardown(handle) {
+            Ok(_) -> Nil
+            Error(err) ->
+              logging.log(
+                logging.Warning,
+                "pause sandbox teardown failed for "
+                  <> ab.run.sandbox_name
+                  <> ": "
+                  <> err,
+              )
+          }
+        })
+      let cleared = State(..state, active_build: None)
+      let now = now_ms()
+      let cancelled_run =
+        BuildRun(
+          ..ab.run,
+          status: "cancelled",
+          test_summary: "cancelled by pause",
+          finished_at_ms: Some(now),
+        )
+      let res = {
+        use _ <- result.try(
+          store.put_run(state.deps.store, cancelled_run)
+          |> result.map_error(map_store_err),
+        )
+        use loop <- result.try(load_loop(state))
+        use aborted <- result.try(
+          model.transition(loop, BuildFailed("cancelled by pause"), now)
+          |> result.map_error(WorkerConflict),
+        )
+        use paused <- result.try(
+          model.transition(aborted, PauseRequested, now)
+          |> result.map_error(WorkerConflict),
+        )
+        use saved <- result.try(save_loop(state, paused))
+        publish_loop(state, "loop.paused", saved, now)
+        Ok(saved)
+      }
+      #(cleared, res)
+    }
+  }
+}
+
 fn do_simple_transition(
   state: State,
   ev: model.LoopEvent,
@@ -268,25 +356,43 @@ fn do_simple_transition(
   Ok(saved)
 }
 
-fn do_advance(state: State) -> Result(AdvanceOutcome, WorkerError) {
-  use loop <- result.try(load_loop(state))
-  case loop.stage {
-    Observing -> step_observe_to_suggest(state, loop)
-    Suggesting -> step_select_top_suggestion(state, loop)
-    Planning -> step_approve_top_solution(state, loop)
-    Building -> Error(WorkerConflict("loop is currently building"))
-    AwaitingPrReview -> step_poll_pr(state, loop)
-    Reflecting -> step_reflect(state, loop)
-    Converged ->
-      Ok(AdvanceOutcome(
-        loop:,
-        action: "already_converged",
-        suggestion: None,
-        solution: None,
-        run: None,
-        reflection: None,
-      ))
-    Paused -> Error(WorkerConflict("loop is paused; resume before advancing"))
+fn do_advance(state: State) -> #(State, Result(AdvanceOutcome, WorkerError)) {
+  case load_loop(state) {
+    Error(e) -> #(state, Error(e))
+    Ok(loop) ->
+      case loop.stage {
+        Observing -> #(state, step_observe_to_suggest(state, loop))
+        Suggesting -> #(state, step_select_top_suggestion(state, loop))
+        Planning -> step_approve_top_solution(state, loop)
+        Building -> #(
+          state,
+          Ok(AdvanceOutcome(
+            loop:,
+            action: "build_in_progress",
+            suggestion: None,
+            solution: None,
+            run: option.map(state.active_build, fn(ab) { ab.run }),
+            reflection: None,
+          )),
+        )
+        AwaitingPrReview -> #(state, step_poll_pr(state, loop))
+        Reflecting -> #(state, step_reflect(state, loop))
+        Converged -> #(
+          state,
+          Ok(AdvanceOutcome(
+            loop:,
+            action: "already_converged",
+            suggestion: None,
+            solution: None,
+            run: None,
+            reflection: None,
+          )),
+        )
+        Paused -> #(
+          state,
+          Error(WorkerConflict("loop is paused; resume before advancing")),
+        )
+      }
   }
 }
 
@@ -300,6 +406,13 @@ fn step_observe_to_suggest(
     store.list_signals(state.deps.store, state.loop_id)
     |> result.map_error(map_store_err),
   )
+  use _ <- result.try(case signals {
+    [] ->
+      Error(WorkerConflict(
+        "at least one signal is required before generating suggestions",
+      ))
+    _ -> Ok(Nil)
+  })
   use memories <- result.try(
     store.list_reflections(state.deps.store, state.loop_id)
     |> result.map_error(map_store_err),
@@ -458,25 +571,36 @@ fn do_select_suggestion(
 fn step_approve_top_solution(
   state: State,
   loop: Loop,
-) -> Result(AdvanceOutcome, WorkerError) {
-  use solutions <- result.try(
+) -> #(State, Result(AdvanceOutcome, WorkerError)) {
+  case
     store.list_solutions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
-  )
-  let cycle_sols = list.filter(solutions, fn(s) { s.cycle == loop.cycle })
-  case list.last(cycle_sols) {
-    Error(_) ->
-      Error(WorkerConflict("no solutions available for current cycle"))
-    Ok(sol) -> {
-      use #(saved_loop, run) <- result.try(do_approve_solution(state, sol.id))
-      Ok(AdvanceOutcome(
-        loop: saved_loop,
-        action: "pr_opened_awaiting_human_review",
-        suggestion: None,
-        solution: Some(sol),
-        run: Some(run),
-        reflection: None,
-      ))
+    |> result.map_error(map_store_err)
+  {
+    Error(e) -> #(state, Error(e))
+    Ok(solutions) -> {
+      let cycle_sols = list.filter(solutions, fn(s) { s.cycle == loop.cycle })
+      case list.last(cycle_sols) {
+        Error(_) -> #(
+          state,
+          Error(WorkerConflict("no solutions available for current cycle")),
+        )
+        Ok(sol) -> {
+          let #(next_state, res) = do_approve_solution(state, sol.id)
+          let mapped =
+            result.map(res, fn(pair) {
+              let #(saved_loop, run) = pair
+              AdvanceOutcome(
+                loop: saved_loop,
+                action: "build_started",
+                suggestion: None,
+                solution: Some(sol),
+                run: Some(run),
+                reflection: None,
+              )
+            })
+          #(next_state, mapped)
+        }
+      }
     }
   }
 }
@@ -484,164 +608,322 @@ fn step_approve_top_solution(
 fn do_approve_solution(
   state: State,
   solution_id: String,
-) -> Result(#(Loop, BuildRun), WorkerError) {
-  use loop <- result.try(load_loop(state))
-  use _ <- result.try(case loop.stage {
-    Planning -> Ok(Nil)
-    other ->
-      Error(WorkerConflict(
-        "cannot approve solution in stage " <> model.stage_to_string(other),
-      ))
-  })
-  use solutions <- result.try(
-    store.list_solutions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
-  )
-  use sol <- result.try(
-    list.find(solutions, fn(s) { s.id == solution_id })
-    |> result.replace_error(WorkerNotFound(
-      "solution not found: " <> solution_id,
-    )),
-  )
-  let now = now_ms()
-  let approved_sol = Solution(..sol, status: "approved")
-  use _ <- result.try(
-    store.put_solution(state.deps.store, approved_sol)
-    |> result.map_error(map_store_err),
-  )
-  use building_loop <- result.try(
-    model.transition(loop, SolutionApproved, now)
-    |> result.map_error(WorkerConflict),
-  )
-  use _ <- result.try(save_loop(state, building_loop))
-
-  let run_id = "run_" <> int.to_string(now) <> "_" <> random_hex(4)
-  let sandbox_name =
-    sandbox.make_sandbox_name(loop.id, loop.cycle, random_hex(3))
-  let branch = "open-loop/" <> loop.id <> "-c" <> int.to_string(loop.cycle)
-
-  let build_result = {
-    use provider <- result.try(state.deps.resolve_sandbox(building_loop))
-    let spec =
-      SandboxSpec(
-        sandbox_name:,
-        size: building_loop.sandbox.l4es_size,
-        repo: building_loop.repo,
-        branch:,
-        coding_agent: building_loop.sandbox.coding_agent,
-        solution_title: approved_sol.title,
-        verification_plan: approved_sol.verification_plan,
-      )
-    sandbox.with_sandbox(provider, spec, fn(handle) {
-      let check_cmd = case provider.driver {
-        "l4es" -> ["uname", "-a"]
-        _ -> []
+) -> #(State, Result(#(Loop, BuildRun), WorkerError)) {
+  case state.active_build {
+    Some(_) -> #(
+      state,
+      Error(WorkerConflict("a build is already active for this loop")),
+    )
+    None -> {
+      let prep = {
+        use loop <- result.try(load_loop(state))
+        use _ <- result.try(case loop.stage {
+          Planning -> Ok(Nil)
+          other ->
+            Error(WorkerConflict(
+              "cannot approve solution in stage "
+              <> model.stage_to_string(other),
+            ))
+        })
+        use provider <- result.try(
+          state.deps.resolve_sandbox(loop)
+          |> result.map_error(WorkerInvalid),
+        )
+        use solutions <- result.try(
+          store.list_solutions(state.deps.store, state.loop_id)
+          |> result.map_error(map_store_err),
+        )
+        use sol <- result.try(
+          list.find(solutions, fn(s) { s.id == solution_id })
+          |> result.replace_error(WorkerNotFound(
+            "solution not found: " <> solution_id,
+          )),
+        )
+        let now = now_ms()
+        let approved_sol = Solution(..sol, status: "approved")
+        use _ <- result.try(
+          store.put_solution(state.deps.store, approved_sol)
+          |> result.map_error(map_store_err),
+        )
+        use building_loop <- result.try(
+          model.transition(loop, SolutionApproved, now)
+          |> result.map_error(WorkerConflict),
+        )
+        let run_id = "run_" <> int.to_string(now) <> "_" <> random_hex(4)
+        let sandbox_name =
+          sandbox.make_sandbox_name(loop.id, loop.cycle, random_hex(3))
+        let branch =
+          "open-loop/" <> loop.id <> "-c" <> int.to_string(loop.cycle)
+        let running_run =
+          BuildRun(
+            id: run_id,
+            loop_id: state.loop_id,
+            solution_id: approved_sol.id,
+            cycle: building_loop.cycle,
+            sandbox_driver: provider.driver,
+            sandbox_name:,
+            branch:,
+            pr_url: None,
+            pr_number: None,
+            metric_before: building_loop.current_value,
+            test_summary: "running in " <> provider.driver <> " sandbox",
+            status: "running",
+            started_at_ms: now,
+            finished_at_ms: None,
+            log_excerpt: "",
+          )
+        use saved_run <- result.try(
+          store.put_run(state.deps.store, running_run)
+          |> result.map_error(map_store_err),
+        )
+        use saved_loop <- result.try(save_loop(state, building_loop))
+        Ok(#(saved_loop, saved_run, approved_sol, provider))
       }
-      use exec_res <- result.try(provider.exec(handle, check_cmd, 60_000))
-      case exec_res.exit_code == 0 {
-        False ->
-          Error(
-            "sandbox execution failed (exit "
-            <> int.to_string(exec_res.exit_code)
-            <> "): "
-            <> exec_res.output,
+      case prep {
+        Error(e) -> #(state, Error(e))
+        Ok(#(saved_loop, saved_run, approved_sol, provider)) -> {
+          let reply_to = state.self
+          let deps = state.deps
+          let runner_pid =
+            process.spawn_unlinked(fn() {
+              let outcome =
+                run_build_job(
+                  deps,
+                  provider,
+                  saved_loop,
+                  approved_sol,
+                  saved_run,
+                )
+              process.send(reply_to, BuildFinished(saved_run.id, outcome))
+            })
+          let monitor = process.monitor(runner_pid)
+          let ab = ActiveBuild(run: saved_run, runner_pid:, monitor:, provider:)
+          publish_loop(
+            state,
+            "run.started",
+            saved_loop,
+            saved_run.started_at_ms,
           )
-        True -> {
-          let pr_body =
-            "## Open Loop Automated Proposal (Cycle "
-            <> int.to_string(building_loop.cycle)
-            <> ")\n\n"
-            <> "**Solution**: "
-            <> approved_sol.summary
-            <> "\n\n**Tradeoffs**: "
-            <> approved_sol.tradeoffs
-            <> "\n\n**Verification Plan**: "
-            <> approved_sol.verification_plan
-            <> "\n\n> Human review and explicit merge are required. Open Loop never auto-merges."
-          use opened <- result.try(
-            state.deps.vcs.open_pr(OpenPrSpec(
-              repo: building_loop.repo,
-              head_branch: branch,
-              base_branch: "main",
-              title: "[open-loop] " <> approved_sol.title,
-              body: pr_body,
-            )),
+          #(
+            State(..state, active_build: Some(ab)),
+            Ok(#(saved_loop, saved_run)),
           )
-          Ok(#(provider.driver, exec_res.output, opened))
         }
       }
-    })
+    }
   }
+}
 
-  let finished = now_ms()
-  case build_result {
-    Ok(#(driver, log_out, opened)) -> {
-      let run =
-        BuildRun(
-          id: run_id,
-          loop_id: state.loop_id,
-          solution_id: approved_sol.id,
-          cycle: building_loop.cycle,
-          sandbox_driver: driver,
-          sandbox_name:,
-          branch:,
-          pr_url: Some(opened.url),
-          pr_number: Some(opened.number),
-          test_summary: "sandbox verified; PR opened for human review",
-          status: "pr_opened",
-          started_at_ms: now,
-          finished_at_ms: Some(finished),
-          log_excerpt: string.slice(log_out, 0, 500),
-        )
-      use saved_run <- result.try(
-        store.put_run(state.deps.store, run) |> result.map_error(map_store_err),
-      )
-      // Hard invariant: transitions strictly to AwaitingPrReview (NEVER merges)
-      use awaiting_loop <- result.try(
-        model.transition(building_loop, PrOpened(opened.url), finished)
-        |> result.map_error(WorkerConflict),
-      )
-      let awaiting_with_num =
-        Loop(..awaiting_loop, active_pr_number: Some(opened.number))
-      use saved_loop <- result.try(save_loop(state, awaiting_with_num))
+fn run_build_job(
+  deps: RuntimeDeps,
+  provider: SandboxProvider,
+  loop: Loop,
+  sol: Solution,
+  run: BuildRun,
+) -> Result(BuildCompletion, String) {
+  let spec =
+    SandboxSpec(
+      sandbox_name: run.sandbox_name,
+      size: loop.sandbox.l4es_size,
+      repo: loop.repo,
+      base_branch: loop.base_branch,
+      branch: run.branch,
+      coding_agent: loop.sandbox.coding_agent,
+      solution_title: sol.title,
+      verification_plan: sol.verification_plan,
+    )
+  let is_live_vcs = deps.vcs.name == "github"
+  sandbox.with_sandbox(provider, spec, fn(handle) {
+    use #(test_summary, log_out) <- result.try(sandbox.execute_build(
+      provider,
+      handle,
+      spec,
+      deps.build_command,
+      is_live_vcs,
+    ))
+    let pr_body =
+      "## Open Loop Automated Proposal (Cycle "
+      <> int.to_string(loop.cycle)
+      <> ")\n\n"
+      <> "**Solution**: "
+      <> sol.summary
+      <> "\n\n**Tradeoffs**: "
+      <> sol.tradeoffs
+      <> "\n\n**Verification Plan**: "
+      <> sol.verification_plan
+      <> "\n\n> Human review and explicit merge are required. Open Loop never auto-merges."
+    use opened <- result.try(
+      deps.vcs.open_pr(OpenPrSpec(
+        repo: loop.repo,
+        head_branch: run.branch,
+        base_branch: loop.base_branch,
+        title: "[open-loop] " <> sol.title,
+        body: pr_body,
+      )),
+    )
+    Ok(BuildCompletion(
+      driver: provider.driver,
+      test_summary:,
+      log_out:,
+      opened:,
+    ))
+  })
+}
+
+fn on_build_finished(
+  state: State,
+  run_id: String,
+  outcome: Result(BuildCompletion, String),
+) -> State {
+  case state.active_build {
+    Some(ab) if ab.run.id == run_id -> {
+      process.demonitor_process(ab.monitor)
+      let cleared = State(..state, active_build: None)
+      let finished = now_ms()
+      case load_loop(state) {
+        Ok(Loop(stage: Building, ..) as fresh_loop) ->
+          case outcome {
+            Ok(BuildCompletion(driver, test_summary, log_out, opened)) -> {
+              let run_status = case opened.dry_run {
+                True -> "dry_run_ready"
+                False -> "pr_opened"
+              }
+              let done_run =
+                BuildRun(
+                  ..ab.run,
+                  sandbox_driver: driver,
+                  pr_url: Some(opened.url),
+                  pr_number: opened.number,
+                  test_summary:,
+                  status: run_status,
+                  finished_at_ms: Some(finished),
+                  log_excerpt: string.slice(log_out, 0, 500),
+                )
+              case
+                store.put_run(state.deps.store, done_run),
+                model.transition(fresh_loop, PrOpened(opened.url), finished)
+              {
+                Ok(saved_run), Ok(awaiting_loop) -> {
+                  let with_num =
+                    Loop(..awaiting_loop, active_pr_number: opened.number)
+                  case save_loop(state, with_num) {
+                    Ok(_) ->
+                      events.publish(
+                        state.deps.hub,
+                        Event(
+                          kind: "run.opened",
+                          loop_id: state.loop_id,
+                          payload: model.build_run_to_json(saved_run),
+                          at_ms: finished,
+                        ),
+                      )
+                    Error(err) ->
+                      logging.log(
+                        logging.Error,
+                        "failed to save AwaitingPrReview loop: "
+                          <> string.inspect(err),
+                      )
+                  }
+                }
+                err_run, err_tr ->
+                  logging.log(
+                    logging.Error,
+                    "failed to finalize build run: "
+                      <> string.inspect(#(err_run, err_tr)),
+                  )
+              }
+            }
+            Error(reason) ->
+              record_build_failure(state, fresh_loop, ab.run, reason, finished)
+          }
+        _ -> Nil
+      }
+      cleared
+    }
+    _ -> state
+  }
+}
+
+fn on_runner_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
+  case state.active_build {
+    Some(ab) if ab.runner_pid == pid -> {
+      let cleared = State(..state, active_build: None)
+      case reason {
+        process.Normal -> cleared
+        other -> {
+          let handle = ab.provider.handle_for_name(ab.run.sandbox_name)
+          let _ =
+            process.spawn_unlinked(fn() {
+              let _ = ab.provider.teardown(handle)
+              Nil
+            })
+          let finished = now_ms()
+          case load_loop(state) {
+            Ok(Loop(stage: Building, ..) as fresh_loop) ->
+              record_build_failure(
+                state,
+                fresh_loop,
+                ab.run,
+                "build runner crashed: " <> string.inspect(other),
+                finished,
+              )
+            _ -> Nil
+          }
+          cleared
+        }
+      }
+    }
+    _ -> state
+  }
+}
+
+fn record_build_failure(
+  state: State,
+  fresh_loop: Loop,
+  run: BuildRun,
+  reason: String,
+  finished: Int,
+) -> Nil {
+  let failed_run =
+    BuildRun(
+      ..run,
+      test_summary: "build failed",
+      status: "failed",
+      finished_at_ms: Some(finished),
+      log_excerpt: string.slice(reason, 0, 500),
+    )
+  case store.put_run(state.deps.store, failed_run) {
+    Ok(saved_run) ->
       events.publish(
         state.deps.hub,
         Event(
-          kind: "run.opened",
+          kind: "run.failed",
           loop_id: state.loop_id,
           payload: model.build_run_to_json(saved_run),
           at_ms: finished,
         ),
       )
-      Ok(#(saved_loop, saved_run))
-    }
-    Error(reason) -> {
-      let failed_run =
-        BuildRun(
-          id: run_id,
-          loop_id: state.loop_id,
-          solution_id: approved_sol.id,
-          cycle: building_loop.cycle,
-          sandbox_driver: building_loop.sandbox.driver,
-          sandbox_name:,
-          branch:,
-          pr_url: None,
-          pr_number: None,
-          test_summary: "build failed",
-          status: "failed",
-          started_at_ms: now,
-          finished_at_ms: Some(finished),
-          log_excerpt: string.slice(reason, 0, 500),
-        )
-      let _ = store.put_run(state.deps.store, failed_run)
-      let _ = case
-        model.transition(building_loop, BuildFailed(reason), finished)
-      {
-        Ok(recovered) -> save_loop(state, recovered)
-        Error(_) -> Ok(building_loop)
+    Error(e) ->
+      logging.log(
+        logging.Error,
+        "failed to persist failed build run: " <> string.inspect(e),
+      )
+  }
+  case model.transition(fresh_loop, BuildFailed(reason), finished) {
+    Ok(recovered) ->
+      case save_loop(state, recovered) {
+        Ok(_) -> Nil
+        Error(e) ->
+          logging.log(
+            logging.Error,
+            "failed to recover loop after build failure: " <> string.inspect(e),
+          )
       }
-      Error(WorkerInternal(reason))
-    }
+    Error(e) ->
+      logging.log(
+        logging.Error,
+        "unexpected transition error on BuildFailed: " <> e,
+      )
   }
 }
 
@@ -711,8 +993,12 @@ fn step_poll_pr(
 fn do_record_merge(
   state: State,
   run_id: String,
-  commit_sha: String,
+  commit_sha_raw: String,
 ) -> Result(Loop, WorkerError) {
+  use commit_sha <- result.try(
+    model.validate_commit_sha(commit_sha_raw)
+    |> result.map_error(WorkerInvalid),
+  )
   use loop <- result.try(load_loop(state))
   use runs <- result.try(
     store.list_runs(state.deps.store, state.loop_id)
@@ -722,13 +1008,63 @@ fn do_record_merge(
     list.find(runs, fn(r) { r.id == run_id })
     |> result.replace_error(WorkerNotFound("build run not found: " <> run_id)),
   )
+  use _ <- result.try(
+    case
+      run.cycle == loop.cycle
+      && { run.status == "pr_opened" || run.status == "dry_run_ready" }
+      && run.pr_number == loop.active_pr_number
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(WorkerConflict(
+          "build run does not match the active open PR for current cycle",
+        ))
+    },
+  )
+  // When connected to GitHub, verify the merge directly against GitHub so no caller can spoof it.
+  use verified_sha <- result.try(
+    case state.deps.vcs.name, loop.active_pr_number {
+      "github", Some(pr_num) ->
+        case state.deps.vcs.get_pr_status(loop.repo, pr_num) {
+          Ok(PrMerged(real_sha)) -> {
+            let real_lc = string.lowercase(real_sha)
+            case string.starts_with(real_lc, commit_sha) {
+              True -> Ok(real_lc)
+              False ->
+                Error(WorkerConflict(
+                  "commit_sha does not match GitHub merge_commit_sha",
+                ))
+            }
+          }
+          Ok(PrOpen) ->
+            Error(WorkerConflict(
+              "GitHub PR #"
+              <> int.to_string(pr_num)
+              <> " is still open; human merge is required",
+            ))
+          Ok(PrClosed) ->
+            Error(WorkerConflict(
+              "GitHub PR #"
+              <> int.to_string(pr_num)
+              <> " was closed without merge",
+            ))
+          Error(reason) -> Error(WorkerInternal(reason))
+        }
+      "github", None ->
+        Error(WorkerConflict("active GitHub PR number is missing"))
+      _, _ -> Ok(commit_sha)
+    },
+  )
   let now = now_ms()
   use next <- result.try(
-    model.transition(loop, HumanMergedPr(commit_sha), now)
+    model.transition(loop, HumanMergedPr(verified_sha), now)
     |> result.map_error(WorkerConflict),
   )
   let merged_run = BuildRun(..run, status: "merged", finished_at_ms: Some(now))
-  let _ = store.put_run(state.deps.store, merged_run)
+  use _ <- result.try(
+    store.put_run(state.deps.store, merged_run)
+    |> result.map_error(map_store_err),
+  )
   use saved <- result.try(save_loop(state, next))
   publish_loop(state, "loop.pr_merged", saved, now)
   Ok(saved)
@@ -744,23 +1080,31 @@ fn step_reflect(
     store.list_runs(state.deps.store, state.loop_id)
     |> result.map_error(map_store_err),
   )
-  let build_run_id = case list.last(runs) {
-    Ok(r) -> r.id
-    Error(_) -> "run_unknown"
-  }
-  use prior_reflections <- result.try(
-    store.list_reflections(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
-  )
-  let before = case list.last(prior_reflections) {
-    Ok(prev) -> prev.metric_after
-    Error(_) -> loop1.baseline_value
+  let cycle_run =
+    runs |> list.filter(fn(r) { r.cycle == loop1.cycle }) |> list.last
+  let #(build_run_id, before) = case cycle_run {
+    Ok(r) -> #(r.id, r.metric_before)
+    Error(_) -> #("run_unknown", loop1.baseline_value)
   }
   let after = loop1.current_value
   let verdict = model.evaluate_verdict(before, after, loop1.target_value)
   use draft <- result.try(
     state.deps.llm.summarize_reflection(loop1, verdict, before, after)
     |> result.map_error(WorkerInternal),
+  )
+  let reached =
+    model.goal_reached(loop1.baseline_value, after, loop1.target_value)
+  let #(ev, action) = case reached {
+    True -> #(GoalConverged, "goal_converged")
+    False ->
+      case loop1.cycle >= loop1.max_cycles {
+        True -> #(MaxCyclesReached, "max_cycles_reached_paused")
+        False -> #(ContinueNextCycle, "next_cycle_started")
+      }
+  }
+  // Validate transition before persisting reflection so failed transitions never create duplicates.
+  use next_loop <- result.try(
+    model.transition(loop1, ev, now) |> result.map_error(WorkerConflict),
   )
   let reflection =
     Reflection(
@@ -780,19 +1124,6 @@ fn step_reflect(
   use saved_ref <- result.try(
     store.put_reflection(state.deps.store, reflection)
     |> result.map_error(map_store_err),
-  )
-  let reached =
-    model.goal_reached(loop1.baseline_value, after, loop1.target_value)
-  let #(ev, action) = case reached {
-    True -> #(GoalConverged, "goal_converged")
-    False ->
-      case loop1.cycle >= loop1.max_cycles {
-        True -> #(PauseRequested, "max_cycles_reached_paused")
-        False -> #(ContinueNextCycle, "next_cycle_started")
-      }
-  }
-  use next_loop <- result.try(
-    model.transition(loop1, ev, now) |> result.map_error(WorkerConflict),
   )
   use saved_loop <- result.try(save_loop(state, next_loop))
   events.publish(

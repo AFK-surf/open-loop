@@ -1,4 +1,7 @@
 //// LlmProvider port: OpenAI-compatible HTTP client (via gleam_httpc) + deterministic heuristic provider.
+////
+//// When an explicit LLM provider is configured, errors are logged and surfaced explicitly
+//// rather than silently substituting fabricated heuristic suggestions.
 
 import gleam/dynamic/decode
 import gleam/http
@@ -7,8 +10,10 @@ import gleam/httpc
 import gleam/int
 import gleam/json
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import logging
 import open_loop/model.{
   type Loop, type MetricVerdict, type Reflection, type Signal, type Suggestion,
   Improved, Neutral, Regressed,
@@ -49,7 +54,7 @@ pub type LlmProvider {
   )
 }
 
-/// Deterministic heuristic provider used when no external LLM API key is configured or in offline tests.
+/// Deterministic heuristic provider used only when no external LLM API key is configured.
 pub fn heuristic_provider() -> LlmProvider {
   LlmProvider(
     name: "heuristic",
@@ -80,7 +85,7 @@ pub fn heuristic_provider() -> LlmProvider {
             <> int.to_string(delta)
             <> " gap toward target "
             <> int.to_string(loop.target_value),
-          confidence_pct: 78,
+          confidence_pct: 50,
         ),
       ])
     },
@@ -136,78 +141,140 @@ pub fn heuristic_provider() -> LlmProvider {
 }
 
 /// Real OpenAI-compatible Chat Completions provider (works with OpenAI, OpenRouter, Gemini compat, vLLM).
+/// Includes actual recent signal details and Loop Memory in prompts, and surfaces failures explicitly.
 pub fn openai_compat_provider(
   base_url: String,
   api_key: String,
   model_name: String,
 ) -> LlmProvider {
-  let fallback = heuristic_provider()
   LlmProvider(
     name: "openai_compat:" <> model_name,
     propose_suggestions: fn(loop, signals, memories) {
       let prompt =
-        "Return strict JSON {\"title\":string,\"rationale\":string,\"expected_impact\":string,\"confidence_pct\":int}. "
+        "Return strict JSON {\"title\":string,\"rationale\":string,\"expected_impact\":string,\"confidence_pct\":int}.\n"
         <> "Loop: "
         <> loop.name
         <> " ("
         <> loop.repo
         <> "), metric="
         <> loop.metric_name
+        <> ", baseline="
+        <> int.to_string(loop.baseline_value)
         <> ", current="
         <> int.to_string(loop.current_value)
         <> ", target="
         <> int.to_string(loop.target_value)
-        <> ", signals="
-        <> int.to_string(list.length(signals))
-      case chat_completion(base_url, api_key, model_name, prompt) {
-        Ok(content) ->
-          case parse_suggestion_draft(content) {
-            Ok(draft) -> Ok([draft])
-            Error(_) -> fallback.propose_suggestions(loop, signals, memories)
-          }
-        Error(_) -> fallback.propose_suggestions(loop, signals, memories)
-      }
+        <> ", cycle="
+        <> int.to_string(loop.cycle)
+        <> "\nRecent signals:\n"
+        <> format_signals_context(signals)
+        <> "\nPrior Loop Memory:\n"
+        <> format_memories_context(memories)
+      use content <- result.try(chat_completion(
+        base_url,
+        api_key,
+        model_name,
+        prompt,
+      ))
+      use draft <- result.try(parse_suggestion_draft(content))
+      Ok([draft])
     },
     design_solution: fn(loop, suggestion, memories) {
       let prompt =
-        "Return strict JSON {\"title\":string,\"summary\":string,\"tradeoffs\":string,\"files_scope\":[string],\"verification_plan\":string}. "
+        "Return strict JSON {\"title\":string,\"summary\":string,\"tradeoffs\":string,\"files_scope\":[string],\"verification_plan\":string}.\n"
         <> "Repo: "
         <> loop.repo
-        <> ", suggestion: "
+        <> " (base branch: "
+        <> loop.base_branch
+        <> ")\nSuggestion: "
         <> suggestion.title
-        <> " — "
+        <> "\nRationale: "
         <> suggestion.rationale
-      case chat_completion(base_url, api_key, model_name, prompt) {
-        Ok(content) ->
-          case parse_solution_draft(content) {
-            Ok(draft) -> Ok(draft)
-            Error(_) -> fallback.design_solution(loop, suggestion, memories)
-          }
-        Error(_) -> fallback.design_solution(loop, suggestion, memories)
-      }
+        <> "\nExpected impact: "
+        <> suggestion.expected_impact
+        <> "\nPrior Loop Memory:\n"
+        <> format_memories_context(memories)
+      use content <- result.try(chat_completion(
+        base_url,
+        api_key,
+        model_name,
+        prompt,
+      ))
+      parse_solution_draft(content)
     },
     summarize_reflection: fn(loop, verdict, before, after) {
       let prompt =
-        "Return strict JSON {\"learning\":string,\"next_action\":string}. "
-        <> "Loop "
+        "Return strict JSON {\"learning\":string,\"next_action\":string}.\n"
+        <> "Loop: "
         <> loop.name
-        <> " verdict="
+        <> " ("
+        <> loop.repo
+        <> "), cycle="
+        <> int.to_string(loop.cycle)
+        <> ", metric="
+        <> loop.metric_name
+        <> ", verdict="
         <> model.verdict_to_string(verdict)
-        <> " before="
+        <> ", before="
         <> int.to_string(before)
-        <> " after="
+        <> ", after="
         <> int.to_string(after)
-      case chat_completion(base_url, api_key, model_name, prompt) {
-        Ok(content) ->
-          case parse_reflection_draft(content) {
-            Ok(draft) -> Ok(draft)
-            Error(_) ->
-              fallback.summarize_reflection(loop, verdict, before, after)
-          }
-        Error(_) -> fallback.summarize_reflection(loop, verdict, before, after)
-      }
+        <> ", target="
+        <> int.to_string(loop.target_value)
+      use content <- result.try(chat_completion(
+        base_url,
+        api_key,
+        model_name,
+        prompt,
+      ))
+      parse_reflection_draft(content)
     },
   )
+}
+
+pub fn format_signals_context(signals: List(Signal)) -> String {
+  let recent = signals |> list.reverse |> list.take(10) |> list.reverse
+  case recent {
+    [] -> "(none)"
+    items ->
+      items
+      |> list.map(fn(s) {
+        let val = case s.metric_value {
+          Some(v) -> " value=" <> int.to_string(v)
+          None -> ""
+        }
+        "- ["
+        <> s.severity
+        <> "/"
+        <> s.source
+        <> val
+        <> "] "
+        <> string.slice(s.summary, 0, 200)
+      })
+      |> string.join("\n")
+  }
+}
+
+pub fn format_memories_context(memories: List(Reflection)) -> String {
+  let recent = memories |> list.reverse |> list.take(5) |> list.reverse
+  case recent {
+    [] -> "(none)"
+    items ->
+      items
+      |> list.map(fn(r) {
+        "- cycle "
+        <> int.to_string(r.cycle)
+        <> " ("
+        <> model.verdict_to_string(r.verdict)
+        <> ", "
+        <> int.to_string(r.metric_before)
+        <> " -> "
+        <> int.to_string(r.metric_after)
+        <> "): "
+        <> string.slice(r.learning, 0, 200)
+      })
+      |> string.join("\n")
+  }
 }
 
 fn strip_trailing_slash(url: String) -> String {
@@ -226,7 +293,7 @@ fn chat_completion(
 ) -> Result(String, String) {
   let url = strip_trailing_slash(base_url) <> "/chat/completions"
   use req0 <- result.try(
-    request.to(url) |> result.replace_error("invalid LLM base_url: " <> url),
+    request.to(url) |> result.replace_error("invalid LLM base_url"),
   )
   let body =
     json.to_string(
@@ -266,11 +333,25 @@ fn chat_completion(
     httpc.configure()
     |> httpc.timeout(30_000)
     |> httpc.dispatch(req)
-    |> result.map_error(fn(e) { string.inspect(e) }),
+    |> result.map_error(fn(e) {
+      logging.log(
+        logging.Warning,
+        "LLM chat_completion transport error: " <> string.inspect(e),
+      )
+      "LLM provider request failed"
+    }),
   )
   case resp.status >= 200 && resp.status < 300 {
-    False ->
-      Error("LLM HTTP " <> int.to_string(resp.status) <> ": " <> resp.body)
+    False -> {
+      logging.log(
+        logging.Warning,
+        "LLM chat_completion HTTP "
+          <> int.to_string(resp.status)
+          <> ": "
+          <> string.slice(resp.body, 0, 300),
+      )
+      Error("LLM provider returned HTTP " <> int.to_string(resp.status))
+    }
     True -> {
       let content_decoder =
         decode.at(
@@ -279,7 +360,13 @@ fn chat_completion(
         )
       case json.parse(resp.body, content_decoder) {
         Ok([first, ..]) -> Ok(first)
-        _ -> Error("unexpected LLM completion shape")
+        _ -> {
+          logging.log(
+            logging.Warning,
+            "LLM chat_completion unexpected response shape",
+          )
+          Error("unexpected LLM completion shape")
+        }
       }
     }
   }
@@ -303,7 +390,7 @@ fn parse_suggestion_draft(raw: String) -> Result(SuggestionDraft, String) {
     ))
   }
   json.parse(strip_code_fence(raw), dec)
-  |> result.map_error(string.inspect)
+  |> result.map_error(fn(_) { "LLM returned invalid suggestion JSON" })
 }
 
 fn parse_solution_draft(raw: String) -> Result(SolutionDraft, String) {
@@ -326,7 +413,7 @@ fn parse_solution_draft(raw: String) -> Result(SolutionDraft, String) {
     ))
   }
   json.parse(strip_code_fence(raw), dec)
-  |> result.map_error(string.inspect)
+  |> result.map_error(fn(_) { "LLM returned invalid solution JSON" })
 }
 
 fn parse_reflection_draft(raw: String) -> Result(ReflectionDraft, String) {
@@ -336,7 +423,7 @@ fn parse_reflection_draft(raw: String) -> Result(ReflectionDraft, String) {
     decode.success(ReflectionDraft(learning:, next_action:))
   }
   json.parse(strip_code_fence(raw), dec)
-  |> result.map_error(string.inspect)
+  |> result.map_error(fn(_) { "LLM returned invalid reflection JSON" })
 }
 
 fn strip_code_fence(s: String) -> String {

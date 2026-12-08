@@ -129,11 +129,23 @@ sel = json.loads(sel_raw)
 assert st == 200 and sel["loop"]["stage"] == "planning", sel
 sol_id = sel["solution"]["id"]
 
-# Stage 3: Approve Solution -> Isolated Sandbox Build -> PR Opened (NEVER auto-merged)
+# Stage 3: Approve Solution -> Async Sandbox Build -> Dry-Run PR Ref (NEVER auto-merged)
 st, _, app_raw = req("POST", f"/api/v1/loops/{loop_id}/solutions/{sol_id}/approve", {})
 app = json.loads(app_raw)
-assert st == 200 and app["loop"]["stage"] == "awaiting_pr_review", app
+assert st == 202 and app["loop"]["stage"] == "building" and app["run"]["status"] == "running", app
 run_id = app["run"]["id"]
+
+for _ in range(50):
+    st, _, detail_raw = req("GET", f"/api/v1/loops/{loop_id}")
+    detail = json.loads(detail_raw)
+    if detail["loop"]["stage"] == "awaiting_pr_review":
+        break
+    time.sleep(0.05)
+else:
+    sys.exit(f"smoke-beamc: async build did not reach awaiting_pr_review: {detail}")
+
+assert detail["loop"]["active_pr_url"].startswith("dry-run://"), detail["loop"]
+assert any(r["id"] == run_id and r["status"] == "dry_run_ready" for r in detail["runs"]), detail["runs"]
 
 # Stage 4: Human Merge Recorded + Post-merge Metric -> Reflect -> Converged
 st, _, mrg_raw = req("POST", f"/api/v1/loops/{loop_id}/runs/{run_id}/merged", {"commit_sha": "a1b2c3d"})
