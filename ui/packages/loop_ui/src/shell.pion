@@ -72,6 +72,7 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   })
 
   build_create_dialog(root, app)
+  build_edit_dialog(root, app)
   build_workspace_dialog(root, app)
 }
 
@@ -801,6 +802,19 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
   />
 }
 
+fn build_properties_heading(parent : view::View, app : App, item : loop_core::LoopItem, mobile : Bool) -> Unit {
+  let text_size = if mobile { tm_sm } else { t_sm }
+  let button_size = if mobile { BtnSize::Touch } else { BtnSize::Xs }
+  <ui::Row in={parent} pad_y={s4} gap={s8} align={.Middle} rigid>
+    <SectionLabel app={app} text="Properties" size={text_size} />
+    <ui::Spacer />
+    if can_edit_loop(item) {
+      <DsButton app={app} label=>{"Edit"} size={button_size} tone={.Secondary}
+        disabled=>{app.is_busy()} on_press=>{app.open_edit(item)} />
+    }
+  </ui::Row>
+}
+
 fn build_merge_properties(parent : view::View, app : App, item : loop_core::LoopItem, mobile~ : Bool = false) -> Unit {
   let method_index = match item.merge_method {
     "rebase" => 1
@@ -808,7 +822,7 @@ fn build_merge_properties(parent : view::View, app : App, item : loop_core::Loop
     _ => 0
   }
   let method_labels = ["Squash", "Rebase", "Merge"]
-  if item.stage == loop_core::LoopStage::Converged || item.stage == loop_core::LoopStage::Exhausted {
+  if !can_edit_loop(item) {
     DsPropRow(parent, app, "Merge policy", loop_core::merge_policy_label(item.merge_policy), mobile=mobile)
     if mobile { HLine(parent, app) }
     DsPropRow(parent, app, "Merge method", method_labels[method_index], mobile=mobile)
@@ -859,9 +873,7 @@ fn build_inspector_rail(
         in={col}
         gap={s2}
         children={fn(pr : view::View) -> Unit {
-          <ui::Box in={pr} pad_y={s4} rigid>
-            <SectionLabel app={app} text="Properties" />
-          </ui::Box>
+          build_properties_heading(pr, app, item, false)
           DsPropRow(pr, app, "Stage", loop_core::stage_label(item.stage))
           if item.metrics.length() > 1 {
             DsPropRow(pr, app, "Metrics", "\{item.metrics.length()} metrics")
@@ -1250,9 +1262,7 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
         in={col}
         gap={s8}
         children={fn(pc : view::View) -> Unit {
-          <ui::Row in={pc} pad_x={s4} rigid>
-            <SectionLabel app={app} text="Properties" size={tm_sm} />
-          </ui::Row>
+          build_properties_heading(pc, app, item, true)
           let _ = pc.box(fn(card : view::View) -> Unit {
             let _ = card
             .padding(view::Live::Is((s16, s4, s16, s4)))
@@ -2326,53 +2336,7 @@ fn build_create_form(parent : view::View, app : App, mobile : Bool) -> Unit {
                 while idx < app.extra_metrics.v.length() {
                   let row_idx = idx
                   let draft = app.extra_metrics.v[row_idx]
-                  let _ = DsFormCard(ec, app, fn(card : view::View) -> Unit {
-                    <ui::Row in={card} gap={s8} align={.Middle} rigid>
-                      <Words text=>{"Metric \{row_idx + 2}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
-                      <ui::Spacer />
-                      <DsButton
-                        app={app}
-                        label=>{if draft.direction.get() == "lower" { "Minimize" } else { "Maximize" }}
-                        size={.Xs}
-                        tone={.Secondary}
-                        on_press=>{app.toggle_extra_metric_direction(row_idx)}
-                      />
-                      <DsButton
-                        app={app}
-                        label=>{if draft.role.get() == "goal" { "Goal" } else { "Guardrail" }}
-                        size={.Xs}
-                        tone={.Secondary}
-                        on_press=>{app.toggle_extra_metric_role(row_idx)}
-                      />
-                      <DsButton
-                        app={app}
-                        label=>{"Remove"}
-                        size={.Xs}
-                        tone={.Tertiary}
-                        on_press=>{app.remove_extra_metric(row_idx)}
-                      />
-                    </ui::Row>
-                    <ui::Row
-                      in={card}
-                      gap={s8}
-                      children={fn(r : view::View) -> Unit {
-                        let f1 = DsLabeledField(r, app, draft.field_name, placeholder="Metric name (e.g. error_rate_bps)", label="Metric", touch=mobile)
-                        let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                        let f2 = DsLabeledField(r, app, draft.field_unit, placeholder="Unit", label="Unit", touch=mobile)
-                        let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                      }}
-                    />
-                    <ui::Row
-                      in={card}
-                      gap={s8}
-                      children={fn(r : view::View) -> Unit {
-                        let f1 = DsLabeledField(r, app, draft.field_baseline, label="Baseline", touch=mobile)
-                        let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                        let f2 = DsLabeledField(r, app, draft.field_target, label="Target / bound", touch=mobile)
-                        let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                      }}
-                    />
-                  })
+                  build_metric_card(ec, app, draft, row_idx + 2, mobile, BtnSize::Xs, fn() { app.remove_extra_metric(row_idx) })
                   idx = idx + 1
                 }
                 <ui::Row in={ec} rigid>
@@ -2385,27 +2349,200 @@ fn build_create_form(parent : view::View, app : App, mobile : Bool) -> Unit {
         )
       })
       let _ = DsLabeledField(d, app, app.field_cadence, placeholder="300 (0 = manual)", label="Check interval (seconds)", touch=mobile)
-      let _ = DsLabeledControl(d, app, "Merge mode", fn(v : view::View) -> Unit {
-        DsSegmentedFilter(v, app, ["Auto-merge", "Manual"],
-          selected_idx=fn() { if app.create_merge_policy.get() == "manual" { 1 } else { 0 } },
-          on_select=fn(idx : Int) { app.set_create_merge_policy(if idx == 1 { "manual" } else { "auto" }) },
-        )
+      build_merge_settings(d, app, app.create_merge_policy, app.create_merge_method)
+    }}
+  />
+}
+
+fn build_metric_card(
+  parent : view::View,
+  app : App,
+  draft : CreateMetricDraft,
+  number : Int,
+  mobile : Bool,
+  button_size : BtnSize,
+  remove : () -> Unit,
+) -> Unit {
+  let action_gap = if mobile { s4 } else { s8 }
+  let _ = DsFormCard(parent, app, fn(card : view::View) -> Unit {
+    <ui::Row in={card} gap={action_gap} align={.Middle} rigid>
+      <Words text=>{"Metric \{number}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
+      <ui::Spacer />
+      <DsButton
+        app={app}
+        label=>{if draft.direction.get() == "lower" { "Minimize" } else { "Maximize" }}
+        size={button_size}
+        tone={.Secondary}
+        on_press=>{draft.direction.set(if draft.direction.untracked() == "lower" { "higher" } else { "lower" })}
+      />
+      <DsButton
+        app={app}
+        label=>{if draft.role.get() == "goal" { "Goal" } else { "Guardrail" }}
+        size={button_size}
+        tone={.Secondary}
+        on_press=>{draft.role.set(if draft.role.untracked() == "goal" { "guardrail" } else { "goal" })}
+      />
+      <DsButton
+        app={app}
+        label=>{"Remove"}
+        size={button_size}
+        tone={.Tertiary}
+        on_press=>{remove()}
+      />
+    </ui::Row>
+    <ui::Row
+      in={card}
+      gap={s8}
+      children={fn(r : view::View) -> Unit {
+        let f1 = DsLabeledField(r, app, draft.field_name, label="Metric name", touch=mobile)
+        let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let f2 = DsLabeledField(r, app, draft.field_unit, placeholder="Unit", label="Unit", touch=mobile)
+        if mobile {
+          let _ = f2.width(view::Live::Is(Some(88.0))).shrink(view::Live::Is(0.0))
+        } else {
+          let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        }
+      }}
+    />
+    <ui::Row
+      in={card}
+      gap={s8}
+      children={fn(r : view::View) -> Unit {
+        let f1 = DsLabeledField(r, app, draft.field_baseline, label="Baseline", touch=mobile)
+        let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let f2 = DsLabeledField(r, app, draft.field_target, label="Target / bound", touch=mobile)
+        let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      }}
+    />
+  })
+}
+
+fn build_merge_settings(
+  parent : view::View, app : App, policy : signals::Signal[String], method : signals::Signal[String],
+) -> Unit {
+  let _ = DsLabeledControl(parent, app, "Merge mode", fn(v : view::View) -> Unit {
+    DsSegmentedFilter(v, app, ["Auto-merge", "Manual"],
+      selected_idx=fn() { if policy.get() == "manual" { 1 } else { 0 } },
+      on_select=fn(idx : Int) { policy.set(if idx == 1 { "manual" } else { "auto" }) },
+    )
+  })
+  let methods = ["squash", "rebase", "merge"]
+  let _ = DsLabeledControl(parent, app, "Merge method", fn(v : view::View) -> Unit {
+    DsSegmentedFilter(v, app, ["Squash", "Rebase", "Merge"],
+      selected_idx=fn() {
+        match method.get() {
+          "rebase" => 1
+          "merge" => 2
+          _ => 0
+        }
+      },
+      on_select=fn(idx : Int) { method.set(methods[idx]) },
+    )
+  })
+}
+
+fn build_edit_dialog(root : view::View, app : App) -> Unit {
+  let mobile = fn() { root.window_w() > 0.0 && root.window_w() < 820.0 }
+  <lg::Sheet
+    in={root}
+    open_by=>{app.edit.get() is Some(_)}
+    on_close=>{app.close_edit()}
+    title="Edit loop"
+    subtitle=>{match app.edit.get() { Some(draft) => draft.original.repo None => "" }}
+    width={640.0}
+    max_height={800.0}
+    footer={fn(ft : view::View) -> Unit {
+      ft.pick(mobile, fn(actions : view::View, narrow : Bool) -> Unit {
+        let pad = if narrow { s0 } else { s4 }
+        let size = if narrow { BtnSize::Touch } else { BtnSize::Sm }
+        <ui::Row in={actions} pad_x={pad} pad_y={pad} gap={s8} align={.Middle} rigid>
+          <ui::Spacer />
+          <DsButton app={app} label=>{"Cancel"} size={size} tone={.Secondary}
+            disabled=>{app.is_busy()} on_press=>{app.close_edit()} />
+          <DsButton app={app} label=>{"Save Changes"} size={size} sheet_footer tone={.Primary}
+            disabled=>{app.is_busy()} on_press=>{app.submit_edit()} />
+        </ui::Row>
+      }, at_once=true)
+    }}
+    children={fn(body : view::View) -> Unit {
+      let _ = body.max_height(view::Live::By(fn() {
+        let room = root.window_h() - 164.0
+        let cap = if mobile() { 600.0 } else { 640.0 }
+        Some(if room < 160.0 { 160.0 } else if room > cap { cap } else { room })
+      }))
+      // The sheet stays mounted during its exit motion. Keep its final draft
+      // until another edit opens or Invar removes the sheet.
+      let shown : signals::Ref[Option[EditLoopDraft]] = signals::ref_new(app.edit.untracked())
+      let message = fn() {
+        let _ = app.edit_revision.get()
+        match app.edit.untracked() {
+          Some(draft) => draft.error.get()
+          None => match shown.v { Some(draft) => draft.error.get() None => "" }
+        }
+      }
+      body.show(fn() { message() != "" }, fn(err : view::View) -> Unit {
+        <ui::Box in={err} pad_x={s16} pad_y={s8} rigid>
+          <Words text=>{message()} size={t_sm} weight={500} ink=>{pal(app).error} wrap />
+        </ui::Box>
       })
-      let methods = ["squash", "rebase", "merge"]
-      let _ = DsLabeledControl(d, app, "Merge method", fn(v : view::View) -> Unit {
-        DsSegmentedFilter(v, app, ["Squash", "Rebase", "Merge"],
-          selected_idx=fn() {
-            match app.create_merge_method.get() {
-              "rebase" => 1
-              "merge" => 2
-              _ => 0
+      let _ = ui::scroll_box(body, fn(scroll : view::View) -> Unit {
+        scroll.pick(
+          fn() {
+            let revision = app.edit_revision.get()
+            if app.edit.untracked() is Some(draft) {
+              shown.v = Some(draft)
+            }
+            let id = match shown.v { Some(draft) => draft.original.id None => "" }
+            (id, revision, mobile())
+          },
+          fn(content : view::View, key : (String, Int, Bool)) -> Unit {
+            if shown.v is Some(draft) {
+              build_edit_form(content, app, draft, key.2)
             }
           },
-          on_select=fn(idx : Int) { app.create_merge_method.set(methods[idx]) },
+          at_once=true,
         )
       })
     }}
   />
+}
+
+fn build_edit_form(parent : view::View, app : App, draft : EditLoopDraft, mobile : Bool) -> Unit {
+  let control = if mobile { BtnSize::Touch } else { BtnSize::Xs }
+  <ui::Col in={parent} pad={s16} gap={s12} children={fn(d : view::View) -> Unit {
+    <SectionLabel in={d} app={app} text="Metrics" />
+    <Words in={d} text=>{"Metrics with unchanged names keep their existing measurements."}
+      size={t_sm} ink=>{pal(app).text_secondary} wrap />
+    let _ = d.box(fn(slot : view::View) -> Unit {
+      slot.pick(fn() { draft.metrics.get().length() }, fn(list : view::View, count : Int) -> Unit {
+        let _ = list.gap(view::Live::Is(s8))
+        let rows = draft.metrics.untracked()
+        for i = 0; i < count; i = i + 1 {
+          let index = i
+          build_metric_card(list, app, rows[index], index + 1, mobile, if mobile { BtnSize::CompactTouch } else { control }, fn() { draft.remove_metric(index) })
+        }
+      }, at_once=true)
+    })
+    <ui::Row in={d} rigid>
+      <DsButton app={app} label=>{"+ Add Metric"} size={control} tone={.Secondary}
+        disabled=>{draft.metrics.get().length() >= 256} on_press=>{draft.add_metric()} />
+    </ui::Row>
+    HLine(d, app)
+    let _ = DsLabeledField(d, app, draft.field_name, label="Loop name", touch=mobile)
+    let _ = DsLabeledField(d, app, draft.field_instructions, label="Instructions",
+      placeholder="Goals, constraints, and scoring criteria", touch=mobile, lines=3)
+    let _ = DsLabeledField(d, app, draft.field_cadence, label="Check interval (seconds)", touch=mobile)
+    let _ = DsLabeledField(d, app, draft.field_max_cycles, label="Max cycles", touch=mobile)
+    if branch_edit_locked(draft.original) {
+      DsPropRow(d, app, "Base branch", draft.original.base_branch, mobile=mobile)
+      <Words in={d} text=>{"The base branch is locked while a build or pull request is active."}
+        size={t_sm} ink=>{pal(app).text_secondary} wrap />
+      ()
+    } else {
+      let _ = DsLabeledField(d, app, draft.field_branch, label="Base branch", touch=mobile)
+    }
+    build_merge_settings(d, app, draft.merge_policy, draft.merge_method)
+  }} />
 }
 
 fn build_workspace_dialog(root : view::View, app : App) -> Unit {

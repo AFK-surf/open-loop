@@ -66,7 +66,7 @@ pub enum ApiCmd {
   FetchLoops
   FetchDetail(String)
   CreateLoop(CreateLoopInput)
-  UpdateLoop(String, String)
+  UpdateLoop(String, String, Bool)
   AdvanceLoop(String)
   RebindChat(String)
   PauseLoop(String)
@@ -102,6 +102,8 @@ pub enum ApiEvent {
   AuthExpired
   LoopsLoaded(Array[loop_core::LoopItem])
   DetailLoaded(loop_core::LoopDetail)
+  EditSaved
+  EditFailed(String)
   CommandSucceeded(String, Bool)
   RequestFailed(String, Bool)
   SseRefresh
@@ -128,6 +130,7 @@ enum PendingKind {
   ExpectLoops
   ExpectDetail
   ExpectAdvance
+  ExpectEdit
   ExpectMutation(String, Bool)
 }
 
@@ -273,19 +276,13 @@ fn api_request_parts(cmd : ApiCmd) -> (String, String, String, PendingKind) {
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
     ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{url_encode_segment(loop_id)}", "", PendingKind::ExpectDetail)
     ApiCmd::CreateLoop(inp) => {
-      let m_parts : Array[String] = []
-      for m in inp.metrics {
-        m_parts.push(
-          "{\"name\":\{json_quote(m.name)},\"unit\":\{json_quote(m.unit)},\"baseline_value\":\{m.baseline_value},\"target_value\":\{m.target_value},\"direction\":\{json_quote(m.direction)},\"role\":\{json_quote(m.role)}}",
-        )
-      }
-      let m_json = "[" + m_parts.join(",") + "]"
+      let m_json = metric_specs_json(inp.metrics)
       let instructions = if inp.instructions == "" { "" } else { ",\"instructions\":\{json_quote(inp.instructions)}" }
       let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"base_branch\":\{json_quote(inp.base_branch)},\"template\":\{json_quote(inp.template)},\"metrics\":\{m_json},\"cadence_seconds\":\{inp.cadence_seconds},\"merge_policy\":\{json_quote(inp.merge_policy)},\"merge_method\":\{json_quote(inp.merge_method)}\{instructions}}"
       ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", true))
     }
-    ApiCmd::UpdateLoop(loop_id, body) =>
-    ("PATCH", "/api/v1/loops/\{url_encode_segment(loop_id)}", body, PendingKind::ExpectMutation("Loop updated", false))
+    ApiCmd::UpdateLoop(loop_id, body, from_edit) =>
+    ("PATCH", "/api/v1/loops/\{url_encode_segment(loop_id)}", body, if from_edit { PendingKind::ExpectEdit } else { PendingKind::ExpectMutation("Loop updated", false) })
     ApiCmd::AdvanceLoop(loop_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/advance", "{}", PendingKind::ExpectAdvance)
     ApiCmd::RebindChat(loop_id) =>
@@ -477,6 +474,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                               let status_msg = loop_core::decode_advance_status(body)
                               (req.emit)(ApiEvent::CommandSucceeded(status_msg, false))
                             }
+                            PendingKind::ExpectEdit => (req.emit)(ApiEvent::EditSaved)
                             PendingKind::ExpectMutation(ok_msg, close_create) =>
                             (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))
                           }
@@ -508,6 +506,12 @@ pub fn Transport::poll(self : Transport) -> Bool {
                               (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
                             PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
+                            PendingKind::ExpectEdit =>
+                            if status == 401 {
+                              (req.emit)(ApiEvent::AuthExpired)
+                            } else {
+                              (req.emit)(ApiEvent::EditFailed(msg))
+                            }
                             PendingKind::ExpectAdvance | PendingKind::ExpectMutation(_, _) =>
                             if status == 401 {
                               (req.emit)(ApiEvent::AuthExpired)
@@ -563,6 +567,8 @@ pub struct App {
   pub last_synced_path : signals::Ref[String]
   pub stage_tab : signals::Signal[Int]
   pub selected_metric_idx : signals::Signal[Int]
+  pub edit : signals::Signal[Option[EditLoopDraft]]
+  pub edit_revision : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
   pub workspace_repos : signals::Ref[Array[loop_core::GitHubRepoItem]]
   pub workspace_repos_rev : signals::Signal[Int]
@@ -668,6 +674,8 @@ pub fn App::new(
     last_synced_path: signals::ref_new(""),
     stage_tab: signals::signal(0),
     selected_metric_idx: signals::signal(0),
+    edit: signals::signal_ref(None),
+    edit_revision: signals::signal(0),
     create_open: signals::signal(false),
     workspace_repos: signals::ref_new([]),
     workspace_repos_rev: signals::signal(0),
@@ -889,6 +897,7 @@ fn App::apply_route(self : App, raw_path : String) -> Unit {
     self.last_synced_path.v = raw_path
     return
   }
+  self.edit.set(None)
   self.last_synced_path.v = raw_path
   let mut ws_changed = false
   if route.workspace_id != "" && route.workspace_id != self.active_workspace_id.untracked() {
@@ -1030,6 +1039,7 @@ pub fn App::dismiss_error(self : App) -> Unit {
 }
 
 pub fn App::select_loop(self : App, id : String) -> Unit {
+  self.edit.set(None)
   let prev = self.selected_id.untracked()
   self.selected_id.set(id)
   self.show_detail.set(true)
@@ -1055,6 +1065,7 @@ pub fn App::set_stage_tab(self : App, idx : Int) -> Unit {
 }
 
 pub fn App::back_to_list(self : App) -> Unit {
+  self.edit.set(None)
   self.show_detail.set(false)
   self.sync_url(true)
 }
@@ -1064,6 +1075,7 @@ pub fn App::toggle_dark(self : App) -> Unit {
 }
 
 fn App::show_create(self : App) -> Unit {
+  self.edit.set(None)
   self.sheet_error.set("")
   self.field_repo.set("")
   self.field_goal.set("")
@@ -1100,6 +1112,16 @@ pub fn App::close_create(self : App) -> Unit {
   self.sync_url(false)
 }
 
+fn metric_specs_json(metrics : Array[CreateMetricSpec]) -> String {
+  let m_parts : Array[String] = []
+  for m in metrics {
+    m_parts.push(
+      "{\"name\":\{json_quote(m.name)},\"unit\":\{json_quote(m.unit)},\"baseline_value\":\{m.baseline_value},\"target_value\":\{m.target_value},\"direction\":\{json_quote(m.direction)},\"role\":\{json_quote(m.role)}}",
+    )
+  }
+  "[" + m_parts.join(",") + "]"
+}
+
 fn metric_draft(name : String, unit : String, baseline : Int64, target : Int64, direction : String, role : String) -> CreateMetricDraft {
   CreateMetricDraft::{
     field_name: ui::Field::new(text=name),
@@ -1132,21 +1154,8 @@ pub fn App::remove_extra_metric(self : App, idx : Int) -> Unit {
   self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
 }
 
-pub fn App::toggle_extra_metric_role(self : App, idx : Int) -> Unit {
-  if idx >= 0 && idx < self.extra_metrics.v.length() {
-    let cur = self.extra_metrics.v[idx].role.untracked()
-    self.extra_metrics.v[idx].role.set(if cur == "goal" { "guardrail" } else { "goal" })
-  }
-}
-
-pub fn App::toggle_extra_metric_direction(self : App, idx : Int) -> Unit {
-  if idx >= 0 && idx < self.extra_metrics.v.length() {
-    let cur = self.extra_metrics.v[idx].direction.untracked()
-    self.extra_metrics.v[idx].direction.set(if cur == "lower" { "higher" } else { "lower" })
-  }
-}
-
 pub fn App::open_workspace(self : App, tab : Int) -> Unit {
+  self.edit.set(None)
   self.workspace_error.set("")
   self.workspace_notice.set("")
   self.copied_hint.set("")
@@ -1263,6 +1272,7 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   if ws_id == "" {
     return
   }
+  self.edit.set(None)
   self.active_workspace_id.set(ws_id)
   self.create_open.set(false)
   self.workspace_error.set("")
@@ -1686,7 +1696,7 @@ pub fn App::set_selected_merge_method(self : App, method : String) -> Unit {
 fn App::patch_selected_merge_setting(self : App, field : String, value : String) -> Unit {
   let id = self.selected_id.untracked()
   if id != "" && self.in_flight.untracked() == 0 {
-    self.send_mutation(ApiCmd::UpdateLoop(id, "{\{json_quote(field)}:\{json_quote(value)}}"))
+    self.send_mutation(ApiCmd::UpdateLoop(id, "{\{json_quote(field)}:\{json_quote(value)}}", false))
   }
 }
 
@@ -1995,6 +2005,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.worker.send(ApiCmd::FetchAuthStatus)
     }
     ApiEvent::SignedOut => {
+      self.edit.set(None)
       self.auth_busy.set(false)
       self.auth_failed.set(false)
       self.authenticated.set(false)
@@ -2041,6 +2052,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.auth_required.set(true)
       self.authenticated.set(false)
       self.auth_busy.set(false)
+      self.edit.set(None)
       self.in_flight.set(0)
       self.error_banner.set("")
       self.create_open.set(false)
@@ -2086,6 +2098,19 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       if detail.loop_item.id == self.selected_id.untracked() {
         self.detail_data.v = Some(detail)
         self.detail_rev.set(self.detail_rev.untracked() + 1)
+      }
+    }
+    ApiEvent::EditSaved => {
+      self.dec_in_flight()
+      self.edit.set(None)
+      self.status_line.set("Loop updated")
+      self.silent_refresh()
+    }
+    ApiEvent::EditFailed(msg) => {
+      self.dec_in_flight()
+      match self.edit.untracked() {
+        Some(draft) => draft.error.set(msg)
+        None => self.error_banner.set(msg)
       }
     }
     ApiEvent::CommandSucceeded(msg, close_create) => {
@@ -2139,7 +2164,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
 
 pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()) -> App {
   let init_detail = if seed.length() > 0 {
-    Some(loop_core::showcase_detail(seed[0].id))
+    Some(loop_core::LoopDetail::{ ..loop_core::showcase_detail(seed[0].id), loop_item: seed[0] })
   } else {
     None
   }
@@ -2267,7 +2292,7 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
       emit(ApiEvent::RecommendationFailed(epoch, true, 503, "Connect a workspace Station to analyze this repository."))
       ApiCmd::FetchRecommendation(_, _) => ()
       ApiCmd::CreateLoop(_) => emit(ApiEvent::CommandSucceeded("Loop created", true))
-      ApiCmd::UpdateLoop(id, body) =>
+      ApiCmd::UpdateLoop(id, body, from_edit) =>
       match json::parse(body) {
         Ok(patch) => {
           let next : Array[loop_core::LoopItem] = []
@@ -2281,9 +2306,9 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
             }
           }
           loops.v = next
-          emit(ApiEvent::CommandSucceeded("Loop updated", false))
+          if from_edit { emit(ApiEvent::EditSaved) } else { emit(ApiEvent::CommandSucceeded("Loop updated", false)) }
         }
-        Err(_) => emit(ApiEvent::RequestFailed("Invalid loop update", true))
+        Err(_) => if from_edit { emit(ApiEvent::EditFailed("Invalid loop update")) } else { emit(ApiEvent::RequestFailed("Invalid loop update", true)) }
       }
       ApiCmd::AdvanceLoop(_) => emit(ApiEvent::CommandSucceeded("Checked loop status", false))
       ApiCmd::RebindChat(_) => emit(ApiEvent::CommandSucceeded("Rebound workspace session", false))

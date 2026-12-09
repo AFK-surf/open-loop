@@ -301,6 +301,7 @@ pub enum BtnSize {
   Xs
   Sm
   Touch
+  CompactTouch
 }
 
 pub enum BtnTone {
@@ -324,6 +325,7 @@ pub fn DsButton(
     BtnSize::Xs => (28.0, t_sm, r_sm, s10)
     BtnSize::Sm => (32.0, t_base, r_md, s12)
     BtnSize::Touch => (44.0, tm_base, r_lg, s16)
+    BtnSize::CompactTouch => (44.0, tm_sm, r_lg, s8)
   }
   headless::button(
     parent,
@@ -518,6 +520,7 @@ pub fn DsField(
   label~ : String = "",
   secret~ : Bool = false,
   touch~ : Bool = false,
+  lines~ : Int = 1,
 ) -> view::View {
   let h = if touch { 44.0 } else { 32.0 }
   let fsz = if touch { tm_base } else { t_base }
@@ -525,8 +528,8 @@ pub fn DsField(
   parent.box(fn(box : view::View) -> Unit {
     let _ = box
     .row(view::Live::Is(true))
-    .height(view::Live::Is(Some(h)))
-    .padding(view::Live::Is((s12, s0, s12, s0)))
+    .height(view::Live::Is(if lines == 1 { Some(h) } else { None }))
+    .padding(view::Live::Is((s12, if lines > 1 { s8 } else { s0 }, s12, if lines > 1 { s8 } else { s0 })))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .radius(view::Live::Is(rad))
     .ground(view::Live::By(fn() { pal(app).bg_primary }))
@@ -541,8 +544,8 @@ pub fn DsField(
       fld,
       placeholder=placeholder,
       font_size=fsz,
-      min_lines=1,
-      max_lines=1,
+      min_lines=lines,
+      max_lines=lines,
       color=p.text_primary,
       placeholder_color=p.text_quaternary,
       caret_color=p.brand_link,
@@ -573,9 +576,10 @@ pub fn DsLabeledField(
   label~ : String,
   placeholder~ : String = "",
   touch~ : Bool = false,
+  lines~ : Int = 1,
 ) -> view::View {
   DsLabeledControl(parent, app, label, fn(col : view::View) -> Unit {
-    let _ = DsField(col, app, fld, label=label, placeholder=placeholder, touch=touch)
+    let _ = DsField(col, app, fld, label=label, placeholder=placeholder, touch=touch, lines=lines)
   })
 }
 
