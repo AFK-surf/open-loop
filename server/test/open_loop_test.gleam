@@ -30,6 +30,7 @@ import open_loop/registry
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
+import open_loop/workspace
 import wisp/simulate
 
 pub fn main() -> Nil {
@@ -39,6 +40,7 @@ pub fn main() -> Nil {
 fn sample_loop() -> Loop {
   Loop(
     id: "loop_test_1",
+    workspace_id: workspace.local_workspace_id,
     name: "Checkout Conversion",
     repo: "acme/storefront",
     base_branch: "main",
@@ -73,11 +75,13 @@ fn start_test_ctx_full(
 ) -> #(ops.Context, String) {
   let tmp_dir = "/tmp/open_loop_test_" <> random_hex(6)
   let store_name = process.new_name("ol_test_store_" <> random_hex(4))
+  let ws_name = process.new_name("ol_test_ws_" <> random_hex(4))
   let hub_name = process.new_name("ol_test_hub_" <> random_hex(4))
   let conn_name = process.new_name("ol_test_conn_" <> random_hex(4))
   let sup_name = process.new_name("ol_test_sup_" <> random_hex(4))
   let reg_name = process.new_name("ol_test_reg_" <> random_hex(4))
   let st = store.from_name(store_name)
+  let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name(conn_name)
   let reg = registry.from_name(reg_name)
@@ -91,6 +95,7 @@ fn start_test_ctx_full(
   let assert Ok(_) =
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(tmp_dir, store_name))
+    |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
@@ -102,11 +107,13 @@ fn start_test_ctx_full(
       hub:,
       registry: reg,
       connector: conn_hub,
-      connector_token: auth_token,
+      workspaces: ws_store,
       version: "0.2.0-test",
       auth: auth.token_only(auth_token),
       allowed_hosts:,
       monoid_mode: monoid_client.name,
+      actor: auth.LocalAdmin,
+      active_workspace: None,
     )
   #(ctx, tmp_dir)
 }
@@ -1523,14 +1530,20 @@ pub fn auth_session_cookie_and_github_oauth_test() {
         )
       }
       ghttp.Get, ["user"] -> {
-        let login = case auth_hdr {
-          Ok("Bearer gho_alice_token") -> "Alice"
-          _ -> "mallory"
+        let #(uid, login) = case auth_hdr {
+          Ok("Bearer gho_alice_token") -> #(1001, "Alice")
+          _ -> #(2002, "mallory")
         }
         response.new(200)
         |> response.set_header("content-type", "application/json")
         |> response.set_body(
-          mist.Bytes(bytes_tree.from_string("{\"login\":\"" <> login <> "\"}")),
+          mist.Bytes(bytes_tree.from_string(
+            "{\"id\":"
+            <> int.to_string(uid)
+            <> ",\"login\":\""
+            <> login
+            <> "\"}",
+          )),
         )
       }
       _, _ ->
@@ -1648,10 +1661,12 @@ pub fn auth_session_cookie_and_github_oauth_test() {
   assert http.handle_wisp(loops_with_cookie, rotated_ctx).status == 401
 
   // OAuth state verification enforces server-side expiry and purpose separation
-  let expired_state = auth.mint_oauth_state_cookie(gh_cfg, "abc", 1000)
-  assert !auth.verify_oauth_state_cookie(gh_cfg, expired_state, "abc", 2000)
+  let expired_state = auth.mint_oauth_state_cookie(gh_cfg, "abc", None, 1000)
+  assert auth.verify_oauth_state_cookie(gh_cfg, expired_state, "abc", 2000)
+    == Error(Nil)
   let raw_session_val = string.drop_start(cookie_pair, 18)
-  assert !auth.verify_oauth_state_cookie(gh_cfg, raw_session_val, "abc", 1000)
+  assert auth.verify_oauth_state_cookie(gh_cfg, raw_session_val, "abc", 1000)
+    == Error(Nil)
 
   // 5. Logout clears session cookie
   let out_resp =
@@ -1761,7 +1776,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     connector.monoid_client(conn_hub, Some("https://loop.example.com"))
   let #(base_ctx, data_dir) =
     start_test_ctx_full(
-      Some("conn-secret-123"),
+      Some("global-admin-secret"),
       [],
       client,
       vcs.dry_run_vcs_provider(),
@@ -1770,14 +1785,29 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     ops.Context(
       ..base_ctx,
       connector: conn_hub,
-      connector_token: Some("conn-secret-123"),
       monoid_mode: "monoid_connector",
     )
 
-  // 0. Fail-closed: OAuth-only deployment with no connector_token rejects /v1/connect
-  let oauth_only_req = simulate.request(ghttp.Get, "/v1/connect?name=attacker")
-  assert connector.verify_connector_auth(oauth_only_req, None, True)
-    == Error("connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)")
+  // Mint a dedicated per-workspace connector token (`ol_conn_*`)
+  let assert Ok(ws) =
+    workspace.create(ctx.workspaces, "Team Alpha", "gh:1001", "Alice")
+  let assert Ok(#(conn_tok_info, conn_tok)) =
+    workspace.create_token(
+      ctx.workspaces,
+      ws.id,
+      workspace.ConnectorToken,
+      "Office Mac",
+      "gh:1001",
+    )
+  assert string.starts_with(conn_tok, "ol_conn_")
+
+  // 0. Fail-closed: missing auth when auth_required=True rejects /v1/connect
+  let no_auth_req = simulate.request(ghttp.Get, "/v1/connect?name=attacker")
+  let verify_conn = fn(t) {
+    workspace.verify_token(ctx.workspaces, t, workspace.ConnectorToken)
+  }
+  assert connector.verify_connector_auth(no_auth_req, True, verify_conn)
+    == Error("missing Authorization: Bearer <ol_conn_...> workspace token")
 
   let port = free_port()
   let assert Ok(_) =
@@ -1786,23 +1816,30 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     |> mist.port(port)
     |> mist.start
 
-  // 1. Missing/invalid Bearer token rejected before WebSocket upgrade
+  // 1. Global OPEN_LOOP_TOKEN and wrong tokens are rejected on /v1/connect
+  let assert Error(denied_global) =
+    ws_connect_erl(
+      port,
+      "/v1/connect?name=office-mac",
+      "Bearer global-admin-secret",
+    )
+  assert string.contains(denied_global, "401")
   let assert Error(denied_hdr) =
     ws_connect_erl(port, "/v1/connect?name=office-mac", "Bearer wrong")
   assert string.contains(denied_hdr, "401")
 
-  // 2. Valid Bearer token upgrades and immediately sends `connected` frame
+  // 2. Valid workspace `ol_conn_*` token upgrades and sends `connected` frame
   let assert Ok(sock) =
     ws_connect_erl(
       port,
       "/v1/connect?name=office-mac&stillfail_workspace=ws_demo&os=darwin&arch=arm64",
-      "Bearer conn-secret-123",
+      "Bearer " <> conn_tok,
     )
   let assert Ok(connected_raw) = ws_recv_text_erl(sock, 3000)
   assert string.contains(connected_raw, "\"type\":\"connected\"")
   assert string.contains(connected_raw, "\"tenant_name\":\"Open Loop\"")
 
-  // 3. Station sends metadata + task.hello (with fetched=4 to test monotonic sync); server replies {}
+  // 3. Station sends metadata + task.hello (fetched=4); server replies {}
   let assert Ok(_) =
     ws_send_text_erl(
       sock,
@@ -1819,7 +1856,8 @@ pub fn monoid_connector_websocket_and_rpc_test() {
 
   let monoid_resp =
     http_req(ctx, ghttp.Get, "/api/v1/monoid", "", [
-      #("authorization", "Bearer conn-secret-123"),
+      #("authorization", "Bearer global-admin-secret"),
+      #("x-open-loop-workspace", ws.id),
     ])
   assert monoid_resp.status == 200
   let monoid_body = simulate.read_body(monoid_resp)
@@ -1829,10 +1867,11 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   assert string.contains(monoid_body, "claude/opus")
 
   // 4. ensure_chat sends task.invite then task.put (seq 5 > fetched 4)
+  let ws_loop = Loop(..sample_loop(), workspace_id: ws.id)
   let res_sub = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
-      process.send(res_sub, client.ensure_chat(sample_loop(), "measure metric"))
+      process.send(res_sub, client.ensure_chat(ws_loop, "measure metric"))
     })
   let assert Ok(invite_raw) = ws_recv_text_erl(sock, 3000)
   assert string.contains(invite_raw, "\"method\":\"task.invite\"")
@@ -1861,9 +1900,10 @@ pub fn monoid_connector_websocket_and_rpc_test() {
         <> "\",\"type\":\"response\",\"result\":{\"through\":5}}",
     )
   let assert Ok(Ok(chat_ref)) = process.receive(res_sub, 3000)
-  assert chat_ref == "monoid://connector/office-mac/open-loop-loop_test_1"
+  assert chat_ref
+    == "monoid://connector/" <> ws.id <> "/office-mac/open-loop-loop_test_1"
 
-  // 5. Station sends task.post -> server replies with monotonic seq 6 (and deduplicates retries by key)
+  // 5. Station sends task.post -> monotonic seq 6 + idempotent key dedupe
   let assert Ok(_) =
     ws_send_text_erl(
       sock,
@@ -1882,7 +1922,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   assert string.contains(post_dup_resp, "\"id\":\"p1-dup\"")
   assert string.contains(post_dup_resp, "\"seq\":6")
 
-  // 6. send_turn sends task.put with monotonic seq 7, archive_chat sends task.leave
+  // 6. send_turn -> seq 7, archive_chat -> task.leave
   let turn_sub = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
@@ -1917,11 +1957,36 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     )
   assert process.receive(arch_sub, 3000) == Ok(Ok(Nil))
 
-  // 7. Disconnecting cleans up station registry automatically; restarting hub preserves persisted seq (> 7)
-  ws_close_erl(sock)
+  // 7. Revoking connector token immediately disconnects live WebSocket
+  let rev_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/"
+        <> ws.id
+        <> "/tokens/"
+        <> conn_tok_info.id
+        <> "/revoke",
+      "",
+      [#("authorization", "Bearer global-admin-secret")],
+    )
+  assert rev_resp.status == 200
   process.sleep(100)
-  assert connector.list_stations(conn_hub) == []
+  assert connector.list_stations_for_workspace(conn_hub, ws.id) == []
+  ws_close_erl(sock)
+  let assert Error(revoked_hdr) =
+    ws_connect_erl(port, "/v1/connect?name=office-mac", "Bearer " <> conn_tok)
+  assert string.contains(revoked_hdr, "401")
 
+  // 8. Mint fresh token and verify restarting hub preserves persisted seq (> 7)
+  let assert Ok(#(_, conn_tok2)) =
+    workspace.create_token(
+      ctx.workspaces,
+      ws.id,
+      workspace.ConnectorToken,
+      "Office Mac 2",
+      "gh:1001",
+    )
   let assert Ok(restarted_conn) = connector.start_with_dir(conn_dir)
   let restarted_hub = restarted_conn.data
   let restarted_client =
@@ -1937,7 +2002,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     ws_connect_erl(
       port2,
       "/v1/connect?name=office-mac",
-      "Bearer conn-secret-123",
+      "Bearer " <> conn_tok2,
     )
   let assert Ok(_) = ws_recv_text_erl(sock2, 3000)
   let turn2_sub = process.new_subject()
@@ -1953,6 +2018,279 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   ws_close_erl(sock2)
 
   let _ = remove_dir_erl(conn_dir)
+  let _ = remove_dir_erl(data_dir)
+}
+
+pub fn workspace_equal_members_isolation_and_tokens_test() {
+  let #(base_ctx, data_dir) = start_test_ctx(None)
+  let gh_cfg =
+    auth.AuthConfig(
+      token: None,
+      github_client_id: Some("gh_cid"),
+      github_client_secret: Some("gh_sec"),
+      github_allowed_users: ["alice"],
+      github_allow_any: False,
+      public_url: Some("https://loop.example.com"),
+      session_key: auth.derive_session_key(None, Some("gh_sec"), None),
+      github_oauth_base: "https://github.com",
+      github_api_base: "https://api.github.com",
+    )
+  let ctx = ops.Context(..base_ctx, auth: gh_cfg)
+
+  // Alice (allowlisted) gets personal workspace `ws_a`
+  let alice_ws_list = workspace.ensure_user(ctx.workspaces, "gh:1001", "alice")
+  let assert [ws_a] = alice_ws_list
+  let now_sec = auth.now_ms() / 1000
+  let alice_cookie =
+    "open_loop_session="
+    <> auth.mint_session_cookie(gh_cfg, "gh:1001", "alice", "github", now_sec)
+
+  // Alice creates a shared workspace `ws_team`
+  let team_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces",
+      "{\"name\":\"Core Team\"}",
+      [
+        #("cookie", alice_cookie),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert team_resp.status == 201
+  let assert Ok(ws_team_id) =
+    json.parse(
+      simulate.read_body(team_resp),
+      decode.at(["workspace", "id"], decode.string),
+    )
+
+  // Alice creates a single-use invite for `ws_team`
+  let inv_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/invites",
+      "",
+      [#("cookie", alice_cookie)],
+    )
+  assert inv_resp.status == 201
+  let inv_body = simulate.read_body(inv_resp)
+  let assert Ok(inv_tok) = json.parse(inv_body, decode.at(["token"], decode.string))
+  assert string.starts_with(inv_tok, "ol_inv_")
+  assert string.contains(inv_body, "https://loop.example.com/?invite=")
+
+  // Non-allowlisted Bob joins via invite; single-use replay fails
+  let assert Ok(joined) =
+    workspace.accept_invite(ctx.workspaces, inv_tok, "gh:3003", "bob")
+  assert joined.id == ws_team_id
+  assert workspace.accept_invite(ctx.workspaces, inv_tok, "gh:4004", "carol")
+    == Error(workspace.WsNotFound(
+      "invite token is invalid, expired, or already used",
+    ))
+
+  // Bob's GitHub cookie is now valid because Bob is a workspace member
+  let bob_cookie =
+    "open_loop_session="
+    <> auth.mint_session_cookie(gh_cfg, "gh:3003", "bob", "github", now_sec)
+
+  // Alice creates loop in her private workspace `ws_a`
+  let la_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Alice Private\",\"repo\":\"acme/a\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":200}",
+      [
+        #("cookie", alice_cookie),
+        #("content-type", "application/json"),
+        #("x-open-loop-workspace", ws_a.id),
+      ],
+    )
+  assert la_resp.status == 201
+  let assert Ok(la_id) =
+    json.parse(
+      simulate.read_body(la_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+
+  // Bob cannot see Alice's private loop (404) or query `ws_a` (403)
+  let bob_get_la =
+    http_req(ctx, ghttp.Get, "/api/v1/loops/" <> la_id, "", [
+      #("cookie", bob_cookie),
+    ])
+  assert bob_get_la.status == 404
+  let bob_list_wsa =
+    http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
+      #("cookie", bob_cookie),
+      #("x-open-loop-workspace", ws_a.id),
+    ])
+  assert bob_list_wsa.status == 403
+
+  // SSE event isolation: subscriber scoped to `ws_team` ignores `ws_a` events
+  let ev_sub = process.new_subject()
+  events.subscribe(
+    ctx.hub,
+    process.self(),
+    fn(ev_ws) { ev_ws == ws_team_id },
+    fn(d) { process.send(ev_sub, d.event.workspace_id <> ":" <> d.event.kind) },
+  )
+  let _ =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Alice Second\",\"repo\":\"acme/a\",\"metric_name\":\"p95\",\"target_value\":90,\"baseline_value\":180}",
+      [
+        #("cookie", alice_cookie),
+        #("content-type", "application/json"),
+        #("x-open-loop-workspace", ws_a.id),
+      ],
+    )
+  assert process.receive(ev_sub, 150) == Error(Nil)
+
+  // Equal member Bob can rename `ws_team`, create loops, and mint scoped tokens
+  let rename_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/rename",
+      "{\"name\":\"Platform Team\"}",
+      [
+        #("cookie", bob_cookie),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert rename_resp.status == 200
+  assert string.contains(simulate.read_body(rename_resp), "Platform Team")
+
+  let lb_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Team Loop\",\"repo\":\"acme/t\",\"metric_name\":\"p95\",\"target_value\":80,\"baseline_value\":150}",
+      [
+        #("cookie", bob_cookie),
+        #("content-type", "application/json"),
+        #("x-open-loop-workspace", ws_team_id),
+      ],
+    )
+  assert lb_resp.status == 201
+  assert process.receive(ev_sub, 500) == Ok(ws_team_id <> ":loop.created")
+
+  // Mint scoped MCP token `ol_mcp_*` for `ws_team`
+  let mcp_tok_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/tokens",
+      "{\"kind\":\"mcp\",\"label\":\"CI Agent\"}",
+      [
+        #("cookie", bob_cookie),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert mcp_tok_resp.status == 201
+  let assert Ok(mcp_tok) =
+    json.parse(
+      simulate.read_body(mcp_tok_resp),
+      decode.at(["token"], decode.string),
+    )
+  assert string.starts_with(mcp_tok, "ol_mcp_")
+
+  // Scoped MCP token can read `ws_team` loops, cannot read `ws_a` (404), cannot manage workspace (403)
+  let mcp_list =
+    http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
+      #("authorization", "Bearer " <> mcp_tok),
+    ])
+  assert mcp_list.status == 200
+  assert string.contains(simulate.read_body(mcp_list), "Team Loop")
+  assert !string.contains(simulate.read_body(mcp_list), "Alice Private")
+
+  let mcp_get_la =
+    http_req(ctx, ghttp.Get, "/api/v1/loops/" <> la_id, "", [
+      #("authorization", "Bearer " <> mcp_tok),
+    ])
+  assert mcp_get_la.status == 404
+
+  let mcp_admin_blocked =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/rename",
+      "{\"name\":\"Hacked\"}",
+      [
+        #("authorization", "Bearer " <> mcp_tok),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert mcp_admin_blocked.status == 403
+
+  // Equal member Bob can remove creator Alice; cannot remove last remaining member (409)
+  let rem_alice =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/members/remove",
+      "{\"user_id\":\"gh:1001\"}",
+      [
+        #("cookie", bob_cookie),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert rem_alice.status == 200
+
+  let rem_last =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/members/remove",
+      "{\"user_id\":\"gh:3003\"}",
+      [
+        #("cookie", bob_cookie),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert rem_last.status == 409
+
+  // Cannot delete workspace while loops exist (409); deleting an empty workspace succeeds
+  let del_nonempty =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/delete",
+      "",
+      [#("cookie", bob_cookie)],
+    )
+  assert del_nonempty.status == 409
+
+  let empty_ws_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces",
+      "{\"name\":\"Temp\"}",
+      [
+        #("cookie", bob_cookie),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert empty_ws_resp.status == 201
+  let assert Ok(empty_ws_id) =
+    json.parse(
+      simulate.read_body(empty_ws_resp),
+      decode.at(["workspace", "id"], decode.string),
+    )
+  let del_empty =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> empty_ws_id <> "/delete",
+      "",
+      [#("cookie", bob_cookie)],
+    )
+  assert del_empty.status == 200
+
   let _ = remove_dir_erl(data_dir)
 }
 

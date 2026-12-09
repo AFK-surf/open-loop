@@ -1,13 +1,10 @@
 //// Outbound Monoid Station Connector Hub (`GET /v1/connect`, WebSocket).
 ////
-//// Monoid stations (`AFK-surf/monoid`) never open public inbound ports.
-//// Instead, a station connects outbound via its built-in `comma <server> <token>`
-//// connector to `wss://<open-loop>/v1/connect` and speaks the Tasks RPC protocol:
-////   - Server -> Station: `connected`, 15s `heartbeat`, `task.invite`, `task.put`, `task.leave`
-////   - Station -> Server: `heartbeat`, `metadata`, `task.hello`, `task.post`, `stats.index`, `task.index`
+//// Each station authenticates with a per-workspace `ol_conn_*` token and is
+//// strictly isolated to that workspace (both for task routing and live SSE).
+//// Revoking a connector token immediately terminates its live WebSocket(s).
 
 import gleam/bit_array
-import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Pid, type Subject}
@@ -27,6 +24,7 @@ import mist
 import open_loop/events.{type Hub as EventsHub, Event}
 import open_loop/model.{type Loop}
 import open_loop/monoid.{type MonoidClient, MonoidClient}
+import open_loop/workspace
 
 const heartbeat_interval_ms = 15_000
 
@@ -39,6 +37,7 @@ type ReadError
 pub type StationInfo {
   StationInfo(
     conn_id: String,
+    workspace_id: String,
     name: String,
     workspace: Option(String),
     workspace_name: Option(String),
@@ -57,11 +56,15 @@ pub opaque type ConnectorHub {
 pub opaque type Message {
   Register(
     info: StationInfo,
+    token_id: Option(String),
     pid: Pid,
     send: fn(String) -> Nil,
+    close: fn() -> Nil,
     done: Subject(Nil),
   )
   Unregister(conn_id: String)
+  DisconnectToken(token_id: String)
+  DisconnectWorkspace(workspace_id: String)
   Touch(conn_id: String, at_ms: Int)
   UpdateMetadata(
     conn_id: String,
@@ -80,9 +83,13 @@ pub opaque type Message {
     post_key: String,
     reply: Subject(Result(Int, String)),
   )
-  ListStations(reply: Subject(List(StationInfo)))
+  ListStations(
+    workspace_id: Option(String),
+    reply: Subject(List(StationInfo)),
+  )
   CallStation(
     rpc_id: String,
+    workspace_id: String,
     preferred_station: Option(String),
     task_id: Option(String),
     method: String,
@@ -97,9 +104,11 @@ pub opaque type Message {
 type StationEntry {
   StationEntry(
     info: StationInfo,
+    token_id: Option(String),
     pid: Pid,
     monitor: process.Monitor,
     send: fn(String) -> Nil,
+    close: fn() -> Nil,
   )
 }
 
@@ -118,6 +127,7 @@ type State {
     pending: Dict(String, PendingRpc),
     task_seqs: Dict(String, Int),
     task_routes: Dict(String, String),
+    task_workspaces: Dict(String, String),
     post_keys: Dict(String, #(String, Int)),
   )
 }
@@ -167,6 +177,7 @@ fn start_with_options(
         pending: dict.new(),
         task_seqs: initial_seqs,
         task_routes: dict.new(),
+        task_workspaces: dict.new(),
         post_keys: dict.new(),
       ))
       |> actor.selecting(selector)
@@ -182,15 +193,36 @@ fn start_with_options(
 
 pub fn list_stations(hub: ConnectorHub) -> List(StationInfo) {
   let reply = process.new_subject()
-  process.send(hub.subject, ListStations(reply))
+  process.send(hub.subject, ListStations(None, reply))
   case process.receive(reply, 3000) {
     Ok(items) -> items
     Error(_) -> []
   }
 }
 
+pub fn list_stations_for_workspace(
+  hub: ConnectorHub,
+  workspace_id: String,
+) -> List(StationInfo) {
+  let reply = process.new_subject()
+  process.send(hub.subject, ListStations(Some(workspace_id), reply))
+  case process.receive(reply, 3000) {
+    Ok(items) -> items
+    Error(_) -> []
+  }
+}
+
+pub fn disconnect_token(hub: ConnectorHub, token_id: String) -> Nil {
+  process.send(hub.subject, DisconnectToken(token_id))
+}
+
+pub fn disconnect_workspace(hub: ConnectorHub, workspace_id: String) -> Nil {
+  process.send(hub.subject, DisconnectWorkspace(workspace_id))
+}
+
 pub fn station_info_to_json(st: StationInfo) -> Json {
   json.object([
+    #("workspace_id", json.string(st.workspace_id)),
     #("name", json.string(st.name)),
     #("workspace", json.nullable(st.workspace, json.string)),
     #("workspace_name", json.nullable(st.workspace_name, json.string)),
@@ -202,39 +234,35 @@ pub fn station_info_to_json(st: StationInfo) -> Json {
   ])
 }
 
-/// Fail-closed connector auth: whenever server auth is enabled, `/v1/connect`
-/// requires a matching Bearer token (OPEN_LOOP_CONNECTOR_TOKEN or OPEN_LOOP_TOKEN).
+/// Fail-closed per-workspace connector auth:
+///   - When auth is enabled, `/v1/connect` REQUIRES a valid non-revoked
+///     workspace `ol_conn_*` Bearer token and binds to its workspace.
+///   - In tokenless local loopback mode, an `ol_conn_*` token binds to its
+///     workspace if supplied; omitting Authorization binds to `ws_local`.
 pub fn verify_connector_auth(
   req: Request(body),
-  expected_token: Option(String),
   auth_required: Bool,
-) -> Result(Nil, String) {
-  case expected_token {
-    None ->
-      case auth_required {
+  verify_conn_token: fn(String) -> Option(#(String, String)),
+) -> Result(#(String, Option(String)), String) {
+  case request.get_header(req, "authorization") {
+    Ok(hdr) -> {
+      let trimmed = string.trim(hdr)
+      case string.starts_with(trimmed, "Bearer ") {
         True -> {
-          let msg =
-            "connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)"
-          Error(msg)
-        }
-        False -> Ok(Nil)
-      }
-    Some(expected) ->
-      case request.get_header(req, "authorization") {
-        Ok(hdr) -> {
-          let trimmed = string.trim(hdr)
-          case string.starts_with(trimmed, "Bearer ") {
-            True -> {
-              let given = string.drop_start(trimmed, 7)
-              case crypto.secure_compare(<<given:utf8>>, <<expected:utf8>>) {
-                True -> Ok(Nil)
-                False -> Error("invalid connector token")
-              }
-            }
-            False -> Error("expected Authorization: Bearer <token>")
+          let given = string.drop_start(trimmed, 7)
+          case verify_conn_token(given) {
+            Some(#(ws_id, tok_id)) -> Ok(#(ws_id, Some(tok_id)))
+            None -> Error("invalid or revoked workspace connector token")
           }
         }
-        Error(_) -> Error("missing Authorization header")
+        False -> Error("expected Authorization: Bearer <token>")
+      }
+    }
+    Error(_) ->
+      case auth_required {
+        True ->
+          Error("missing Authorization: Bearer <ol_conn_...> workspace token")
+        False -> Ok(#(workspace.local_workspace_id, None))
       }
   }
 }
@@ -242,11 +270,13 @@ pub fn verify_connector_auth(
 type WsMsg {
   SendText(String)
   HeartbeatTick
+  CloseNow
 }
 
 type WsState {
   WsState(
     conn_id: String,
+    workspace_id: String,
     station_name: String,
     hub: ConnectorHub,
     events: EventsHub,
@@ -259,6 +289,8 @@ pub fn handle_ws(
   req: Request(mist.Connection),
   hub: ConnectorHub,
   events: EventsHub,
+  workspace_id: String,
+  token_id: Option(String),
 ) -> Response(mist.ResponseData) {
   let query = case req.query {
     Some(q) -> uri.parse_query(q) |> result.unwrap([])
@@ -276,7 +308,7 @@ pub fn handle_ws(
     |> option.from_result
   }
   let station_name = q_get("name") |> option.unwrap("monoid-station")
-  let workspace = q_get("stillfail_workspace")
+  let sf_workspace = q_get("stillfail_workspace")
   let os = q_get("os") |> option.unwrap("")
   let arch = q_get("arch") |> option.unwrap("")
   let conn_id = "conn_" <> random_hex(8)
@@ -292,8 +324,9 @@ pub fn handle_ws(
       let info =
         StationInfo(
           conn_id:,
+          workspace_id:,
           name: station_name,
-          workspace:,
+          workspace: sf_workspace,
           workspace_name: None,
           os:,
           arch:,
@@ -306,8 +339,10 @@ pub fn handle_ws(
         hub.subject,
         Register(
           info:,
+          token_id:,
           pid: process.self(),
           send: fn(frame) { process.send(self, SendText(frame)) },
+          close: fn() { process.send(self, CloseNow) },
           done:,
         ),
       )
@@ -329,19 +364,34 @@ pub fn handle_ws(
 
       logging.log(
         logging.Info,
-        "monoid connector online: " <> station_name <> " (" <> conn_id <> ")",
+        "monoid connector online: "
+          <> station_name
+          <> " (ws="
+          <> workspace_id
+          <> ", "
+          <> conn_id
+          <> ")",
       )
       events.publish(
         events,
         Event(
           kind: "monoid.connected",
+          workspace_id:,
           loop_id: "",
           payload: station_info_to_json(info),
           at_ms: now,
         ),
       )
       #(
-        WsState(conn_id:, station_name:, hub:, events:, self:, last_rx_ms: now),
+        WsState(
+          conn_id:,
+          workspace_id:,
+          station_name:,
+          hub:,
+          events:,
+          self:,
+          last_rx_ms: now,
+        ),
         Some(selector),
       )
     },
@@ -351,7 +401,9 @@ pub fn handle_ws(
         logging.Info,
         "monoid connector offline: "
           <> st.station_name
-          <> " ("
+          <> " (ws="
+          <> st.workspace_id
+          <> ", "
           <> st.conn_id
           <> ")",
       )
@@ -359,14 +411,19 @@ pub fn handle_ws(
         st.events,
         Event(
           kind: "monoid.disconnected",
+          workspace_id: st.workspace_id,
           loop_id: "",
-          payload: json.object([#("name", json.string(st.station_name))]),
+          payload: json.object([
+            #("workspace_id", json.string(st.workspace_id)),
+            #("name", json.string(st.station_name)),
+          ]),
           at_ms: now_ms(),
         ),
       )
     },
     handler: fn(st: WsState, msg, conn) {
       case msg {
+        mist.Custom(CloseNow) -> mist.stop()
         mist.Custom(SendText(frame)) ->
           case mist.send_text_frame(conn, frame) {
             Ok(_) -> mist.continue(st)
@@ -450,8 +507,10 @@ fn handle_ws_text(
         st.events,
         Event(
           kind: "monoid.updated",
+          workspace_id: st.workspace_id,
           loop_id: "",
           payload: json.object([
+            #("workspace_id", json.string(st.workspace_id)),
             #("name", json.string(st.station_name)),
             #("models", json.array(models, json.string)),
           ]),
@@ -524,6 +583,7 @@ fn handle_station_request(
                 st.events,
                 Event(
                   kind: "monoid.post",
+                  workspace_id: st.workspace_id,
                   loop_id:,
                   payload: json.object([
                     #("task", json.string(task_id)),
@@ -601,8 +661,6 @@ fn parse_task_models(raw: String) -> List(String) {
   }
 }
 
-/// Monoid `surface.ts` sends `task.hello` entries as `{ task, fetched }`.
-/// We also accept `given` and `answered` for forward/backward compatibility.
 fn parse_hello_tasks(raw: String) -> List(#(String, Int)) {
   let item_dec = {
     use task <- decode.field("task", decode.string)
@@ -640,6 +698,7 @@ fn record_post(
 
 fn call_station_rpc(
   hub: ConnectorHub,
+  workspace_id: String,
   preferred_station: Option(String),
   task_id: Option(String),
   method: String,
@@ -649,7 +708,15 @@ fn call_station_rpc(
   let reply = process.new_subject()
   process.send(
     hub.subject,
-    CallStation(rpc_id:, preferred_station:, task_id:, method:, params:, reply:),
+    CallStation(
+      rpc_id:,
+      workspace_id:,
+      preferred_station:,
+      task_id:,
+      method:,
+      params:,
+      reply:,
+    ),
   )
   case process.receive(reply, rpc_timeout_ms) {
     Ok(res) -> res
@@ -660,7 +727,7 @@ fn call_station_rpc(
   }
 }
 
-/// Build a MonoidClient backed by live outbound station WebSockets (`/v1/connect`).
+/// Build a MonoidClient backed by workspace-isolated outbound station WebSockets.
 pub fn monoid_client(
   hub: ConnectorHub,
   public_url: Option(String),
@@ -693,6 +760,7 @@ pub fn monoid_client(
       }
       use #(station_name, _invite_raw) <- result.try(call_station_rpc(
         hub,
+        loop.workspace_id,
         loop.monoid.station,
         Some(task_id),
         "task.invite",
@@ -703,22 +771,33 @@ pub fn monoid_client(
       let put_params = build_task_put_params(task_id, seq, full_prompt)
       use #(_st, put_raw) <- result.try(call_station_rpc(
         hub,
+        loop.workspace_id,
         Some(station_name),
         Some(task_id),
         "task.put",
         put_params,
       ))
       use _ <- result.try(check_put_accepted(task_id, put_raw))
-      Ok("monoid://connector/" <> station_name <> "/" <> task_id)
+      Ok(
+        "monoid://connector/"
+        <> loop.workspace_id
+        <> "/"
+        <> station_name
+        <> "/"
+        <> task_id,
+      )
     },
     send_turn: fn(chat_ref: String, prompt: String) {
-      let #(preferred_station, task_id) = parse_connector_ref(chat_ref)
+      use #(ws_id, station_name, task_id) <- result.try(parse_connector_ref(
+        chat_ref,
+      ))
       use seq <- result.try(next_task_seq(hub, task_id))
       let full_prompt = enrich_prompt(prompt, public_url)
       let put_params = build_task_put_params(task_id, seq, full_prompt)
       use #(_station, raw) <- result.try(call_station_rpc(
         hub,
-        preferred_station,
+        ws_id,
+        Some(station_name),
         Some(task_id),
         "task.put",
         put_params,
@@ -726,10 +805,13 @@ pub fn monoid_client(
       check_put_accepted(task_id, raw)
     },
     archive_chat: fn(chat_ref: String) {
-      let #(preferred_station, task_id) = parse_connector_ref(chat_ref)
+      use #(ws_id, station_name, task_id) <- result.try(parse_connector_ref(
+        chat_ref,
+      ))
       use _ <- result.try(call_station_rpc(
         hub,
-        preferred_station,
+        ws_id,
+        Some(station_name),
         Some(task_id),
         "task.leave",
         json.object([#("task", json.string(task_id))]),
@@ -797,17 +879,22 @@ fn enrich_prompt(prompt: String, public_url: Option(String)) -> String {
   }
 }
 
-pub fn parse_connector_ref(chat_ref: String) -> #(Option(String), String) {
+/// Strictly parse canonical `monoid://connector/<workspace_id>/<station>/<task_id>`.
+pub fn parse_connector_ref(
+  chat_ref: String,
+) -> Result(#(String, String, String), String) {
   case string.starts_with(chat_ref, "monoid://connector/") {
-    False -> #(None, chat_ref)
+    False -> Error("invalid connector chat reference: " <> chat_ref)
     True -> {
       let rest = string.drop_start(chat_ref, 19)
       case string.split_once(rest, "/") {
-        Ok(#(station, task_id)) if station != "" && task_id != "" -> #(
-          Some(station),
-          task_id,
-        )
-        _ -> #(None, rest)
+        Ok(#(ws_id, after_ws)) if ws_id != "" ->
+          case string.split_once(after_ws, "/") {
+            Ok(#(station, task_id)) if station != "" && task_id != "" ->
+              Ok(#(ws_id, station, task_id))
+            _ -> Error("invalid connector chat reference: " <> chat_ref)
+          }
+        _ -> Error("invalid connector chat reference: " <> chat_ref)
       }
     }
   }
@@ -830,9 +917,16 @@ fn append_opt_str(
 
 fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg {
-    Register(info, pid, send, done) -> {
+    Register(info, token_id, pid, send, close, done) -> {
       let entry =
-        StationEntry(info:, pid:, monitor: process.monitor(pid), send:)
+        StationEntry(
+          info:,
+          token_id:,
+          pid:,
+          monitor: process.monitor(pid),
+          send:,
+          close:,
+        )
       process.send(done, Nil)
       actor.continue(
         State(
@@ -842,6 +936,28 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
       )
     }
     Unregister(conn_id) -> actor.continue(remove_station(state, conn_id))
+    DisconnectToken(target_token_id) -> {
+      let matching =
+        dict.values(state.stations)
+        |> list.filter(fn(e) { e.token_id == Some(target_token_id) })
+      list.each(matching, fn(e) { e.close() })
+      let next_state =
+        list.fold(matching, state, fn(acc, e) {
+          remove_station(acc, e.info.conn_id)
+        })
+      actor.continue(next_state)
+    }
+    DisconnectWorkspace(target_ws_id) -> {
+      let matching =
+        dict.values(state.stations)
+        |> list.filter(fn(e) { e.info.workspace_id == target_ws_id })
+      list.each(matching, fn(e) { e.close() })
+      let next_state =
+        list.fold(matching, state, fn(acc, e) {
+          remove_station(acc, e.info.conn_id)
+        })
+      actor.continue(next_state)
+    }
     Gone(process.ProcessDown(pid:, ..)) -> {
       let matching =
         dict.values(state.stations)
@@ -895,27 +1011,47 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
           )
         }
       }
-    SyncTaskSeqs(conn_id, pairs) -> {
-      let filtered =
-        list.filter(pairs, fn(p) { string.starts_with(p.0, "open-loop-") })
-      let next_seqs =
-        list.fold(filtered, state.task_seqs, fn(acc, pair) {
-          let #(task_id, seq) = pair
-          let cur = dict.get(acc, task_id) |> result.unwrap(0)
-          dict.insert(acc, task_id, int.max(cur, seq))
-        })
-      let next_routes =
-        list.fold(filtered, state.task_routes, fn(acc, pair) {
-          dict.insert(acc, pair.0, conn_id)
-        })
-      case next_seqs == state.task_seqs {
-        True -> Nil
-        False -> persist_seqs(state.data_dir, next_seqs)
+    SyncTaskSeqs(conn_id, pairs) ->
+      case dict.get(state.stations, conn_id) {
+        Error(_) -> actor.continue(state)
+        Ok(entry) -> {
+          let ws_id = entry.info.workspace_id
+          let filtered =
+            list.filter(pairs, fn(p) {
+              string.starts_with(p.0, "open-loop-")
+              && case dict.get(state.task_workspaces, p.0) {
+                Ok(owner_ws) -> owner_ws == ws_id
+                Error(_) -> True
+              }
+            })
+          let next_seqs =
+            list.fold(filtered, state.task_seqs, fn(acc, pair) {
+              let #(task_id, seq) = pair
+              let cur = dict.get(acc, task_id) |> result.unwrap(0)
+              dict.insert(acc, task_id, int.max(cur, seq))
+            })
+          let next_routes =
+            list.fold(filtered, state.task_routes, fn(acc, pair) {
+              dict.insert(acc, pair.0, conn_id)
+            })
+          let next_ws =
+            list.fold(filtered, state.task_workspaces, fn(acc, pair) {
+              dict.insert(acc, pair.0, ws_id)
+            })
+          case next_seqs == state.task_seqs {
+            True -> Nil
+            False -> persist_seqs(state.data_dir, next_seqs)
+          }
+          actor.continue(
+            State(
+              ..state,
+              task_seqs: next_seqs,
+              task_routes: next_routes,
+              task_workspaces: next_ws,
+            ),
+          )
+        }
       }
-      actor.continue(
-        State(..state, task_seqs: next_seqs, task_routes: next_routes),
-      )
-    }
     NextTaskSeq(task_id, reply) -> {
       let next = { dict.get(state.task_seqs, task_id) |> result.unwrap(0) } + 1
       let next_seqs = dict.insert(state.task_seqs, task_id, next)
@@ -923,61 +1059,96 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
       process.send(reply, next)
       actor.continue(State(..state, task_seqs: next_seqs))
     }
-    RecordPost(conn_id, task_id, post_key, reply) -> {
-      let owner_ok = case dict.get(state.task_routes, task_id) {
-        Ok(owner_cid) ->
-          owner_cid == conn_id || !dict.has_key(state.stations, owner_cid)
-        Error(_) -> True
-      }
-      case owner_ok {
-        False -> {
-          process.send(reply, Error("task is owned by another station"))
+    RecordPost(conn_id, task_id, post_key, reply) ->
+      case dict.get(state.stations, conn_id) {
+        Error(_) -> {
+          process.send(reply, Error("station is not registered"))
           actor.continue(state)
         }
-        True ->
-          case post_key != "", dict.get(state.post_keys, task_id) {
-            True, Ok(#(last_key, last_seq)) if last_key == post_key -> {
-              process.send(reply, Ok(last_seq))
+        Ok(entry) -> {
+          let ws_id = entry.info.workspace_id
+          let ws_ok = case dict.get(state.task_workspaces, task_id) {
+            Ok(owner_ws) -> owner_ws == ws_id
+            Error(_) -> True
+          }
+          let owner_ok = case dict.get(state.task_routes, task_id) {
+            Ok(owner_cid) ->
+              owner_cid == conn_id || !dict.has_key(state.stations, owner_cid)
+            Error(_) -> True
+          }
+          case ws_ok, owner_ok {
+            False, _ -> {
+              process.send(reply, Error("task belongs to another workspace"))
               actor.continue(state)
             }
-            _, _ -> {
-              let next =
-                { dict.get(state.task_seqs, task_id) |> result.unwrap(0) } + 1
-              let next_seqs = dict.insert(state.task_seqs, task_id, next)
-              let next_keys = case post_key {
-                "" -> state.post_keys
-                k -> dict.insert(state.post_keys, task_id, #(k, next))
-              }
-              let next_routes = dict.insert(state.task_routes, task_id, conn_id)
-              persist_seqs(state.data_dir, next_seqs)
-              process.send(reply, Ok(next))
-              actor.continue(
-                State(
-                  ..state,
-                  task_seqs: next_seqs,
-                  task_routes: next_routes,
-                  post_keys: next_keys,
-                ),
-              )
+            True, False -> {
+              process.send(reply, Error("task is owned by another station"))
+              actor.continue(state)
             }
+            True, True ->
+              case post_key != "", dict.get(state.post_keys, task_id) {
+                True, Ok(#(last_key, last_seq)) if last_key == post_key -> {
+                  process.send(reply, Ok(last_seq))
+                  actor.continue(state)
+                }
+                _, _ -> {
+                  let cur =
+                    dict.get(state.task_seqs, task_id) |> result.unwrap(0)
+                  let next = cur + 1
+                  let next_seqs = dict.insert(state.task_seqs, task_id, next)
+                  let next_keys = case post_key {
+                    "" -> state.post_keys
+                    k -> dict.insert(state.post_keys, task_id, #(k, next))
+                  }
+                  let next_routes =
+                    dict.insert(state.task_routes, task_id, conn_id)
+                  let next_ws =
+                    dict.insert(state.task_workspaces, task_id, ws_id)
+                  persist_seqs(state.data_dir, next_seqs)
+                  process.send(reply, Ok(next))
+                  actor.continue(
+                    State(
+                      ..state,
+                      task_seqs: next_seqs,
+                      task_routes: next_routes,
+                      task_workspaces: next_ws,
+                      post_keys: next_keys,
+                    ),
+                  )
+                }
+              }
           }
+        }
       }
-    }
-    ListStations(reply) -> {
+    ListStations(ws_filter, reply) -> {
       let items =
         dict.values(state.stations)
+        |> list.filter(fn(e) {
+          case ws_filter {
+            None -> True
+            Some(ws_id) -> e.info.workspace_id == ws_id
+          }
+        })
         |> list.map(fn(e) { e.info })
         |> list.sort(fn(a, b) { string.compare(a.name, b.name) })
       process.send(reply, items)
       actor.continue(state)
     }
-    CallStation(rpc_id, preferred_station, task_id, method, params, reply) -> {
-      case pick_station(state, preferred_station, task_id) {
+    CallStation(
+      rpc_id,
+      workspace_id,
+      preferred_station,
+      task_id,
+      method,
+      params,
+      reply,
+    ) ->
+      case pick_station(state, workspace_id, preferred_station, task_id) {
         None -> {
           process.send(
             reply,
             Error(
-              "no Monoid station connected (connect a station to /v1/connect)",
+              "no Monoid station connected for workspace " <> workspace_id,
             ),
           )
           actor.continue(state)
@@ -997,6 +1168,10 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
             Some(tid) -> dict.insert(state.task_routes, tid, entry.info.conn_id)
             None -> state.task_routes
           }
+          let next_ws = case task_id {
+            Some(tid) -> dict.insert(state.task_workspaces, tid, workspace_id)
+            None -> state.task_workspaces
+          }
           let pending_item =
             PendingRpc(
               conn_id: entry.info.conn_id,
@@ -1008,11 +1183,11 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
               ..state,
               pending: dict.insert(state.pending, rpc_id, pending_item),
               task_routes: next_routes,
+              task_workspaces: next_ws,
             ),
           )
         }
       }
-    }
     ResolveRpc(conn_id, rpc_id, outcome) ->
       case dict.get(state.pending, rpc_id) {
         Ok(pending_item) if pending_item.conn_id == conn_id -> {
@@ -1057,10 +1232,13 @@ fn remove_station(state: State, conn_id: String) -> State {
 
 fn pick_station(
   state: State,
+  workspace_id: String,
   preferred_station: Option(String),
   task_id: Option(String),
 ) -> Option(StationEntry) {
-  let entries = dict.values(state.stations)
+  let entries =
+    dict.values(state.stations)
+    |> list.filter(fn(e) { e.info.workspace_id == workspace_id })
   let by_name = case preferred_station {
     Some(want) -> {
       let lc = string.lowercase(string.trim(want))
@@ -1077,7 +1255,12 @@ fn pick_station(
   let by_route = case task_id {
     Some(tid) ->
       dict.get(state.task_routes, tid)
-      |> result.try(fn(cid) { dict.get(state.stations, cid) })
+      |> result.try(fn(cid) {
+        case dict.get(state.stations, cid) {
+          Ok(e) if e.info.workspace_id == workspace_id -> Ok(e)
+          _ -> Error(Nil)
+        }
+      })
       |> option.from_result
     None -> None
   }

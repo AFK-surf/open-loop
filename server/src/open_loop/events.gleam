@@ -12,7 +12,13 @@ import gleam/otp/supervision
 import mist
 
 pub type Event {
-  Event(kind: String, loop_id: String, payload: Json, at_ms: Int)
+  Event(
+    kind: String,
+    workspace_id: String,
+    loop_id: String,
+    payload: Json,
+    at_ms: Int,
+  )
 }
 
 pub type Delivery {
@@ -25,12 +31,22 @@ pub opaque type Hub {
 
 pub opaque type Message {
   Publish(event: Event)
-  Subscribe(pid: Pid, send: fn(Delivery) -> Nil, done: Subject(Nil))
+  Subscribe(
+    pid: Pid,
+    allow_workspace: fn(String) -> Bool,
+    send: fn(Delivery) -> Nil,
+    done: Subject(Nil),
+  )
   Gone(process.Down)
 }
 
 type Subscriber {
-  Subscriber(pid: Pid, send: fn(Delivery) -> Nil, monitor: process.Monitor)
+  Subscriber(
+    pid: Pid,
+    allow_workspace: fn(String) -> Bool,
+    send: fn(Delivery) -> Nil,
+    monitor: process.Monitor,
+  )
 }
 
 type State {
@@ -81,9 +97,14 @@ pub fn publish(hub: Hub, event: Event) -> Nil {
   process.send(hub.subject, Publish(event))
 }
 
-pub fn subscribe(hub: Hub, pid: Pid, send: fn(Delivery) -> Nil) -> Nil {
+pub fn subscribe(
+  hub: Hub,
+  pid: Pid,
+  allow_workspace: fn(String) -> Bool,
+  send: fn(Delivery) -> Nil,
+) -> Nil {
   let done = process.new_subject()
-  process.send(hub.subject, Subscribe(pid:, send:, done:))
+  process.send(hub.subject, Subscribe(pid:, allow_workspace:, send:, done:))
   let _ = process.receive(done, 5000)
   Nil
 }
@@ -94,11 +115,17 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       let seq = state.seq + 1
       let delivery =
         Delivery(id: state.epoch <> "-" <> int.to_string(seq), event:)
-      list.each(state.subscribers, fn(s) { s.send(delivery) })
+      list.each(state.subscribers, fn(s) {
+        case s.allow_workspace(event.workspace_id) {
+          True -> s.send(delivery)
+          False -> Nil
+        }
+      })
       actor.continue(State(..state, seq:))
     }
-    Subscribe(pid, send, done) -> {
-      let sub = Subscriber(pid:, send:, monitor: process.monitor(pid))
+    Subscribe(pid, allow_workspace, send, done) -> {
+      let sub =
+        Subscriber(pid:, allow_workspace:, send:, monitor: process.monitor(pid))
       process.send(done, Nil)
       actor.continue(State(..state, subscribers: [sub, ..state.subscribers]))
     }
@@ -116,6 +143,7 @@ pub fn frame(delivery: Delivery) -> String {
   let data =
     json.object([
       #("kind", json.string(delivery.event.kind)),
+      #("workspace_id", json.string(delivery.event.workspace_id)),
       #("loop_id", json.string(delivery.event.loop_id)),
       #("at_ms", json.int(delivery.event.at_ms)),
       #("payload", delivery.event.payload),
@@ -142,6 +170,7 @@ pub fn stream(
   req: Request(mist.Connection),
   hub: Hub,
   keepalive_ms: Int,
+  allow_workspace: fn(String) -> Bool,
 ) -> Response(mist.ResponseData) {
   let headers =
     response.new(200)
@@ -152,7 +181,9 @@ pub fn stream(
     request: req,
     response: headers,
     init: fn(self) {
-      subscribe(hub, process.self(), fn(d) { process.send(self, Deliver(d)) })
+      subscribe(hub, process.self(), allow_workspace, fn(d) {
+        process.send(self, Deliver(d))
+      })
       process.send(self, Tick)
       SseState(self:, keepalive_ms:)
     },

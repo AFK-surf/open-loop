@@ -53,8 +53,7 @@ Then open <http://127.0.0.1:8080>.
 | `OPEN_LOOP_DATA_DIR` | `.open-loop/data` | Local atomic JSON storage directory. |
 | `OPEN_LOOP_MONOID_MCP_URL` | *(unset)* | Optional direct Monoid Streamable HTTP MCP URL (`chat_create`, `session_send`, `chat_archive`). Overrides outbound connector when set. |
 | `OPEN_LOOP_MONOID_TOKEN` | *(unset)* | Optional bearer token for authenticating to `OPEN_LOOP_MONOID_MCP_URL`. |
-| `OPEN_LOOP_MONOID_CONNECTOR` | `true` on non-loopback | Enable outbound Monoid station WebSocket connector (`GET /v1/connect`, native `comma <server> <token>` Tasks protocol). Defaults `false` on loopback local dev unless `OPEN_LOOP_CONNECTOR_TOKEN` is set. |
-| `OPEN_LOOP_CONNECTOR_TOKEN` | `OPEN_LOOP_TOKEN` | Bearer token required for Monoid stations connecting to `wss://<host>/v1/connect`. Falls back to `OPEN_LOOP_TOKEN` when unset. |
+| `OPEN_LOOP_MONOID_CONNECTOR` | `true` on non-loopback | Enable workspace-isolated outbound Monoid station WebSocket connector (`GET /v1/connect`, native `comma <server> <ol_conn_token>` Tasks protocol). Mint per-workspace `ol_conn_*` and `ol_mcp_*` tokens via `/api/v1/workspaces/{workspace_id}/tokens`. |
 | `OPEN_LOOP_GITHUB_TOKEN` | *(unset)* | GitHub token for PR status polling and autonomous squash merges (`PUT /repos/{owner}/{repo}/pulls/{n}/merge`). Runs in deterministic dry-run merge mode when unset. |
 | `OPEN_LOOP_GITHUB_API_BASE` | `https://api.github.com` | GitHub REST API v3 base URL (for GitHub Enterprise or mock testing). |
 | `OPEN_LOOP_ALLOW_NO_CI` | `false` | When `true`, allows GitHub auto-merge when a PR has zero check runs and zero commit statuses (by default, at least one green check/status is required). |

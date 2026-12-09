@@ -1,4 +1,5 @@
-//// CLI entry point and single-root OTP RestForOne supervision tree (`open-loop [serve | smoke | version]`).
+//// CLI entry point and single-root OTP RestForOne supervision tree
+//// (`open-loop [serve | smoke | version]`).
 
 import envoy
 import gleam/bit_array
@@ -24,6 +25,7 @@ import open_loop/smoke
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
+import open_loop/workspace
 import wisp
 
 pub fn main() -> Nil {
@@ -124,32 +126,22 @@ fn start_server() -> Nil {
     envoy.get("OPEN_LOOP_DATA_DIR") |> result.unwrap(".open-loop/data")
 
   let store_name = process.new_name("open_loop_store")
+  let ws_name = process.new_name("open_loop_workspaces")
   let hub_name = process.new_name("open_loop_events")
   let connector_name = process.new_name("open_loop_connector")
   let worker_sup_name = process.new_name("open_loop_workers")
   let reg_name = process.new_name("open_loop_registry")
 
   let st = store.from_name(store_name)
+  let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name(connector_name)
   let reg = registry.from_name(reg_name)
 
-  let connector_token = case opt_env("OPEN_LOOP_CONNECTOR_TOKEN") {
-    Some(tok) -> Some(tok)
-    None -> auth_token
-  }
   let connector_enabled = case opt_env("OPEN_LOOP_MONOID_CONNECTOR") {
     Some("false") | Some("0") | Some("FALSE") -> False
     Some("true") | Some("1") | Some("TRUE") -> True
-    _ -> option.is_some(opt_env("OPEN_LOOP_CONNECTOR_TOKEN")) || !is_loopback
-  }
-  case connector_enabled && option.is_none(connector_token) && !is_loopback {
-    True ->
-      logging.log(
-        logging.Warning,
-        "Monoid connector enabled without OPEN_LOOP_CONNECTOR_TOKEN or OPEN_LOOP_TOKEN; /v1/connect will reject all stations (fail-closed)",
-      )
-    False -> Nil
+    _ -> !is_loopback
   }
   let monoid_client = case opt_env("OPEN_LOOP_MONOID_MCP_URL") {
     Some(url) -> monoid.mcp_client(url, opt_env("OPEN_LOOP_MONOID_TOKEN"))
@@ -196,23 +188,23 @@ fn start_server() -> Nil {
       hub:,
       registry: reg,
       connector: conn_hub,
-      connector_token:,
+      workspaces: ws_store,
       version: version(),
       auth: auth_cfg,
       allowed_hosts:,
       monoid_mode: monoid_client.name,
+      actor: auth.LocalAdmin,
+      active_workspace: None,
     )
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
   // Single-root OTP RestForOne supervision tree:
-  //   store -> events -> connector -> registry -> worker_factory_supervisor -> mist
-  // Placing registry ahead of worker_factory_supervisor guarantees that even a
-  // standalone registry crash terminates all old workers before restarting registry,
-  // eliminating dual-writer races.
+  //   store -> workspaces -> events -> connector -> registry -> workers -> mist
   case
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(data_dir, store_name))
+    |> supervisor.add(workspace.supervised(data_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(data_dir, connector_name))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
