@@ -14,6 +14,7 @@ import gleam/string
 import logging
 import mist
 import open_loop/auth
+import open_loop/connector
 import open_loop/events
 import open_loop/http
 import open_loop/monoid
@@ -122,9 +123,33 @@ fn start_server() -> Nil {
   let data_dir =
     envoy.get("OPEN_LOOP_DATA_DIR") |> result.unwrap(".open-loop/data")
 
+  let store_name = process.new_name("open_loop_store")
+  let hub_name = process.new_name("open_loop_events")
+  let connector_name = process.new_name("open_loop_connector")
+  let worker_sup_name = process.new_name("open_loop_workers")
+  let reg_name = process.new_name("open_loop_registry")
+
+  let st = store.from_name(store_name)
+  let hub = events.from_name(hub_name)
+  let conn_hub = connector.from_name(connector_name)
+  let reg = registry.from_name(reg_name)
+
+  let connector_token = case opt_env("OPEN_LOOP_CONNECTOR_TOKEN") {
+    Some(tok) -> Some(tok)
+    None -> auth_token
+  }
+  let connector_enabled = case opt_env("OPEN_LOOP_MONOID_CONNECTOR") {
+    Some("false") | Some("0") | Some("FALSE") -> False
+    Some("true") | Some("1") | Some("TRUE") -> True
+    _ -> option.is_some(opt_env("OPEN_LOOP_CONNECTOR_TOKEN")) || !is_loopback
+  }
   let monoid_client = case opt_env("OPEN_LOOP_MONOID_MCP_URL") {
     Some(url) -> monoid.mcp_client(url, opt_env("OPEN_LOOP_MONOID_TOKEN"))
-    None -> monoid.local_client()
+    None ->
+      case connector_enabled {
+        True -> connector.monoid_client(conn_hub, auth_cfg.public_url)
+        False -> monoid.local_client()
+      }
   }
 
   let allow_no_ci = case opt_env("OPEN_LOOP_ALLOW_NO_CI") {
@@ -141,15 +166,6 @@ fn start_server() -> Nil {
       )
     None -> vcs.dry_run_vcs_provider()
   }
-
-  let store_name = process.new_name("open_loop_store")
-  let hub_name = process.new_name("open_loop_events")
-  let worker_sup_name = process.new_name("open_loop_workers")
-  let reg_name = process.new_name("open_loop_registry")
-
-  let st = store.from_name(store_name)
-  let hub = events.from_name(hub_name)
-  let reg = registry.from_name(reg_name)
 
   let deps =
     worker.RuntimeDeps(
@@ -171,6 +187,8 @@ fn start_server() -> Nil {
       store: st,
       hub:,
       registry: reg,
+      connector: conn_hub,
+      connector_token:,
       version: version(),
       auth: auth_cfg,
       allowed_hosts:,
@@ -180,7 +198,7 @@ fn start_server() -> Nil {
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
   // Single-root OTP RestForOne supervision tree:
-  //   store -> events -> registry -> worker_factory_supervisor -> mist
+  //   store -> events -> connector -> registry -> worker_factory_supervisor -> mist
   // Placing registry ahead of worker_factory_supervisor guarantees that even a
   // standalone registry crash terminates all old workers before restarting registry,
   // eliminating dual-writer races.
@@ -188,6 +206,7 @@ fn start_server() -> Nil {
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(data_dir, store_name))
     |> supervisor.add(events.supervised(hub_name))
+    |> supervisor.add(connector.supervised(connector_name))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))
     |> supervisor.add(

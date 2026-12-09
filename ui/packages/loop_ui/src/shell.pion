@@ -72,6 +72,7 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   })
 
   build_create_dialog(root, app)
+  build_monoid_dialog(root, app)
 }
 
 // ── Shared Action Predicates ──
@@ -420,7 +421,13 @@ fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
 
       HLine(col, app)
       <ui::Row in={col} pad_x={s8} pad_y={s4} gap={s8} align={.Middle} rigid>
-        <Words text=>{"Monoid · Auto-merge"} size={t_sm} ink=>{pal(app).text_tertiary} />
+        <DsButton
+          app={app}
+          label=>{app.monoid_footer_label()}
+          size={.Xs}
+          tone={.Ghost}
+          on_press=>{app.open_monoid()}
+        />
         <ui::Spacer />
         <Words text=>{app.status_line.get()} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
       </ui::Row>
@@ -1687,6 +1694,71 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
               let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             }}
           />
+        }}
+      />
+    }}
+  />
+}
+
+fn build_monoid_dialog(root : view::View, app : App) -> Unit {
+  <lg::Sheet
+    in={root}
+    open_by=>{app.monoid_open.get()}
+    on_close=>{app.close_monoid()}
+    title="Monoid Station Connector"
+    subtitle="1 Loop = 1 persistent Monoid Agent Chat over outbound WebSocket"
+    footer={fn(ft : view::View) -> Unit {
+      <ui::Row in={ft} gap={s8} align={.Middle} rigid>
+        <ui::Spacer />
+        <DsButton app={app} label=>{"Done"} size={.Sm} tone={.Primary} on_press=>{app.close_monoid()} />
+      </ui::Row>
+    }}
+    children={fn(body : view::View) -> Unit {
+      <ui::Col
+        in={body}
+        pad={s16}
+        gap={s12}
+        children={fn(d : view::View) -> Unit {
+          let _ = d.box(fn(stat_slot : view::View) -> Unit {
+            stat_slot.pick(
+              fn() {
+                "\{app.monoid_mode.get()}|"
+                + (if app.monoid_connected.get() { "1" } else { "0" })
+                + "|\{app.monoid_station.get()}|\{app.monoid_station_count.get()}|\{app.monoid_public_url.get()}"
+              },
+              fn(sv : view::View, _key : String) -> Unit {
+                let mode = app.monoid_mode.untracked()
+                let connected = app.monoid_connected.untracked()
+                let station = app.monoid_station.untracked()
+                let count = app.monoid_station_count.untracked()
+                let url = app.monoid_public_url.untracked()
+                let status_val = if connected {
+                  "\{station} (\{count} online)"
+                } else {
+                  "No station connected"
+                }
+                let target = if url != "" { url } else { "https://your-open-loop-host" }
+                <ui::Col
+                  in={sv}
+                  gap={s12}
+                  children={fn(inner : view::View) -> Unit {
+                    DsPropRow(inner, app, "Mode", mode)
+                    DsPropRow(inner, app, "Stations", status_val, positive=connected)
+                    HLine(inner, app)
+                    <Words
+                      in={inner}
+                      text=>{"Add this line in Monoid Settings -> Connects -> Comma:"}
+                      size={t_sm}
+                      ink=>{pal(app).text_secondary}
+                      wrap
+                    />
+                    DsCodeChip(inner, app, "comma \{target} <OPEN_LOOP_CONNECTOR_TOKEN>")
+                  }}
+                />
+              },
+              at_once=true,
+            )
+          })
         }}
       />
     }}

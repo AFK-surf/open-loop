@@ -13,6 +13,7 @@ import gleam/string
 import gleeunit
 import mist
 import open_loop/auth
+import open_loop/connector
 import open_loop/events
 import open_loop/http
 import open_loop/model.{
@@ -73,10 +74,12 @@ fn start_test_ctx_full(
   let tmp_dir = "/tmp/open_loop_test_" <> random_hex(6)
   let store_name = process.new_name("ol_test_store_" <> random_hex(4))
   let hub_name = process.new_name("ol_test_hub_" <> random_hex(4))
+  let conn_name = process.new_name("ol_test_conn_" <> random_hex(4))
   let sup_name = process.new_name("ol_test_sup_" <> random_hex(4))
   let reg_name = process.new_name("ol_test_reg_" <> random_hex(4))
   let st = store.from_name(store_name)
   let hub = events.from_name(hub_name)
+  let conn_hub = connector.from_name(conn_name)
   let reg = registry.from_name(reg_name)
   let deps =
     worker.RuntimeDeps(
@@ -89,6 +92,7 @@ fn start_test_ctx_full(
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(events.supervised(hub_name))
+    |> supervisor.add(connector.supervised(conn_name))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -97,6 +101,8 @@ fn start_test_ctx_full(
       store: st,
       hub:,
       registry: reg,
+      connector: conn_hub,
+      connector_token: auth_token,
       version: "0.2.0-test",
       auth: auth.token_only(auth_token),
       allowed_hosts:,
@@ -1747,6 +1753,163 @@ pub fn auth_session_cookie_and_github_oauth_test() {
   let _ = remove_dir_erl(data_dir)
 }
 
+pub fn monoid_connector_websocket_and_rpc_test() {
+  let assert Ok(started_conn) = connector.start()
+  let conn_hub = started_conn.data
+  let client =
+    connector.monoid_client(conn_hub, Some("https://loop.example.com"))
+  let #(base_ctx, data_dir) =
+    start_test_ctx_full(
+      Some("conn-secret-123"),
+      [],
+      client,
+      vcs.dry_run_vcs_provider(),
+    )
+  let ctx =
+    ops.Context(
+      ..base_ctx,
+      connector: conn_hub,
+      connector_token: Some("conn-secret-123"),
+      monoid_mode: "monoid_connector",
+    )
+
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(http.serve(_, ctx, "test-secret-key-base-0123456789abcdef"))
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+
+  // 1. Missing/invalid Bearer token rejected before WebSocket upgrade
+  let assert Error(denied_hdr) =
+    ws_connect_erl(port, "/v1/connect?name=office-mac", "Bearer wrong")
+  assert string.contains(denied_hdr, "401")
+
+  // 2. Valid Bearer token upgrades and immediately sends `connected` frame
+  let assert Ok(sock) =
+    ws_connect_erl(
+      port,
+      "/v1/connect?name=office-mac&stillfail_workspace=ws_demo&os=darwin&arch=arm64",
+      "Bearer conn-secret-123",
+    )
+  let assert Ok(connected_raw) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(connected_raw, "\"type\":\"connected\"")
+  assert string.contains(connected_raw, "\"tenant_name\":\"Open Loop\"")
+
+  // 3. Station sends metadata + task.hello; server updates /api/v1/monoid and replies {}
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"type\":\"metadata\",\"capabilities\":{\"tasks\":2,\"task_models\":{\"claude\":[\"opus\"]},\"stillfail_workspace\":{\"name\":\"Office\"}},\"system_info\":{\"os\":\"darwin\",\"arch\":\"arm64\",\"hostname\":\"office-mac\"}}",
+    )
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\"h1\",\"type\":\"request\",\"method\":\"task.hello\",\"params\":{\"tasks\":[]}}",
+    )
+  let assert Ok(hello_resp) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(hello_resp, "\"id\":\"h1\"")
+  assert string.contains(hello_resp, "\"type\":\"response\"")
+
+  let monoid_resp =
+    http_req(ctx, ghttp.Get, "/api/v1/monoid", "", [
+      #("authorization", "Bearer conn-secret-123"),
+    ])
+  assert monoid_resp.status == 200
+  let monoid_body = simulate.read_body(monoid_resp)
+  assert string.contains(monoid_body, "\"connected\":true")
+  assert string.contains(monoid_body, "\"station_count\":1")
+  assert string.contains(monoid_body, "office-mac")
+  assert string.contains(monoid_body, "claude/opus")
+
+  // 4. ensure_chat sends task.invite then task.put (seq 1)
+  let res_sub = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(res_sub, client.ensure_chat(sample_loop(), "measure metric"))
+    })
+  let assert Ok(invite_raw) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(invite_raw, "\"method\":\"task.invite\"")
+  assert string.contains(invite_raw, "\"open-loop-loop_test_1\"")
+  let assert Ok(invite_id) =
+    json.parse(invite_raw, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\""
+        <> invite_id
+        <> "\",\"type\":\"response\",\"result\":{\"session\":\"sess_1\",\"thread\":\"TASK/1\"}}",
+    )
+
+  let assert Ok(put1_raw) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(put1_raw, "\"method\":\"task.put\"")
+  assert string.contains(put1_raw, "\"seq\":1")
+  assert string.contains(put1_raw, "https://loop.example.com/mcp")
+  let assert Ok(put1_id) =
+    json.parse(put1_raw, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\""
+        <> put1_id
+        <> "\",\"type\":\"response\",\"result\":{\"through\":1}}",
+    )
+  let assert Ok(Ok(chat_ref)) = process.receive(res_sub, 3000)
+  assert chat_ref == "monoid://connector/office-mac/open-loop-loop_test_1"
+
+  // 5. Station sends task.post -> server replies with monotonic seq 2
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\"p1\",\"type\":\"request\",\"method\":\"task.post\",\"params\":{\"task\":\"open-loop-loop_test_1\",\"session\":\"sess_1\",\"text\":\"Measured 340 bps\",\"key\":\"k1\",\"declared\":null}}",
+    )
+  let assert Ok(post_resp) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(post_resp, "\"id\":\"p1\"")
+  assert string.contains(post_resp, "\"seq\":2")
+
+  // 6. send_turn sends task.put with monotonic seq 3, archive_chat sends task.leave
+  let turn_sub = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(turn_sub, client.send_turn(chat_ref, "plan fix"))
+    })
+  let assert Ok(put2_raw) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(put2_raw, "\"seq\":3")
+  let assert Ok(put2_id) =
+    json.parse(put2_raw, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\""
+        <> put2_id
+        <> "\",\"type\":\"response\",\"result\":{\"through\":3}}",
+    )
+  assert process.receive(turn_sub, 3000) == Ok(Ok(Nil))
+
+  let arch_sub = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(arch_sub, client.archive_chat(chat_ref))
+    })
+  let assert Ok(leave_raw) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(leave_raw, "\"method\":\"task.leave\"")
+  let assert Ok(leave_id) =
+    json.parse(leave_raw, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\"" <> leave_id <> "\",\"type\":\"response\",\"result\":{}}",
+    )
+  assert process.receive(arch_sub, 3000) == Ok(Ok(Nil))
+
+  // 7. Disconnecting cleans up station registry automatically
+  ws_close_erl(sock)
+  process.sleep(100)
+  assert connector.list_stations(conn_hub) == []
+
+  let _ = remove_dir_erl(data_dir)
+}
+
 fn wait_for_event_prefix(
   sub: process.Subject(String),
   prefix: String,
@@ -1801,3 +1964,21 @@ fn bit_array_to_string(bits: BitArray) -> Result(String, Nil)
 
 @external(erlang, "open_loop_test_ffi", "free_port")
 fn free_port_erl() -> Result(Int, Nil)
+
+pub type WsSock
+
+@external(erlang, "open_loop_test_ffi", "ws_connect")
+fn ws_connect_erl(
+  port: Int,
+  path: String,
+  auth_header: String,
+) -> Result(WsSock, String)
+
+@external(erlang, "open_loop_test_ffi", "ws_send_text")
+fn ws_send_text_erl(sock: WsSock, payload: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_test_ffi", "ws_recv_text")
+fn ws_recv_text_erl(sock: WsSock, timeout_ms: Int) -> Result(String, String)
+
+@external(erlang, "open_loop_test_ffi", "ws_close")
+fn ws_close_erl(sock: WsSock) -> Nil

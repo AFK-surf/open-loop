@@ -14,6 +14,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import open_loop/auth.{type AuthConfig}
+import open_loop/connector.{type ConnectorHub}
 import open_loop/events.{type Hub, Event}
 import open_loop/model.{Loop, Observing}
 import open_loop/registry.{type Registry}
@@ -28,6 +29,8 @@ pub type Context {
     store: Store,
     hub: Hub,
     registry: Registry,
+    connector: ConnectorHub,
+    connector_token: Option(String),
     version: String,
     auth: AuthConfig,
     allowed_hosts: List(String),
@@ -99,6 +102,16 @@ pub fn all() -> List(Op) {
       summary: "Return server status, version, and Monoid integration mode",
       params: [],
       run: run_health,
+    ),
+    Op(
+      id: "monoid.status",
+      mcp_name: "monoid_status",
+      method: Get,
+      path: "/api/v1/monoid",
+      success_status: 200,
+      summary: "Return connected Monoid stations, models, and outbound connector status",
+      params: [],
+      run: run_monoid_status,
     ),
     Op(
       id: "template.list",
@@ -542,6 +555,7 @@ fn run_health(
   ctx: Context,
   _args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
+  let stations = connector.list_stations(ctx.connector)
   Ok(OpResult(
     status: 200,
     body: json.object([
@@ -549,7 +563,37 @@ fn run_health(
       #("service", json.string("open-loop")),
       #("version", json.string(ctx.version)),
       #("monoid_mode", json.string(ctx.monoid_mode)),
+      #("monoid_connected", json.bool(stations != [])),
+      #("monoid_station_count", json.int(list.length(stations))),
       #("auto_merge_default", json.bool(True)),
+    ]),
+  ))
+}
+
+fn run_monoid_status(
+  ctx: Context,
+  _args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  let stations = connector.list_stations(ctx.connector)
+  let connect_url = case ctx.auth.public_url {
+    Some(url) -> {
+      let clean = case string.ends_with(url, "/") {
+        True -> string.drop_end(url, 1)
+        False -> url
+      }
+      json.string(clean)
+    }
+    None -> json.null()
+  }
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("mode", json.string(ctx.monoid_mode)),
+      #("connected", json.bool(stations != [])),
+      #("station_count", json.int(list.length(stations))),
+      #("stations", json.array(stations, connector.station_info_to_json)),
+      #("public_url", connect_url),
+      #("connect_path", json.string("/v1/connect")),
     ]),
   ))
 }

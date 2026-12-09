@@ -18,6 +18,7 @@ import gleam/result
 import gleam/string
 import mist
 import open_loop/auth
+import open_loop/connector
 import open_loop/events
 import open_loop/ops.{type Context, McpAccepted, McpJson}
 import wisp
@@ -30,6 +31,20 @@ pub fn serve(
 ) -> Response(mist.ResponseData) {
   let segments = request.path_segments(req)
   case req.method, segments {
+    Get, ["v1", "connect"] ->
+      case
+        check_host(req, ctx),
+        connector.verify_connector_auth(req, ctx.connector_token)
+      {
+        Error(resp), _ ->
+          mist_json_error(
+            resp.status,
+            "forbidden",
+            "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
+          )
+        Ok(_), Error(msg) -> mist_json_error(401, "unauthorized", msg)
+        Ok(_), Ok(_) -> connector.handle_ws(req, ctx.connector, ctx.hub)
+      }
     Get, ["api", "v1", "events"] ->
       case check_host(req, ctx), check_auth(req, ctx) {
         Error(resp), _ ->
