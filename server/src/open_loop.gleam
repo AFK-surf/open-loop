@@ -139,6 +139,14 @@ fn start_server() -> Nil {
   let conn_hub = connector.from_name(connector_name)
   let reg = registry.from_name(reg_name)
 
+  let allow_no_ci = case opt_env("OPEN_LOOP_ALLOW_NO_CI") {
+    Some("true") | Some("1") | Some("TRUE") -> True
+    _ -> False
+  }
+  let allow_dry_run = case opt_env("OPEN_LOOP_ALLOW_DRY_RUN") {
+    Some("true") | Some("1") | Some("TRUE") -> True
+    _ -> False
+  }
   let connector_enabled = case opt_env("OPEN_LOOP_MONOID_CONNECTOR") {
     Some("false") | Some("0") | Some("FALSE") -> False
     Some("true") | Some("1") | Some("TRUE") -> True
@@ -154,17 +162,15 @@ fn start_server() -> Nil {
             auth_cfg.public_url,
             opt_env("OPEN_LOOP_MONOID_APP_URL"),
           )
-        False -> monoid.local_client()
+        False ->
+          case is_loopback || allow_dry_run {
+            True -> monoid.local_client()
+            False ->
+              fail(
+                "refusing to run local stub Monoid client on non-loopback bind; enable OPEN_LOOP_MONOID_CONNECTOR, set OPEN_LOOP_MONOID_MCP_URL, or explicitly set OPEN_LOOP_ALLOW_DRY_RUN=true",
+              )
+          }
       }
-  }
-
-  let allow_no_ci = case opt_env("OPEN_LOOP_ALLOW_NO_CI") {
-    Some("true") | Some("1") | Some("TRUE") -> True
-    _ -> False
-  }
-  let allow_dry_run = case opt_env("OPEN_LOOP_ALLOW_DRY_RUN") {
-    Some("true") | Some("1") | Some("TRUE") -> True
-    _ -> False
   }
   let gh_app_id = opt_env("OPEN_LOOP_GITHUB_APP_ID")
   let gh_app_slug = opt_env("OPEN_LOOP_GITHUB_APP_SLUG")
@@ -263,11 +269,16 @@ fn start_server() -> Nil {
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
+  let legacy_ws_opt = opt_env("OPEN_LOOP_LEGACY_WORKSPACE_ID")
   // Single-root OTP RestForOne supervision tree:
   //   store -> workspaces -> [github_app] -> events -> connector -> registry -> workers -> mist
   let sup0 =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised(data_dir, store_name))
+    |> supervisor.add(store.supervised_with_legacy_workspace(
+      data_dir,
+      store_name,
+      legacy_ws_opt,
+    ))
     |> supervisor.add(workspace.supervised(data_dir, ws_name))
   let sup1 = case gh_app_cfg {
     Some(cfg) -> supervisor.add(sup0, github_app.supervised(cfg, gh_app_name))
@@ -287,7 +298,7 @@ fn start_server() -> Nil {
     )
     |> supervisor.start
   {
-    Ok(_) -> {
+    Ok(started) -> {
       logging.log(
         logging.Info,
         "open-loop "
@@ -304,7 +315,16 @@ fn start_server() -> Nil {
           <> vcs_provider.name
           <> ")",
       )
-      process.sleep_forever()
+      let mon = process.monitor(started.pid)
+      let down =
+        process.new_selector()
+        |> process.select_specific_monitor(mon, fn(d) { d })
+        |> process.selector_receive_forever
+      logging.log(
+        logging.Error,
+        "root supervision tree exited unexpectedly: " <> string.inspect(down),
+      )
+      halt(1)
     }
     Error(err) -> fail("cannot start supervision tree: " <> string.inspect(err))
   }

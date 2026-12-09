@@ -120,7 +120,7 @@ test "loop switching clears stale detail immediately, tabs render cleanly, and c
   app.open_monoid()
   t.frames(12)
   debug_assert(has_text(t, "Workspace Settings"), "expected Workspace Settings sheet rendered")
-  debug_assert(has_text(t, "Station Connect Token"), "expected per-workspace connector token CTA")
+  debug_assert(has_text(t, "Connect a Station"), "expected per-workspace station connect CTA")
   lg::assert_apple_ui(t, label="open_loop_workspace_stations_sheet")
   app.workspace_tab.set(0)
   t.frames(10)
@@ -253,11 +253,11 @@ test "multi-dimensional metrics switcher and create dialog extra dimensions pass
   app.open_create()
   app.add_extra_metric()
   t.frames(10)
-  debug_assert(has_text(t, "Role: Guardrail"), "expected default guardrail role on extra dimension")
-  debug_assert(has_text(t, "≤ Upper"), "expected explicit direction control on extra dimension")
+  debug_assert(has_text(t, "Guardrail"), "expected default guardrail role on extra metric")
+  debug_assert(has_text(t, "Minimize"), "expected explicit direction control on extra metric")
   app.toggle_extra_metric_direction(0)
   t.frames(6)
-  debug_assert(has_text(t, "≥ Lower"), "toggling direction switches guardrail to lower-bound (>=)")
+  debug_assert(has_text(t, "Maximize"), "toggling direction switches guardrail to maximize")
   debug_assert(has_text(t, "Remove"), "expected remove control on extra dimension")
   lg::assert_apple_ui(t, label="open_loop_create_multi_metric")
   app.close_create()
@@ -415,4 +415,27 @@ test "URL path reflects UI state transitions and popstate restores UI state clea
   gt.frames(8)
   lg::assert_apple_ui(gt, label="open_loop_ws_github_tab_dark")
   gt.dispose()
+
+  // Root-path github_error (without workspace modal) must survive AuthLoaded silent_refresh (PR #19 R2 P2)
+  let (rt, rapp) = tester(1280.0, 820.0)
+  rapp.pending_github_error.v = "GitHub connection session expired. Please try again."
+  rapp.on_event(
+    ApiEvent::AuthLoaded({
+      auth_required: true,
+      authenticated: true,
+      user: "alice",
+      user_id: "gh:1001",
+      has_github: true,
+      has_token: true,
+      workspaces: [{ id: "ws_local", name: "Local", member_count: 1L }],
+      active_workspace: "ws_local",
+      vcs_mode: "github_app",
+      github_app_configured: true,
+      github_app_slug: "open-loop",
+    }),
+  )
+  let _ = rapp.worker.drain(fn(ev : ApiEvent) -> Unit { rapp.on_event(ev) })
+  rt.frames(12)
+  debug_assert(rapp.error_banner.untracked() == "GitHub connection session expired. Please try again.", "root-path github_error must survive AuthLoaded")
+  rt.dispose()
 }

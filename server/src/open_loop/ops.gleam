@@ -13,6 +13,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import logging
 import open_loop/auth.{
   type AuthConfig, type Principal, GlobalToken, LocalAdmin, ScopedMcp, User,
 }
@@ -774,6 +775,7 @@ fn run_health(
     Some(app) -> json.string(github_app.config(app).slug)
     None -> json.null()
   }
+  let st_health = store.health(ctx.store)
   Ok(OpResult(
     status: 200,
     body: json.object([
@@ -787,6 +789,18 @@ fn run_health(
       #(
         "auto_merge_default",
         json.bool(ctx.vcs_mode == "github" || ctx.vcs_mode == "github_app"),
+      ),
+      #(
+        "storage",
+        json.object([
+          #("writable", json.bool(st_health.writable)),
+          #(
+            "active_skipped_records",
+            json.int(st_health.active_skipped_records),
+          ),
+          #("quarantined_records", json.int(st_health.quarantined_records)),
+          #("migrated_records", json.int(st_health.migrated_records)),
+        ]),
       ),
     ]),
   ))
@@ -1364,6 +1378,7 @@ fn run_loop_create(
   let id = "loop_" <> random_hex(6)
   let loop =
     Loop(
+      schema_version: model.current_schema_version,
       id:,
       workspace_id: ws_id,
       name: string.trim(name),
@@ -1390,6 +1405,7 @@ fn run_loop_create(
       monoid: monoid_cfg,
       monoid_chat: None,
       monoid_chat_url: None,
+      wait: None,
       created_at_ms: now,
       updated_at_ms: now,
     )
@@ -2270,11 +2286,17 @@ fn map_ws_error(e: WorkspaceError) -> Failure {
 
 fn map_store_error(e: store.StoreError) -> Failure {
   case e {
-    store.NotFound -> NotFound("resource not found")
-    store.InvalidId(id) -> InvalidArgument("invalid identifier: " <> id)
+    store.NotFound -> NotFound("Resource not found")
+    store.InvalidId(_) -> InvalidArgument("Invalid resource identifier")
     store.Conflict(msg) -> Conflict(msg)
-    store.IoError(msg) -> InternalError("storage error: " <> msg)
-    store.DecodeError(msg) -> InternalError("corrupt record: " <> msg)
+    store.IoError(msg) -> {
+      logging.log(logging.Warning, "storage io error: " <> msg)
+      InternalError("Temporary storage error; please try again")
+    }
+    store.DecodeError(msg) -> {
+      logging.log(logging.Warning, "storage decode error: " <> msg)
+      InternalError("Unable to read stored record; please contact support")
+    }
   }
 }
 

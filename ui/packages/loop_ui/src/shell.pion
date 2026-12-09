@@ -565,7 +565,7 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App, show_rail : Bool) -
           <DsButton
             in={bar}
             app={app}
-            label=>{"Advance"}
+            label=>{"Run Now"}
             size={.Xs}
             tone={.Secondary}
             disabled=>{!can_advance_selected(app)}
@@ -742,6 +742,11 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
   />
 
   // 2. Active Pull Request Card (Auto-merge status + optional one-click Merge Now)
+  // 2. Persistent Wait / Blocked Status Banner (only shown when server reports an active wait state)
+  if item.wait_code != "" {
+    build_wait_status_card(parent, app, item, false)
+  }
+
   for run in detail.runs {
     if run.status == "pr_opened" || run.status == "dry_run_ready" {
       build_pr_action_card(parent, app, detail, run, false)
@@ -831,7 +836,7 @@ fn build_inspector_rail(
           </ui::Box>
           DsPropRow(pr, app, "Stage", loop_core::stage_label(item.stage))
           if item.metrics.length() > 1 {
-            DsPropRow(pr, app, "Metrics", "\{item.metrics.length()} dimensions")
+            DsPropRow(pr, app, "Metrics", "\{item.metrics.length()} metrics")
             for m in item.metrics {
               let op = if m.direction == "lower" { "≤" } else { "≥" }
               DsPropRow(
@@ -847,7 +852,7 @@ fn build_inspector_rail(
             DsPropRow(pr, app, "Target", loop_core::format_metric(item.target_value, item.metric_unit))
             DsPropRow(pr, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit))
           }
-          DsPropRow(pr, app, "Cadence", loop_core::cadence_label(item.cadence_ms))
+          DsPropRow(pr, app, "Check interval", loop_core::cadence_label(item.cadence_ms))
           match loop_core::resolved_monoid_chat_url(item) {
             Some(chat_url) =>
             DsPropLinkRow(pr, app, "Monoid chat", "Open in Monoid ↗", fn() { app.open_external_url(chat_url) })
@@ -1035,7 +1040,7 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
           ghost
           height={32.0}
           pad_x={10.0}
-          label="Advance"
+          label="Run Now"
           disabled_by=>{!can_advance_selected(app)}
           on_press=>{app.advance_selected()}
         />
@@ -1123,6 +1128,11 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
           None => ()
         }
       </ui::Col>
+
+      // 2. Persistent Wait / Blocked Status Banner on mobile when active
+      if item.wait_code != "" {
+        build_wait_status_card(col, app, item, true)
+      }
 
       // 2. Compact Grouped Telemetry Card with Linear Smooth Polyline + Multi-Metric Switcher
       let _ = col.box(fn(card : view::View) -> Unit {
@@ -1243,7 +1253,7 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
               DsPropRow(card, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit), mobile=true)
             }
             HLine(card, app)
-            DsPropRow(card, app, "Cadence", loop_core::cadence_label(item.cadence_ms), mobile=true)
+            DsPropRow(card, app, "Check interval", loop_core::cadence_label(item.cadence_ms), mobile=true)
             HLine(card, app)
             match loop_core::resolved_monoid_chat_url(item) {
               Some(chat_url) =>
@@ -1271,6 +1281,49 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
 // ══════════════════════════════════════════════════════════════════════════════
 // SHARED CAUSAL WORKFLOW COMPONENTS (Active PR Card + Vertical Spine)
 // ══════════════════════════════════════════════════════════════════════════════
+fn build_wait_status_card(
+  parent : view::View,
+  app : App,
+  item : loop_core::LoopItem,
+  mobile : Bool,
+) -> Unit {
+  let heading = loop_core::wait_heading(item.wait_code)
+  let detail_txt = if item.wait_detail != "" { item.wait_detail } else { heading }
+  let is_err = item.wait_code == "pr_checks_failed"
+  || item.wait_code == "pr_merge_conflict"
+  || item.wait_code == "station_offline"
+  || item.wait_code == "chat_missing"
+  || item.wait_code == "blocked"
+  let body_sz = if mobile { tm_base } else { t_base }
+  let sub_sz = if mobile { tm_sm } else { t_sm }
+  let rad = if mobile { r_mobile_group } else { r_md }
+  let gh_app_avail = app.github_app_configured.untracked()
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .padding(view::Live::Is((s12, s10, s12, s10)))
+    .gap(view::Live::Is(s8))
+    .radius(view::Live::Is(rad))
+    .ground(view::Live::By(fn() { if is_err { pal(app).error_bg } else { pal(app).bg_secondary } }))
+    .edge(view::Live::By(fn() { (border_w, if is_err { pal(app).error_border } else { pal(app).border_primary }) }))
+    <ui::Row in={card} gap={s8} align={.Middle} rigid>
+      <Words
+        text=>{heading}
+        size={body_sz}
+        weight={500}
+        ink=>{if is_err { pal(app).error } else { pal(app).text_primary }}
+        shrinks
+      />
+      <ui::Spacer />
+      if item.wait_code == "github_not_connected" && gh_app_avail {
+        <DsButton app={app} label=>{"Connect GitHub"} size={.Xs} tone={.Primary} on_press=>{app.open_github_settings()} />
+      } else if item.wait_code == "station_offline" {
+        <DsButton app={app} label=>{"Stations"} size={.Xs} tone={.Secondary} on_press=>{app.open_monoid()} />
+      }
+    </ui::Row>
+    <Words in={card} text=>{detail_txt} size={sub_sz} ink=>{pal(app).text_secondary} wrap />
+  })
+}
+
 fn build_pr_action_card(
   parent : view::View,
   app : App,
@@ -1680,7 +1733,7 @@ fn build_runs_list(parent : view::View, app : App, detail : loop_core::LoopDetai
   let sub_sz = if mobile { tm_sm } else { t_sm }
   let total = detail.runs.length()
   if total == 0 {
-    <Words in={parent} text=>{"No Monoid build runs yet. Approve a solution to dispatch implementation."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
+    <Words in={parent} text=>{"No builds yet. Approve a plan to start implementation."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
     return
   }
   <ui::Col
@@ -1732,7 +1785,7 @@ fn build_reflections_list(parent : view::View, app : App, detail : loop_core::Lo
   if total == 0 {
     <Words
       in={parent}
-      text=>{"No reflections yet. After a PR merges and the Monoid chat reports post-merge metrics, reflections appear here."}
+      text=>{"No reflections yet. Reflections appear here after a pull request merges and post-merge measurements are recorded."}
       size={body_sz}
       ink=>{pal(app).text_tertiary}
       wrap
@@ -1892,18 +1945,18 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
                         .ground(view::Live::By(fn() { pal(app).bg_secondary }))
                         .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
                         <ui::Row in={card} gap={s8} align={.Middle} rigid>
-                          <Words text=>{"Dimension \{row_idx + 2}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
+                          <Words text=>{"Metric \{row_idx + 2}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
                           <ui::Spacer />
                           <DsButton
                             app={app}
-                            label=>{if draft.direction.get() == "lower" { "≤ Upper" } else { "≥ Lower" }}
+                            label=>{if draft.direction.get() == "lower" { "Minimize" } else { "Maximize" }}
                             size={.Xs}
                             tone={.Secondary}
                             on_press=>{app.toggle_extra_metric_direction(row_idx)}
                           />
                           <DsButton
                             app={app}
-                            label=>{if draft.role.get() == "goal" { "Role: Goal" } else { "Role: Guardrail" }}
+                            label=>{if draft.role.get() == "goal" { "Goal" } else { "Guardrail" }}
                             size={.Xs}
                             tone={.Secondary}
                             on_press=>{app.toggle_extra_metric_role(row_idx)}
@@ -1940,7 +1993,7 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
                       idx = idx + 1
                     }
                     <ui::Row in={ec} rigid>
-                      <DsButton app={app} label=>{"+ Add Metric Dimension"} size={.Xs} tone={.Secondary} on_press=>{app.add_extra_metric()} />
+                      <DsButton app={app} label=>{"+ Add Metric"} size={.Xs} tone={.Secondary} on_press=>{app.add_extra_metric()} />
                     </ui::Row>
                   }}
                 />
@@ -2312,10 +2365,10 @@ fn build_ws_tab_stations(parent : view::View, app : App) -> Unit {
       DsPropRow(col, app, "Stations", status_val, positive=connected)
       DsPropRow(col, app, "Tool Endpoint", "\{target}/mcp")
       HLine(col, app)
-      let _ = DsField(col, app, app.field_token_label, placeholder="Label (e.g. Office Mac)", label="Mint workspace token")
+      let _ = DsField(col, app, app.field_token_label, placeholder="Label (e.g. Office Mac)", label="Create access token")
       <ui::Row in={col} gap={s8} align={.Middle} rigid>
-        <DsButton app={app} label=>{"Station Connect Token"} size={.Xs} tone={.Primary} on_press=>{app.create_workspace_token("connector")} />
-        <DsButton app={app} label=>{"Scoped MCP Token"} size={.Xs} tone={.Secondary} on_press=>{app.create_workspace_token("mcp")} />
+        <DsButton app={app} label=>{"Connect a Station"} size={.Xs} tone={.Primary} on_press=>{app.create_workspace_token("connector")} />
+        <DsButton app={app} label=>{"Tool Access Token"} size={.Xs} tone={.Secondary} on_press=>{app.create_workspace_token("mcp")} />
       </ui::Row>
       match app.workspace_detail_data.v {
         None => ()
@@ -2325,9 +2378,10 @@ fn build_ws_tab_stations(parent : view::View, app : App) -> Unit {
           <SectionLabel in={col} app={app} text="Active Tokens" />
           for tok in detail.tokens {
             let tid = tok.id
+            let tok_kind_lbl = if tok.kind == "connector" { "Station" } else { "Tool access" }
             <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
               <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
-                <Words text=>{"\{tok.label} (\{tok.kind})"} size={t_sm} weight={500} ink=>{pal(app).text_primary} shrinks />
+                <Words text=>{"\{tok.label} · \{tok_kind_lbl}"} size={t_sm} weight={500} ink=>{pal(app).text_primary} shrinks />
                 <Words text=>{"\{tok.prefix}…"} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
               </ui::Col>
               <DsButton app={app} label=>{"Revoke"} size={.Xs} tone={.Secondary} on_press=>{app.revoke_workspace_token(tid)} />

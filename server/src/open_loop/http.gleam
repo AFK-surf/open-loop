@@ -24,6 +24,7 @@ import open_loop/connector
 import open_loop/events
 import open_loop/github_app
 import open_loop/ops.{type Context, Context, McpAccepted, McpJson}
+import open_loop/store
 import open_loop/workspace
 import wisp
 import wisp/wisp_mist
@@ -54,7 +55,7 @@ pub fn serve(
           mist_json_error(
             resp.status,
             "forbidden",
-            "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
+            "Host header is not trusted for this instance",
           )
         Ok(_), Error(msg) -> mist_json_error(401, "unauthorized", msg)
         Ok(_), Ok(#(ws_id, token_id)) -> {
@@ -78,7 +79,7 @@ pub fn serve(
           mist_json_error(
             resp.status,
             "forbidden",
-            "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
+            "Host header is not trusted for this instance",
           )
         Ok(_), Error(msg) -> mist_json_error(401, "unauthorized", msg)
         Ok(_), Ok(principal) -> {
@@ -119,10 +120,18 @@ pub fn serve(
 
 pub fn handle_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
   use <- wisp.rescue_crashes
-  case check_host(req, ctx) {
-    Error(resp) -> resp
+  let resp = case check_host(req, ctx) {
+    Error(r) -> r
     Ok(_) -> route_wisp(req, ctx)
   }
+  with_security_headers(resp)
+}
+
+fn with_security_headers(resp: wisp.Response) -> wisp.Response {
+  resp
+  |> response.set_header("x-content-type-options", "nosniff")
+  |> response.set_header("x-frame-options", "DENY")
+  |> response.set_header("referrer-policy", "same-origin")
 }
 
 fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
@@ -139,6 +148,31 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
         ),
         200,
       )
+    Get, ["readyz"] -> {
+      let st = store.health(ctx.store)
+      let ready = st.writable && st.active_skipped_records == 0
+      let status = case ready {
+        True -> 200
+        False -> 503
+      }
+      wisp.json_response(
+        json.to_string(
+          json.object([
+            #("ready", json.bool(ready)),
+            #("service", json.string("open-loop")),
+            #("version", json.string(ctx.version)),
+            #("vcs_mode", json.string(ctx.vcs_mode)),
+            #("monoid_mode", json.string(ctx.monoid_mode)),
+            #("store_writable", json.bool(st.writable)),
+            #("active_skipped_records", json.int(st.active_skipped_records)),
+            #("quarantined_records", json.int(st.quarantined_records)),
+            #("migrated_records", json.int(st.migrated_records)),
+          ]),
+        ),
+        status,
+      )
+      |> response.set_header("cache-control", "no-store")
+    }
     Get, ["openapi.json"] ->
       wisp.json_response(json.to_string(ops.openapi_json(ctx.version)), 200)
     Get, ["api", "v1", "auth", "status"] -> handle_auth_status(req, ctx)
@@ -317,7 +351,7 @@ fn check_host(req: Request(body), ctx: Context) -> Result(Nil, wisp.Response) {
               Error(json_error(
                 403,
                 "forbidden",
-                "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
+                "Host header is not trusted for this instance",
               ))
           }
         }
@@ -931,9 +965,9 @@ fn handle_github_app_connect_bind(
   req: wisp.Request,
   ctx: Context,
 ) -> wisp.Response {
-  case check_same_origin(req) {
-    Error(resp) -> resp
-    Ok(_) ->
+  case check_same_origin(req), check_json_content_type(req) {
+    Error(resp), _ | _, Error(resp) -> resp
+    Ok(_), Ok(_) ->
       case ctx.github_app {
         None ->
           json_error(
