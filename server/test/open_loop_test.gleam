@@ -1999,11 +1999,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     |> mist.port(port2)
     |> mist.start
   let assert Ok(sock2) =
-    ws_connect_erl(
-      port2,
-      "/v1/connect?name=office-mac",
-      "Bearer " <> conn_tok2,
-    )
+    ws_connect_erl(port2, "/v1/connect?name=office-mac", "Bearer " <> conn_tok2)
   let assert Ok(_) = ws_recv_text_erl(sock2, 3000)
   let turn2_sub = process.new_subject()
   let _ =
@@ -2047,16 +2043,10 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
 
   // Alice creates a shared workspace `ws_team`
   let team_resp =
-    http_req(
-      ctx,
-      ghttp.Post,
-      "/api/v1/workspaces",
-      "{\"name\":\"Core Team\"}",
-      [
-        #("cookie", alice_cookie),
-        #("content-type", "application/json"),
-      ],
-    )
+    http_req(ctx, ghttp.Post, "/api/v1/workspaces", "{\"name\":\"Core Team\"}", [
+      #("cookie", alice_cookie),
+      #("content-type", "application/json"),
+    ])
   assert team_resp.status == 201
   let assert Ok(ws_team_id) =
     json.parse(
@@ -2075,7 +2065,8 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
     )
   assert inv_resp.status == 201
   let inv_body = simulate.read_body(inv_resp)
-  let assert Ok(inv_tok) = json.parse(inv_body, decode.at(["token"], decode.string))
+  let assert Ok(inv_tok) =
+    json.parse(inv_body, decode.at(["token"], decode.string))
   assert string.starts_with(inv_tok, "ol_inv_")
   assert string.contains(inv_body, "https://loop.example.com/?invite=")
 
@@ -2265,16 +2256,10 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
   assert del_nonempty.status == 409
 
   let empty_ws_resp =
-    http_req(
-      ctx,
-      ghttp.Post,
-      "/api/v1/workspaces",
-      "{\"name\":\"Temp\"}",
-      [
-        #("cookie", bob_cookie),
-        #("content-type", "application/json"),
-      ],
-    )
+    http_req(ctx, ghttp.Post, "/api/v1/workspaces", "{\"name\":\"Temp\"}", [
+      #("cookie", bob_cookie),
+      #("content-type", "application/json"),
+    ])
   assert empty_ws_resp.status == 201
   let assert Ok(empty_ws_id) =
     json.parse(

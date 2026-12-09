@@ -19,9 +19,7 @@ import gleam/result
 import gleam/string
 import gleam/uri
 import mist
-import open_loop/auth.{
-  type Principal, GlobalToken, LocalAdmin, ScopedMcp, User,
-}
+import open_loop/auth.{type Principal, GlobalToken, LocalAdmin, ScopedMcp, User}
 import open_loop/connector
 import open_loop/events
 import open_loop/ops.{type Context, Context, McpAccepted, McpJson}
@@ -248,8 +246,7 @@ fn guard_mutation(
 ) -> wisp.Response {
   case check_auth(req, ctx) {
     Error(resp) -> resp
-    Ok(principal) ->
-      guard_origin_and_json(req, fn(_) { next(principal) })
+    Ok(principal) -> guard_origin_and_json(req, fn(_) { next(principal) })
   }
 }
 
@@ -426,7 +423,13 @@ fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
       let ws_items = workspaces_for_principal(ctx, principal)
       let active = pick_active_workspace(req_ws, ws_items)
       case principal {
-        LocalAdmin -> #(True, json.null(), json.string("local"), ws_items, active)
+        LocalAdmin -> #(
+          True,
+          json.null(),
+          json.string("local"),
+          ws_items,
+          active,
+        )
         GlobalToken -> #(
           True,
           json.string("token"),

@@ -83,10 +83,7 @@ pub opaque type Message {
     post_key: String,
     reply: Subject(Result(Int, String)),
   )
-  ListStations(
-    workspace_id: Option(String),
-    reply: Subject(List(StationInfo)),
-  )
+  ListStations(workspace_id: Option(String), reply: Subject(List(StationInfo)))
   CallStation(
     rpc_id: String,
     workspace_id: String,
@@ -1147,9 +1144,7 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
         None -> {
           process.send(
             reply,
-            Error(
-              "no Monoid station connected for workspace " <> workspace_id,
-            ),
+            Error("no Monoid station connected for workspace " <> workspace_id),
           )
           actor.continue(state)
         }

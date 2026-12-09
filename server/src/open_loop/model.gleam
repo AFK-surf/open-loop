@@ -895,6 +895,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
 fn placeholder_loop() -> Loop {
   Loop(
     id: "",
+    workspace_id: "",
     name: "",
     repo: "",
     base_branch: "main",

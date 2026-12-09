@@ -947,8 +947,7 @@ fn run_workspace_delete(
     store.list_loops(ctx.store) |> result.map_error(map_store_error),
   )
   case list.any(loops, fn(l) { l.workspace_id == ws_id }) {
-    True ->
-      Error(Conflict("cannot delete workspace while loops exist in it"))
+    True -> Error(Conflict("cannot delete workspace while loops exist in it"))
     False -> {
       use _ <- result.try(
         workspace.delete(ctx.workspaces, ws_id)

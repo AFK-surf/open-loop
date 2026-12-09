@@ -92,11 +92,7 @@ pub opaque type Message {
   IsMember(ws_id: String, user_id: String, reply: Subject(Bool))
   IsKnownMember(user_id: String, reply: Subject(Bool))
   EnsureLocal(reply: Subject(Workspace))
-  EnsureUser(
-    user_id: String,
-    login: String,
-    reply: Subject(List(Workspace)),
-  )
+  EnsureUser(user_id: String, login: String, reply: Subject(List(Workspace)))
   Create(
     name: String,
     creator_id: String,
@@ -475,8 +471,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
     ListForUser(user_id, reply) -> {
-      let mine =
-        list.filter(state.workspaces, fn(w) { has_member(w, user_id) })
+      let mine = list.filter(state.workspaces, fn(w) { has_member(w, user_id) })
       process.send(reply, mine)
       actor.continue(state)
     }
@@ -639,8 +634,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           actor.continue(state)
         }
         Some(_) -> {
-          let next_ws =
-            list.filter(state.workspaces, fn(w) { w.id != ws_id })
+          let next_ws = list.filter(state.workspaces, fn(w) { w.id != ws_id })
           persist_workspaces(state.data_dir, next_ws)
           process.send(reply, Ok(Nil))
           actor.continue(State(..state, workspaces: next_ws))
@@ -674,9 +668,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
                 }
                 False -> {
                   let kept =
-                    list.filter(w.members, fn(m) {
-                      m.user_id != target_user_id
-                    })
+                    list.filter(w.members, fn(m) { m.user_id != target_user_id })
                   let updated =
                     Workspace(..w, members: kept, updated_at_ms: now_ms())
                   let next_ws = replace_ws(state.workspaces, updated)
