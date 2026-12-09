@@ -1,11 +1,14 @@
-// Open Loop browser bridge: handles /api/v1/* fetch (with optional Bearer token),
-// parallel boot prefetch for /api/v1/loops (+ first loop detail) with synchronous
+// Open Loop browser bridge: handles /api/v1/* fetch (with HttpOnly session cookie),
+// parallel boot prefetch for /api/v1/auth/status -> /api/v1/loops (+ first loop detail) with synchronous
 // Frame-1 handoff when already settled, initial theme sync matching web/index.html,
-// and authenticated /api/v1/events SSE streaming with post-connect reconciliation.
+// OAuth redirect/error handling, and authenticated /api/v1/events SSE streaming.
 (() => {
   const H = window.__mbhost;
   if (!H) return;
-  const TOKEN_KEY = 'open_loop_token';
+  const LEGACY_TOKEN_KEY = 'open_loop_token';
+  try {
+    if (window.sessionStorage) window.sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch (_) {}
   const PREFETCH_TTL_MS = 10000;
   const answers = [];
   const prefetched = new Map();
@@ -24,35 +27,35 @@
     }
   };
 
-  const readToken = () => {
-    try { return (window.sessionStorage && window.sessionStorage.getItem(TOKEN_KEY)) || ''; }
-    catch (_) { return ''; }
-  };
-  const writeToken = (tok) => {
-    const clean = String(tok || '').trim();
-    prefetched.clear();
-    bootPrefetchUsed = false;
+  const readAuthError = () => {
     try {
-      if (window.sessionStorage) {
-        if (clean) window.sessionStorage.setItem(TOKEN_KEY, clean);
-        else window.sessionStorage.removeItem(TOKEN_KEY);
-      }
-    } catch (_) {}
+      const params = new URLSearchParams(location.search || '');
+      const code = params.get('auth_error');
+      if (!code) return '';
+      params.delete('auth_error');
+      const next = location.pathname + (params.toString() ? `?${params.toString()}` : '') + location.hash;
+      if (history && history.replaceState) history.replaceState(null, '', next);
+      if (code === 'not_allowed') return 'Your GitHub account is not authorized for this instance.';
+      if (code === 'invalid_state') return 'Sign-in session expired. Please try again.';
+      return 'GitHub sign-in failed. Please try again.';
+    } catch (_) {
+      return '';
+    }
   };
-  const authHeaders = (hasBody, tokenOverride) => {
+  const initialAuthError = readAuthError();
+
+  const authHeaders = (hasBody) => {
     const headers = {};
     if (hasBody) headers['content-type'] = 'application/json';
-    const tok = tokenOverride !== undefined ? tokenOverride : readToken();
-    if (tok) headers['authorization'] = `Bearer ${tok}`;
     return headers;
   };
 
-  const fetchResponse = (method, path, body, tokenSnapshot) => {
+  const fetchResponse = (method, path, body) => {
     const hasBody = body !== undefined && body !== null && body !== '';
     const init = {
       method: method || 'GET',
       credentials: 'same-origin',
-      headers: authHeaders(hasBody, tokenSnapshot),
+      headers: authHeaders(hasBody),
       body: hasBody ? body : undefined,
     };
     return fetch(path, init)
@@ -60,9 +63,9 @@
       .catch((e) => ({ status: 0, body: JSON.stringify({ code: 'offline', message: String(e) }) }));
   };
 
-  const trackPrefetch = (path, tok) => {
-    const entry = { token: tok, ts: Date.now(), resolved: null, promise: null };
-    entry.promise = fetchResponse('GET', path, '', tok).then((res) => {
+  const trackPrefetch = (path) => {
+    const entry = { ts: Date.now(), resolved: null, promise: null };
+    entry.promise = fetchResponse('GET', path, '').then((res) => {
       entry.resolved = res;
       return res;
     });
@@ -70,22 +73,32 @@
     return entry;
   };
 
-  // Start fetching initial loop list (+ first loop detail) immediately in parallel
-  // with WASM compilation so Frame 1 renders populated data synchronously when ready.
+  // Prefetch /api/v1/auth/status immediately in parallel with WASM compilation;
+  // only prefetch /api/v1/loops (+ first loop detail) when already authenticated
+  // so unauthenticated visitors see the clean Sign-In Gate with zero 401 noise.
   const startBootPrefetch = () => {
     if (typeof fetch !== 'function' || location.protocol === 'file:') return;
-    const tok = readToken();
-    const loopsEntry = trackPrefetch('/api/v1/loops', tok);
-    loopsEntry.promise.then((res) => {
-      if (res.status !== 200 || tok !== readToken()) return;
+    const authEntry = trackPrefetch('/api/v1/auth/status');
+    authEntry.promise.then((authRes) => {
+      if (authRes.status !== 200) return;
       try {
-        const parsed = JSON.parse(res.body);
-        const first = parsed && Array.isArray(parsed.loops) ? parsed.loops[0] : null;
-        if (!first || typeof first.id !== 'string' || !first.id) return;
-        const detailPath = `/api/v1/loops/${encodeURIComponent(first.id)}`;
-        if (prefetched.has(detailPath)) return;
-        trackPrefetch(detailPath, tok);
-      } catch (_) {}
+        const st = JSON.parse(authRes.body);
+        if (st && st.auth_required && !st.authenticated) return;
+      } catch (_) {
+        return;
+      }
+      const loopsEntry = trackPrefetch('/api/v1/loops');
+      loopsEntry.promise.then((res) => {
+        if (res.status !== 200) return;
+        try {
+          const parsed = JSON.parse(res.body);
+          const first = parsed && Array.isArray(parsed.loops) ? parsed.loops[0] : null;
+          if (!first || typeof first.id !== 'string' || !first.id) return;
+          const detailPath = `/api/v1/loops/${encodeURIComponent(first.id)}`;
+          if (prefetched.has(detailPath)) return;
+          trackPrefetch(detailPath);
+        } catch (_) {}
+      }).catch(() => {});
     }).catch(() => {});
   };
 
@@ -96,6 +109,13 @@
     }
   };
 
+  const navigateSameOrigin = (raw) => {
+    const path = String(raw || '').trim();
+    if (path.startsWith('/') && !path.startsWith('//')) {
+      location.assign(path);
+    }
+  };
+
   const request = ({ id, method, path, body }) => {
     const verb = (method || 'GET').toUpperCase();
     if (verb !== 'GET') {
@@ -103,7 +123,7 @@
     } else if (prefetched.has(path)) {
       const entry = prefetched.get(path);
       prefetched.delete(path);
-      if (entry && entry.token === readToken() && (Date.now() - entry.ts) <= PREFETCH_TTL_MS) {
+      if (entry && (Date.now() - entry.ts) <= PREFETCH_TTL_MS) {
         bootPrefetchUsed = true;
         if (entry.resolved !== null) {
           push({ id, status: entry.resolved.status, body: entry.resolved.body });
@@ -150,7 +170,6 @@
       if (hasConnectedOnce) {
         push({ sse: '{}', event: 'reconnected' });
       } else if (bootPrefetchUsed) {
-        // Reconcile any mutations that landed between boot prefetch and SSE open.
         prefetched.clear();
         bootPrefetchUsed = false;
         push({ sse: '{}', event: 'connected' });
@@ -193,15 +212,16 @@
     said(name) {
       if (name === 'open_loop.answers') return answers.length ? JSON.stringify(answers.splice(0)) : '';
       if (name === 'open_loop.origin') return location.origin;
-      if (name === 'open_loop.has_token') return readToken() ? '1' : '';
       if (name === 'open_loop.initial_dark') return initialDark();
+      if (name === 'open_loop.auth_error') return initialAuthError;
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
       if (name === 'open_loop.request') { request(JSON.parse(arg)); return; }
       if (name === 'open_loop.subscribe') { subscribe(); return; }
-      if (name === 'open_loop.set_token') { writeToken(arg); subscribe(); return; }
+      if (name === 'open_loop.unsubscribe') { stopSse(); hasConnectedOnce = false; return; }
       if (name === 'open_loop.open_url') { openExternal(arg); return; }
+      if (name === 'open_loop.navigate') { navigateSameOrigin(arg); return; }
       if (prior.tell) prior.tell(name, arg);
     },
   };

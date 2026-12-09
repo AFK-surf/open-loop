@@ -13,6 +13,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import open_loop/auth.{type AuthConfig}
 import open_loop/events.{type Hub, Event}
 import open_loop/model.{Loop, Observing}
 import open_loop/registry.{type Registry}
@@ -28,7 +29,7 @@ pub type Context {
     hub: Hub,
     registry: Registry,
     version: String,
-    auth_token: Option(String),
+    auth: AuthConfig,
     allowed_hosts: List(String),
     monoid_mode: String,
   )

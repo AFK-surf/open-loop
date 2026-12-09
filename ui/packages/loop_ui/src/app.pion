@@ -22,6 +22,9 @@ pub struct CreateLoopInput {
 }
 
 pub enum ApiCmd {
+  FetchAuthStatus
+  SignInToken(String)
+  SignOut
   FetchLoops
   FetchDetail(String)
   CreateLoop(CreateLoopInput)
@@ -34,6 +37,12 @@ pub enum ApiCmd {
 }
 
 pub enum ApiEvent {
+  AuthLoaded(loop_core::AuthStatus)
+  SignedIn(String)
+  SignedOut
+  AuthStatusFailed(String)
+  AuthFailed(String)
+  AuthExpired
   LoopsLoaded(Array[loop_core::LoopItem])
   DetailLoaded(loop_core::LoopDetail)
   CommandSucceeded(String, Bool)
@@ -42,6 +51,9 @@ pub enum ApiEvent {
 }
 
 enum PendingKind {
+  ExpectAuthStatus
+  ExpectSignIn
+  ExpectSignOut
   ExpectLoops
   ExpectDetail
   ExpectMutation(String, Bool)
@@ -161,6 +173,9 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
   let id = self.next_id.v
   self.next_id.v = id + 1
   let (method, path, body, kind) = match cmd {
+    ApiCmd::FetchAuthStatus => ("GET", "/api/v1/auth/status", "", PendingKind::ExpectAuthStatus)
+    ApiCmd::SignInToken(tok) => ("POST", "/api/v1/auth/session", "{\"token\":\{json_quote(tok)}}", PendingKind::ExpectSignIn)
+    ApiCmd::SignOut => ("POST", "/api/v1/auth/logout", "{}", PendingKind::ExpectSignOut)
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
     ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{url_encode_segment(loop_id)}", "", PendingKind::ExpectDetail)
     ApiCmd::CreateLoop(inp) => {
@@ -215,11 +230,24 @@ pub fn Transport::poll(self : Transport) -> Bool {
                     let stale = match req.kind {
                       PendingKind::ExpectLoops => req_id < self.applied_loops_id.v
                       PendingKind::ExpectDetail => req_id < self.applied_detail_id.v
-                      PendingKind::ExpectMutation(_, _) => false
+                      _ => false
                     }
                     if !stale {
                       if status >= 200 && status < 300 {
                         match req.kind {
+                          PendingKind::ExpectAuthStatus =>
+                          match loop_core::decode_auth_status(body) {
+                            Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
+                            Err(msg) => (req.emit)(ApiEvent::AuthStatusFailed("Auth check failed: \{msg}"))
+                          }
+                          PendingKind::ExpectSignIn => {
+                            let user = match json::parse(body) {
+                              Ok(d) => match d.get_str("user") { Some(u) => u None => "token" }
+                              Err(_) => "token"
+                            }
+                            (req.emit)(ApiEvent::SignedIn(user))
+                          }
+                          PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
                           PendingKind::ExpectLoops =>
                           match loop_core::decode_loops_response(body) {
                             Ok(loops) => {
@@ -240,12 +268,24 @@ pub fn Transport::poll(self : Transport) -> Bool {
                           (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))
                         }
                       } else {
-                        let is_mut = match req.kind {
-                          PendingKind::ExpectMutation(_, _) => true
-                          _ => false
-                        }
                         let msg = loop_core::decode_error_message(body, status)
-                        (req.emit)(ApiEvent::RequestFailed(msg, is_mut))
+                        match req.kind {
+                          PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
+                          PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
+                          PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
+                          PendingKind::ExpectMutation(_, _) =>
+                          if status == 401 {
+                            (req.emit)(ApiEvent::AuthExpired)
+                          } else {
+                            (req.emit)(ApiEvent::RequestFailed(msg, true))
+                          }
+                          _ =>
+                          if status == 401 {
+                            (req.emit)(ApiEvent::AuthExpired)
+                          } else {
+                            (req.emit)(ApiEvent::RequestFailed(msg, false))
+                          }
+                        }
                       }
                     }
                   }
@@ -285,8 +325,15 @@ pub struct App {
   pub show_detail : signals::Signal[Bool]
   pub stage_tab : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
-  pub token_open : signals::Signal[Bool]
-  pub has_token : signals::Signal[Bool]
+  pub auth_checked : signals::Signal[Bool]
+  pub auth_failed : signals::Signal[Bool]
+  pub auth_required : signals::Signal[Bool]
+  pub authenticated : signals::Signal[Bool]
+  pub auth_user : signals::Signal[String]
+  pub auth_has_github : signals::Signal[Bool]
+  pub auth_has_token : signals::Signal[Bool]
+  pub auth_error : signals::Signal[String]
+  pub auth_busy : signals::Signal[Bool]
   pub in_flight : signals::Signal[Int]
   pub live_mode : Bool
   pub field_name : ui::Field
@@ -333,8 +380,15 @@ pub fn App::new(
     show_detail: signals::signal(false),
     stage_tab: signals::signal(0),
     create_open: signals::signal(false),
-    token_open: signals::signal(false),
-    has_token: signals::signal(false),
+    auth_checked: signals::signal(!live_mode),
+    auth_failed: signals::signal(false),
+    auth_required: signals::signal(false),
+    authenticated: signals::signal(!live_mode),
+    auth_user: signals::signal(""),
+    auth_has_github: signals::signal(false),
+    auth_has_token: signals::signal(false),
+    auth_error: signals::signal(""),
+    auth_busy: signals::signal(false),
     in_flight: signals::signal(0),
     live_mode: live_mode,
     field_name: ui::Field::new(text=""),
@@ -409,6 +463,10 @@ pub fn App::current_detail_untracked(self : App) -> Option[loop_core::LoopDetail
   self.detail_data.v
 }
 
+pub fn App::needs_signin(self : App) -> Bool {
+  self.auth_checked.get() && (self.auth_failed.get() || (self.auth_required.get() && !self.authenticated.get()))
+}
+
 pub fn App::start(self : App) -> Unit {
   if self.live_mode {
     let init_dark = hostapi::app_said("open_loop.initial_dark")
@@ -417,10 +475,37 @@ pub fn App::start(self : App) -> Unit {
     } else if init_dark == "0" {
       self.dark.set(false)
     }
-    self.has_token.set(hostapi::app_said("open_loop.has_token") == "1")
-    hostapi::app_tell("open_loop.subscribe", "1")
-    self.refresh()
+    let init_err = hostapi::app_said("open_loop.auth_error")
+    if init_err != "" {
+      self.auth_error.set(init_err)
+    }
+    self.worker.send(ApiCmd::FetchAuthStatus)
   }
+}
+
+pub fn App::signin_github(self : App) -> Unit {
+  self.auth_error.set("")
+  if self.live_mode {
+    hostapi::app_tell("open_loop.navigate", "/api/v1/auth/github")
+  }
+}
+
+pub fn App::submit_token_signin(self : App) -> Unit {
+  let tok = self.field_token.text().trim()
+  if tok == "" {
+    self.auth_error.set("Enter your access token to sign in.")
+    return
+  }
+  self.auth_error.set("")
+  self.auth_busy.set(true)
+  self.worker.send(ApiCmd::SignInToken(tok))
+}
+
+pub fn App::sign_out(self : App) -> Unit {
+  if self.live_mode {
+    hostapi::app_tell("open_loop.unsubscribe", "1")
+  }
+  self.worker.send(ApiCmd::SignOut)
 }
 
 pub fn App::drain_ready(self : App, transport : Transport) -> Unit {
@@ -484,25 +569,6 @@ pub fn App::open_create(self : App) -> Unit {
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
-}
-
-pub fn App::open_token(self : App) -> Unit {
-  self.token_open.set(true)
-}
-
-pub fn App::close_token(self : App) -> Unit {
-  self.token_open.set(false)
-}
-
-pub fn App::save_token(self : App) -> Unit {
-  let tok = self.field_token.text().trim()
-  if self.live_mode {
-    hostapi::app_tell("open_loop.set_token", tok)
-  }
-  self.has_token.set(tok != "")
-  self.field_token.set("")
-  self.token_open.set(false)
-  self.refresh()
 }
 
 pub fn App::open_pr_url(self : App, url : String) -> Unit {
@@ -607,6 +673,81 @@ pub fn App::merge_pr(self : App, run_id : String) -> Unit {
 
 pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
   match ev {
+    ApiEvent::AuthLoaded(st) => {
+      self.auth_checked.set(true)
+      self.auth_failed.set(false)
+      self.auth_required.set(st.auth_required)
+      self.authenticated.set(st.authenticated)
+      self.auth_user.set(st.user)
+      self.auth_has_github.set(st.has_github)
+      self.auth_has_token.set(st.has_token)
+      self.auth_busy.set(false)
+      if !st.auth_required || st.authenticated {
+        self.error_banner.set("")
+        if self.live_mode {
+          hostapi::app_tell("open_loop.subscribe", "1")
+        }
+        self.refresh()
+      }
+    }
+    ApiEvent::SignedIn(user) => {
+      self.auth_checked.set(true)
+      self.auth_failed.set(false)
+      self.authenticated.set(true)
+      self.auth_user.set(user)
+      self.auth_error.set("")
+      self.auth_busy.set(false)
+      self.field_token.set("")
+      self.error_banner.set("")
+      if self.live_mode {
+        hostapi::app_tell("open_loop.subscribe", "1")
+      }
+      self.refresh()
+    }
+    ApiEvent::SignedOut => {
+      self.auth_busy.set(false)
+      self.auth_failed.set(false)
+      self.authenticated.set(false)
+      self.auth_user.set("")
+      self.auth_error.set("")
+      self.error_banner.set("")
+      self.create_open.set(false)
+      self.loops_data.v = []
+      self.loops_rev.set(self.loops_rev.untracked() + 1)
+      self.selected_id.set("")
+      self.detail_data.v = None
+      self.detail_rev.set(self.detail_rev.untracked() + 1)
+    }
+    ApiEvent::AuthStatusFailed(msg) => {
+      self.auth_checked.set(true)
+      self.auth_failed.set(true)
+      self.auth_busy.set(false)
+      self.auth_error.set(msg)
+    }
+    ApiEvent::AuthFailed(msg) => {
+      self.auth_checked.set(true)
+      self.auth_busy.set(false)
+      self.auth_error.set(msg)
+    }
+    ApiEvent::AuthExpired => {
+      self.auth_checked.set(true)
+      self.auth_failed.set(false)
+      self.auth_required.set(true)
+      self.authenticated.set(false)
+      self.auth_busy.set(false)
+      self.in_flight.set(0)
+      self.error_banner.set("")
+      self.create_open.set(false)
+      if self.auth_error.untracked() == "" {
+        self.auth_error.set("Your session has expired. Please sign in again.")
+      }
+      if self.live_mode {
+        hostapi::app_tell("open_loop.unsubscribe", "1")
+      }
+      if !self.auth_has_github.untracked() && !self.auth_has_token.untracked() {
+        self.worker.send(ApiCmd::FetchAuthStatus)
+      }
+    }
     ApiEvent::LoopsLoaded(items) => {
       self.loops_data.v = items
       self.loops_rev.set(self.loops_rev.untracked() + 1)
@@ -672,6 +813,18 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
   }
   let worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
     match cmd {
+      ApiCmd::FetchAuthStatus =>
+      emit(
+        ApiEvent::AuthLoaded({
+          auth_required: false,
+          authenticated: true,
+          user: "",
+          has_github: false,
+          has_token: false,
+        }),
+      )
+      ApiCmd::SignInToken(_) => emit(ApiEvent::SignedIn("token"))
+      ApiCmd::SignOut => emit(ApiEvent::SignedOut)
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
       ApiCmd::FetchDetail(id) => emit(ApiEvent::DetailLoaded(loop_core::showcase_detail(id)))
       ApiCmd::CreateLoop(_) => emit(ApiEvent::CommandSucceeded("Loop created", true))

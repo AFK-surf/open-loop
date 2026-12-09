@@ -39,9 +39,16 @@ Then open <http://127.0.0.1:8080>.
 
 | Environment Variable | Default | Description |
 |---|---|---|
-| `OPEN_LOOP_BIND` | `127.0.0.1` | Listen address. Non-loopback bindings require `OPEN_LOOP_TOKEN`. |
+| `OPEN_LOOP_BIND` | `127.0.0.1` | Listen address. Non-loopback bindings require `OPEN_LOOP_TOKEN` or GitHub OAuth (with allowlist or `OPEN_LOOP_GITHUB_ALLOW_ANY=true`). |
 | `OPEN_LOOP_PORT` | `8080` | HTTP / MCP / SSE port. |
-| `OPEN_LOOP_TOKEN` | *(unset)* | Bearer token required for `/api/v1/*` (except `/api/v1/health`), `/mcp`, and `/api/v1/events`. Enables custom LAN/reverse-proxy `Host` headers automatically. |
+| `OPEN_LOOP_TOKEN` | *(unset)* | Access token for API/MCP (`Authorization: Bearer`) and browser token sign-in (`POST /api/v1/auth/session`). Enables custom LAN/reverse-proxy `Host` headers automatically. |
+| `OPEN_LOOP_GITHUB_CLIENT_ID` | *(unset)* | GitHub OAuth App client ID for browser sign-in (`GET /api/v1/auth/github`, callback `/api/v1/auth/github/callback`). |
+| `OPEN_LOOP_GITHUB_CLIENT_SECRET` | *(unset)* | GitHub OAuth App client secret. |
+| `OPEN_LOOP_GITHUB_ALLOWED_USERS` | *(unset)* | Comma-separated GitHub logins permitted to sign in. Required for GitHub OAuth unless `OPEN_LOOP_GITHUB_ALLOW_ANY=true` (fail-closed by default). |
+| `OPEN_LOOP_GITHUB_ALLOW_ANY` | `false` | Set `true` to explicitly allow any GitHub account when `OPEN_LOOP_GITHUB_ALLOWED_USERS` is empty. |
+| `OPEN_LOOP_PUBLIC_URL` | *(unset)* | Canonical public origin (e.g. `https://loop.example.com`) used for OAuth `redirect_uri` and HTTPS cookie flags behind reverse proxies. |
+| `OPEN_LOOP_SESSION_SECRET` | *(derived)* | Optional secret key for signing `HttpOnly` session cookies and OAuth state cookies (defaults to HMAC-derived key from configured auth secret). |
+| `OPEN_LOOP_GITHUB_OAUTH_BASE` | `https://github.com` | GitHub OAuth base URL (for GitHub Enterprise or mock testing). |
 | `OPEN_LOOP_ALLOWED_HOSTS` | *(unset)* | Optional comma-separated hostnames trusted in tokenless mode alongside loopback (`127.0.0.1`, `localhost`, `[::1]`). |
 | `OPEN_LOOP_DATA_DIR` | `.open-loop/data` | Local atomic JSON storage directory. |
 | `OPEN_LOOP_MONOID_MCP_URL` | *(unset)* | Monoid Streamable HTTP MCP URL (`chat_create`, `session_send`, `chat_archive`). Uses local chat binding when unset. |

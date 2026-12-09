@@ -13,7 +13,7 @@
 3. **Agent-First Single Source of Truth (`server/src/open_loop/ops.gleam`)**:
    - Every user-facing capability MUST be declared once in `ops.gleam`.
    - REST (`/api/v1/*`), OpenAPI 3.1 (`/openapi.json`), and MCP (`/mcp`) are mechanically projected from `ops.gleam`.
-   - Tests enforce route parity: no business endpoint may bypass `ops.gleam`.
+   - Tests enforce route parity: no business endpoint may bypass `ops.gleam` (transport-level `/api/v1/events` SSE and browser session/OAuth `/api/v1/auth/*` are the only allowed exceptions).
 4. **Invar Componentized Control-Plane UI Discipline (`ui/packages/loop_ui/src/look.pion`)**:
    - All UI elements MUST be built through the centralized component library in `ui/packages/loop_ui/src/look.pion` (`Palette`, `Words`, `SectionLabel`, `DsBrandMark`, `DsStageGlyph`, `DsButton`, `DsIconButton`, `DsCodeChip`, `DsExternalLink`, `DsField`, `DsNavItem`, `MobileListRow`, `DsSegmentedFilter`, `DsTimelineEntry`, `DsPropRow`, `DsPipelineList`, `DsChart`, `DsErrorBanner`, `HLine`, `VLine`) plus `packages/lg` mobile-native chrome & overlays (`lg::PageShell`, `lg::BackButton`, `lg::BarPillGroup`, `lg::Sheet`, `lg::Icon`, `lg::provide_dark_by`). Never scatter ad-hoc colors, font sizes, or off-scale spacing inside `shell.pion`.
    - Adaptive platform architecture:

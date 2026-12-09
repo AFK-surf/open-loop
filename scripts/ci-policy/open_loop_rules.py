@@ -129,11 +129,11 @@ def check(files: dict[str, str]) -> list[str]:
         need(revs == {invar_rev}, f"{manifest_name} invar rev {revs} != {invar_rev}")
 
     # Route parity guard: http.gleam must dispatch all /api/v1/* business routes via ops.match_route,
-    # allowing only the /api/v1/events SSE stream outside ops.gleam.
+    # allowing only transport/auth handlers (/api/v1/events SSE and /api/v1/auth/* browser sessions).
     http_src = files[HTTP_GLEAM]
     need("ops.match_route(" in http_src, f"{HTTP_GLEAM} must dispatch /api/v1/* through ops.match_route")
     hand_api_routes = re.findall(r'\["api",\s*"v1",\s*"([^"]+)"', http_src)
-    extra_routes = [r for r in hand_api_routes if r != "events"]
+    extra_routes = [r for r in hand_api_routes if r not in ("events", "auth")]
     need(not extra_routes, f"{HTTP_GLEAM} bypasses ops.gleam with hand-written /api/v1/ routes: {extra_routes}")
 
     # Single-source state machine guard: UI must not duplicate server state-machine transitions.

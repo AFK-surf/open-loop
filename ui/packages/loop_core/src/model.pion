@@ -100,6 +100,14 @@ pub struct ReflectionItem {
   pub next_action : String
 }
 
+pub struct AuthStatus {
+  pub auth_required : Bool
+  pub authenticated : Bool
+  pub user : String
+  pub has_github : Bool
+  pub has_token : Bool
+}
+
 pub struct LoopDetail {
   pub loop_item : LoopItem
   pub signals : Array[SignalItem]
@@ -829,6 +837,44 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
         solutions: solutions,
         runs: runs,
         reflections: reflections,
+      })
+    }
+  }
+}
+
+pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid auth json")
+    Ok(doc) => {
+      let auth_required = match doc.get_bool("auth_required") {
+        Some(v) => v
+        None => false
+      }
+      let authenticated = match doc.get_bool("authenticated") {
+        Some(v) => v
+        None => !auth_required
+      }
+      let user = str_or(doc, "user", "")
+      let mut has_github = false
+      let mut has_token = false
+      match doc.get_array("providers") {
+        Some(arr) => {
+          for item in arr {
+            match item.as_str() {
+              Some("github") => has_github = true
+              Some("token") => has_token = true
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+      Ok({
+        auth_required: auth_required,
+        authenticated: authenticated,
+        user: user,
+        has_github: has_github,
+        has_token: has_token,
       })
     }
   }
