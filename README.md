@@ -115,16 +115,35 @@ pending OAuth choices and Station registrations, which Stations refresh at
 the next 15-second heartbeat. SSE and Station RPCs use live delivery.
 
 Use a trusted RESP2 Redis endpoint (Redis 6 or later). The broker needs
-`PING`, `GET`, `MGET`, `SET`, `DEL`, `SCAN`, `EVAL`, `PUBLISH`,
+`PING`, `GET`, `MGET`, `SET`, `DEL`, `PEXPIRE`, `SCAN`, `EVAL`, `PUBLISH`,
 `SUBSCRIBE`, and `UNSUBSCRIBE`, plus `SELECT` for a nonzero database.
 Scope access to the deployment's key and channel prefix. Startup checks
 connectivity and authentication and exits with a redacted error on failure.
 `/readyz` reports `broker_mode` and `broker_healthy`, caches the command
 `PING` for five seconds, and returns HTTP 503 if the broker is unavailable.
 
-**Automatic Loop scheduling still requires one application instance per
-storage prefix.** The broker enables cross-replica routing and live fan-out.
-Distributed scheduling leases are a separate change.
+### Multi-replica Loop execution
+
+Give all replicas the same `OPEN_LOOP_STORAGE=s3://bucket/prefix` and
+`OPEN_LOOP_REDIS_URL=redis://...` (or `rediss://...`) along with the shared
+settings above. Each active autonomous Loop has one 30-second Redis lease.
+The worker renews it every 10 seconds. Replicas discover work at startup,
+on Loop events, and every five seconds. A replica receiving a mutation for
+a Loop it does not own requests handoff and applies the operation after
+acquiring the lease.
+
+S3/R2 holds the current ownership generation and the pointers to immutable
+Run, Signal, Suggestion, Solution, and Reflection records on each Loop.
+A conditional write of that Loop's ETag commits an update. A worker from an
+older generation cannot overwrite the Loop or publish a stale child version.
+Backups must include the entire storage prefix, including `loop_versions/`.
+Upgrade all writers sharing a prefix to the lease-aware release before
+enabling multi-replica scheduling.
+
+A replica that takes over uses persisted prompt and merge reservations.
+If a prompt result is ambiguous, the watchdog can retry after the stage's
+SLA. GitHub polling reconciles the PR status before another merge attempt.
+After Redis restarts or is cleared, replicas rebuild leases from S3/R2.
 
 ## Development
 

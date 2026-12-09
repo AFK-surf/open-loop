@@ -18,6 +18,7 @@ import gleam/string
 import gleeunit
 import mist
 import open_loop/auth
+import open_loop/broker/lease
 import open_loop/broker/port as broker
 import open_loop/connector
 import open_loop/events
@@ -36,6 +37,7 @@ import open_loop/ops
 import open_loop/recommendations
 import open_loop/registry
 import open_loop/storage/local_fs
+import open_loop/storage/loop_fence
 import open_loop/storage/port as storage_port
 import open_loop/store
 import open_loop/vcs
@@ -105,6 +107,28 @@ fn start_test_ctx_full(
   vcs_provider: vcs.VcsProvider,
 ) -> #(ops.Context, String) {
   let tmp_dir = "/tmp/open_loop_test_" <> random_hex(6)
+  let #(context, _) =
+    start_test_replica(
+      local_fs.new(tmp_dir),
+      broker.local(),
+      5000,
+      auth_token,
+      allowed_hosts,
+      monoid_client,
+      vcs_provider,
+    )
+  #(context, tmp_dir)
+}
+
+fn start_test_replica(
+  storage: storage_port.Storage,
+  broker: broker.Broker,
+  scan_ms: Int,
+  auth_token: option.Option(String),
+  allowed_hosts: List(String),
+  monoid_client: monoid.MonoidClient,
+  vcs_provider: vcs.VcsProvider,
+) -> #(ops.Context, process.Pid) {
   let store_name = process.new_name("ol_test_store_" <> random_hex(4))
   let ws_name = process.new_name("ol_test_ws_" <> random_hex(4))
   let hub_name = process.new_name("ol_test_hub_" <> random_hex(4))
@@ -112,11 +136,11 @@ fn start_test_ctx_full(
   let sup_name = process.new_name("ol_test_sup_" <> random_hex(4))
   let reg_name = process.new_name("ol_test_reg_" <> random_hex(4))
   let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
-  let st = store.from_name(store_name)
+  let st = store.from_name_with_mode(store_name, storage.mode)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
-  let conn_hub = connector.from_name(conn_name)
-  let reg = registry.from_name(reg_name)
+  let conn_hub = connector.from_name_with_broker(conn_name, broker)
+  let reg = registry.from_name_with_broker(reg_name, broker)
   let deps =
     worker.RuntimeDeps(
       store: st,
@@ -124,23 +148,33 @@ fn start_test_ctx_full(
       monoid: monoid_client,
       vcs: vcs_provider,
     )
-  let assert Ok(_) =
+  let assert Ok(root) =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised(tmp_dir, store_name))
-    |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
-    |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(store.supervised_with_storage(storage, None, store_name))
+    |> supervisor.add(workspace.supervised_with_storage(storage, ws_name))
+    |> supervisor.add(events.supervised_with_broker(hub_name, broker))
+    |> supervisor.add(connector.supervised_with_broker(
+      storage,
+      conn_name,
+      broker,
+    ))
     |> supervisor.add(recommendations.supervised(
       rec_name,
-      local_fs.new(tmp_dir),
+      storage,
       monoid_client.archive_chat,
     ))
-    |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
+    |> supervisor.add(registry.supervised_with_broker(
+      deps,
+      sup_name,
+      reg_name,
+      broker,
+      scan_ms,
+    ))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
   let ctx =
     ops.Context(
-      broker: broker.local(),
+      broker:,
       store: st,
       hub:,
       registry: reg,
@@ -158,7 +192,7 @@ fn start_test_ctx_full(
       actor: auth.LocalAdmin,
       active_workspace: None,
     )
-  #(ctx, tmp_dir)
+  #(ctx, root.pid)
 }
 
 fn start_test_ctx_custom(
@@ -6435,4 +6469,363 @@ pub fn workspace_github_repos_test() {
   assert process.receive(requests, 1000) == Ok("page 1")
   assert process.receive(requests, 1000) == Ok("page 2")
   let _ = remove_dir_erl(data_dir)
+}
+
+pub fn ha_replica_discovery_handoff_and_flushall_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let client_a = redis_mock.broker_on(port, "ha")
+  let client_b = redis_mock.broker_on(port, "ha")
+  let prompts = process.new_subject()
+  let monoid = monoid.local_client()
+  let #(a, pid_a) =
+    start_test_replica(
+      s3_loopback.storage(endpoint, "ha"),
+      client_a,
+      50,
+      None,
+      [],
+      monoid.MonoidClient(..monoid, send_turn: fn(_, _) {
+        process.send(prompts, "a")
+        Ok(Nil)
+      }),
+      vcs.dry_run_vcs_provider(),
+    )
+  let #(b, pid_b) =
+    start_test_replica(
+      s3_loopback.storage(endpoint, "ha"),
+      client_b,
+      50,
+      None,
+      [],
+      monoid.MonoidClient(..monoid, send_turn: fn(_, _) {
+        process.send(prompts, "b")
+        Ok(Nil)
+      }),
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(team) = workspace.create(a.workspaces, "Demo", "gh:1", "dev")
+  let loop =
+    Loop(
+      ..sample_loop(),
+      workspace_id: team.id,
+      cadence_ms: 50,
+      monoid_chat: Some("monoid://local/fixture"),
+    )
+  assert store.put_loop(a.store, loop) == Ok(loop)
+  let assert Ok(sender) = process.receive(prompts, 4000)
+  let #(leader, follower) = case sender {
+    "a" -> #(a, b)
+    _ -> #(b, a)
+  }
+  assert has_loop_lease(leader.broker, loop.id)
+  assert !has_loop_lease(follower.broker, loop.id)
+  let path = "/api/v1/loops/" <> loop.id
+
+  // The API call starts on the non-owner, then runs under a new lease on that replica.
+  let patch =
+    http_req(
+      follower,
+      ghttp.Patch,
+      path,
+      "{\"name\":\"Edited by follower\"}",
+      json_headers(),
+    )
+  assert patch.status == 200
+  assert has_loop_lease(follower.broker, loop.id)
+  let assert Ok(patched) = store.get_loop(leader.store, loop.id)
+  assert patched.name == "Edited by follower"
+  assert process.receive(prompts, 150) == Error(Nil)
+
+  let signal =
+    http_req(
+      leader,
+      ghttp.Post,
+      path <> "/signals",
+      "{\"summary\":\"Shared observation\",\"metric_value\":321}",
+      json_headers(),
+    )
+  assert signal.status == 201
+  let assert Ok(signals) = store.list_signals(follower.store, loop.id)
+  assert list.length(signals) == 1
+  let assert Ok(before_flush) =
+    broker.kv_get(leader.broker, "lease:loop:" <> loop.id)
+
+  redis_mock.flush_all(redis)
+  assert redis_mock.eventually(
+    fn() {
+      case broker.kv_get(leader.broker, "lease:loop:" <> loop.id) {
+        Ok(Some(token)) -> Some(token) != before_flush
+        _ -> False
+      }
+    },
+    180,
+  )
+  assert workspace.get(follower.workspaces, team.id) == Ok(team)
+  assert store.list_signals(follower.store, loop.id) == Ok(signals)
+  let assert Ok(after_flush) = store.get_loop(follower.store, loop.id)
+  assert after_flush.name == "Edited by follower"
+  assert after_flush.current_value == 321
+
+  // Change to Planning via a cross-replica API call and exercise resumed execution.
+  let created =
+    http_req(
+      follower,
+      ghttp.Post,
+      path <> "/suggestions",
+      "{\"title\":\"Cache\",\"rationale\":\"Reduce work\",\"expected_impact\":\"Faster\"}",
+      json_headers(),
+    )
+  assert created.status == 201
+  let assert Ok(_) = process.receive(prompts, 3000)
+  stop_replica(pid_a)
+  stop_replica(pid_b)
+  broker.stop(client_a)
+  broker.stop(client_b)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+pub fn ha_expired_owner_cannot_commit_against_new_s3_etag_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let client_a = redis_mock.broker_on(port, "fence")
+  let client_b = redis_mock.broker_on(port, "fence")
+  let storage = s3_loopback.storage(endpoint, "fence")
+  let blocked = process.new_subject()
+  let a_result = process.new_subject()
+  let pause_a_write = fn(path, etag, bytes) {
+    let raw = result.unwrap(bit_array.to_string(bytes), "")
+    case string.contains(raw, "\"name\":\"Stale A\"") {
+      True -> {
+        let release = process.new_subject()
+        process.send(blocked, release)
+        let assert Ok(_) = process.receive(release, 5000)
+        let res = storage.put_if_match(path, etag, bytes)
+        process.send(a_result, res)
+        res
+      }
+      False -> storage.put_if_match(path, etag, bytes)
+    }
+  }
+  let #(a, pid_a) =
+    start_test_replica(
+      storage_port.Storage(..storage, put_if_match: pause_a_write),
+      client_a,
+      100,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop =
+    Loop(
+      ..sample_loop(),
+      cadence_ms: 100,
+      monoid_chat: Some("monoid://local/fence"),
+    )
+  assert store.put_loop(a.store, loop) == Ok(loop)
+  let path = "/api/v1/loops/" <> loop.id
+  let reply = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let patched =
+        http_req(a, ghttp.Patch, path, "{\"name\":\"Stale A\"}", json_headers())
+      process.send(reply, patched.status)
+    })
+  let assert Ok(release) = process.receive(blocked, 2500)
+  let assert Ok(Some(a_token)) =
+    broker.kv_get(client_a, "lease:loop:" <> loop.id)
+  assert string.starts_with(a_token, client_a.instance_id <> ":")
+  let #(b, pid_b) =
+    start_test_replica(
+      s3_loopback.storage(endpoint, "fence"),
+      client_b,
+      50,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  redis_mock.advance(redis, lease.ttl_ms)
+  assert redis_mock.eventually(fn() { has_loop_lease(client_b, loop.id) }, 200)
+  let patched =
+    http_req(b, ghttp.Patch, path, "{\"name\":\"Winner B\"}", json_headers())
+  assert patched.status == 200
+  process.send(release, Nil)
+  assert process.receive(a_result, 1500)
+    == Ok(Error(storage_port.PreconditionFailed))
+  assert process.receive(reply, 1500) == Ok(409)
+  let assert Ok(after) = store.get_loop(a.store, loop.id)
+  assert after.name == "Winner B"
+  let assert Ok(#(record, _)) =
+    loop_fence.read(storage, "loops/" <> loop.id <> ".json")
+  assert record.owner
+    == result.unwrap(broker.kv_get(client_b, "lease:loop:" <> loop.id), None)
+  assert has_loop_lease(client_b, loop.id)
+  stop_replica(pid_a)
+  stop_replica(pid_b)
+  broker.stop(client_a)
+  broker.stop(client_b)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+fn has_loop_lease(broker: broker.Broker, loop_id: String) -> Bool {
+  case broker.kv_get(broker, "lease:loop:" <> loop_id) {
+    Ok(Some(token)) -> string.starts_with(token, broker.instance_id <> ":")
+    _ -> False
+  }
+}
+
+@external(erlang, "open_loop_s3_loopback", "stop")
+fn stop_replica(pid: process.Pid) -> Nil
+
+pub fn ha_merge_attempt_is_reserved_and_reconciled_after_takeover_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let client_a = redis_mock.broker_on(port, "merge")
+  let client_b = redis_mock.broker_on(port, "merge")
+  let merging = process.new_subject()
+  let unexpected_merge = process.new_subject()
+  let head = string.repeat("a", 40)
+  let commit = string.repeat("b", 40)
+  let branch = "open-loop/build"
+  let repo = "acme/storefront"
+  let url = "https://github.com/" <> repo <> "/pull/42"
+  let open =
+    vcs.PrOpen(
+      head_sha: Some(head),
+      head_ref: Some(branch),
+      base_ref: Some("main"),
+      head_repo: Some(repo),
+      base_repo: Some(repo),
+      draft: False,
+      mergeable: Some(True),
+      mergeable_state: Some("clean"),
+    )
+  let merged =
+    vcs.PrMerged(
+      commit_sha: commit,
+      head_sha: Some(head),
+      head_ref: Some(branch),
+      base_ref: Some("main"),
+      head_repo: Some(repo),
+      base_repo: Some(repo),
+    )
+  let fixture =
+    vcs.VcsProvider(
+      ..vcs.dry_run_vcs_provider(),
+      name: "github",
+      web_origin: "https://github.com",
+      can_merge_repo: fn(_, _) { True },
+      get_pr_status: fn(_, _, _) { Ok(open) },
+      get_checks_status: fn(_, _, _) { Ok(vcs.ChecksPassed) },
+      merge_pr: fn(_, _, _, _, _, _) {
+        let release = process.new_subject()
+        process.send(merging, release)
+        let assert Ok(_) = process.receive(release, 5000)
+        Ok(vcs.MergeSucceeded(commit))
+      },
+    )
+  let #(a, pid_a) =
+    start_test_replica(
+      s3_loopback.storage(endpoint, "merge"),
+      client_a,
+      50,
+      None,
+      [],
+      monoid.local_client(),
+      fixture,
+    )
+  let loop =
+    Loop(
+      ..sample_loop(),
+      stage: AwaitingPrReview,
+      cadence_ms: 30_000,
+      active_pr_url: Some(url),
+      active_pr_number: Some(42),
+      monoid_chat: Some("monoid://local/merge"),
+    )
+  assert store.put_loop(a.store, loop) == Ok(loop)
+  let run =
+    model.BuildRun(
+      id: "run_ha_merge",
+      loop_id: loop.id,
+      solution_id: "sol_ha_merge",
+      cycle: loop.cycle,
+      branch:,
+      status: "pr_opened",
+      monoid_chat: loop.monoid_chat,
+      head_sha: Some(head),
+      pr_url: Some(url),
+      pr_number: Some(42),
+      merge_commit_sha: None,
+      test_summary: "Verified",
+      metric_before: 320,
+      metrics_before: dict.new(),
+      log_excerpt: "",
+      started_at_ms: 1000,
+      finished_at_ms: Some(2000),
+    )
+  assert store.put_run(a.store, run) == Ok(run)
+  let path = "/api/v1/loops/" <> loop.id <> "/advance"
+  let old_response = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let response = http_req(a, ghttp.Post, path, "", [])
+      process.send(old_response, response.status)
+    })
+  let assert Ok(release) = process.receive(merging, 2500)
+  let #(b, pid_b) =
+    start_test_replica(
+      s3_loopback.storage(endpoint, "merge"),
+      client_b,
+      50,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.VcsProvider(
+        ..fixture,
+        get_pr_status: fn(_, _, _) {
+          case broker.kv_get(client_b, "fixture:merge-visible") {
+            Ok(Some(_)) -> Ok(merged)
+            _ -> Ok(open)
+          }
+        },
+        merge_pr: fn(_, _, _, _, _, _) {
+          process.send(unexpected_merge, Nil)
+          Ok(vcs.MergeSucceeded(commit))
+        },
+      ),
+    )
+  redis_mock.advance(redis, lease.ttl_ms)
+  assert redis_mock.eventually(fn() { has_loop_lease(client_b, loop.id) }, 150)
+  let stale_provider = http_req(b, ghttp.Post, path, "", [])
+  assert stale_provider.status == 200
+  assert string.contains(
+    simulate.read_body(stale_provider),
+    "awaiting_pr_checks",
+  )
+  assert process.receive(unexpected_merge, 0) == Error(Nil)
+  assert broker.kv_set(client_b, "fixture:merge-visible", "yes", 2000)
+    == Ok(Nil)
+  let reconciled = http_req(b, ghttp.Post, path, "", [])
+  assert reconciled.status == 200
+  assert string.contains(simulate.read_body(reconciled), "pr_merge_detected")
+  process.send(release, Nil)
+  assert process.receive(old_response, 1500) == Ok(409)
+  redis_mock.flush_all(redis)
+  let assert Ok([saved_run]) = store.list_runs(a.store, loop.id)
+  assert saved_run.status == "merged"
+  assert saved_run.merge_commit_sha == Some(commit)
+  let assert Ok(saved_loop) = store.get_loop(b.store, loop.id)
+  assert saved_loop.stage == Reflecting
+  assert process.receive(unexpected_merge, 0) == Error(Nil)
+  stop_replica(pid_a)
+  stop_replica(pid_b)
+  broker.stop(client_a)
+  broker.stop(client_b)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
 }
