@@ -1426,7 +1426,7 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
       emit(
         ApiEvent::SecretMinted({
           kind: "invite",
-          label: "Single-use invite link (7 days)",
+          label: "Reusable invite link (7 days)",
           secret: "ol_inv_demo",
           command_or_url: "https://loop.example.com/?invite=ol_inv_demo",
         }),

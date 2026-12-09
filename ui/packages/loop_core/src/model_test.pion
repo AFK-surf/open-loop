@@ -118,11 +118,11 @@ test "decode_workspace_detail, invite, and token responses parse cleanly" {
     }
     Err(e) => debug_assert(false, e)
   }
-  match decode_workspace_detail("{\"workspace\":{\"id\":\"ws_1\",\"name\":\"Core\",\"members\":[{\"user_id\":\"gh:1001\",\"login\":\"alice\",\"added_at_ms\":1}],\"invites\":[{\"id\":\"inv_1\",\"created_by\":\"gh:1001\",\"expires_at_ms\":9}],\"tokens\":[{\"id\":\"tok_1\",\"kind\":\"connector\",\"label\":\"Office Mac\",\"prefix\":\"ol_conn_123456\",\"created_by\":\"gh:1001\"}]}}") {
+  match decode_workspace_detail("{\"workspace\":{\"id\":\"ws_1\",\"name\":\"Core\",\"members\":[{\"user_id\":\"gh:1001\",\"login\":\"alice\",\"added_at_ms\":1}],\"invites\":[{\"id\":\"inv_1\",\"created_by\":\"gh:1001\",\"expires_at_ms\":9,\"use_count\":3}],\"tokens\":[{\"id\":\"tok_1\",\"kind\":\"connector\",\"label\":\"Office Mac\",\"prefix\":\"ol_conn_123456\",\"created_by\":\"gh:1001\"}]}}") {
     Ok(w) => {
       debug_assert(w.id == "ws_1" && w.name == "Core", "expected workspace detail")
       debug_assert(w.members.length() == 1 && w.members[0].login == "alice", "expected member")
-      debug_assert(w.invites.length() == 1 && w.tokens.length() == 1, "expected invite and token")
+      debug_assert(w.invites.length() == 1 && w.invites[0].use_count == 3L && w.tokens.length() == 1, "expected invite with use_count and token")
     }
     Err(e) => debug_assert(false, e)
   }

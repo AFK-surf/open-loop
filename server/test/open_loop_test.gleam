@@ -2134,14 +2134,39 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
   assert string.starts_with(inv_tok, "ol_inv_")
   assert string.contains(inv_body, "https://loop.example.com/?invite=")
 
-  // Non-allowlisted Bob joins via invite; single-use replay fails
-  let assert Ok(joined) =
+  // Non-allowlisted Bob and Carol both join via the same reusable invite; re-accepting is idempotent
+  let assert Ok(inv_id) =
+    json.parse(inv_body, decode.at(["invite", "id"], decode.string))
+  let assert Ok(joined_bob) =
     workspace.accept_invite(ctx.workspaces, inv_tok, "gh:3003", "bob")
-  assert joined.id == ws_team_id
-  assert workspace.accept_invite(ctx.workspaces, inv_tok, "gh:4004", "carol")
+  assert joined_bob.id == ws_team_id
+  let assert Ok(joined_carol) =
+    workspace.accept_invite(ctx.workspaces, inv_tok, "gh:4004", "carol")
+  assert joined_carol.id == ws_team_id
+  let assert Ok(rejoined_bob) =
+    workspace.accept_invite(ctx.workspaces, inv_tok, "gh:3003", "bob")
+  assert list.length(rejoined_bob.members) == 3
+  let assert Ok(inv_after_reuse) =
+    list.find(rejoined_bob.invites, fn(i) { i.id == inv_id })
+  assert inv_after_reuse.use_count == 2
+
+  // Revoking the reusable invite immediately stops further joins
+  let rev_inv_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/invites/" <> inv_id <> "/revoke",
+      "",
+      [#("cookie", alice_cookie)],
+    )
+  assert rev_inv_resp.status == 200
+  assert workspace.accept_invite(ctx.workspaces, inv_tok, "gh:5005", "dave")
     == Error(workspace.WsNotFound(
-      "invite token is invalid, expired, or already used",
+      "invite token is invalid, expired, or revoked",
     ))
+  // Remove Carol so subsequent last-member checks stay on Alice + Bob
+  let assert Ok(_) =
+    workspace.remove_member(ctx.workspaces, ws_team_id, "gh:4004")
 
   // Bob's GitHub cookie is now valid because Bob is a workspace member
   let bob_cookie =
@@ -2314,7 +2339,13 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       decode.at(["token"], decode.string),
     )
 
-  // Equal member Bob can remove creator Alice; revokes Alice's tokens & unused invites
+  // Use Alice's reusable invite once before removing Alice — removing Alice must still revoke it!
+  let assert Ok(_) =
+    workspace.accept_invite(ctx.workspaces, alice_inv2_tok, "gh:6006", "erin")
+  let assert Ok(_) =
+    workspace.remove_member(ctx.workspaces, ws_team_id, "gh:6006")
+
+  // Equal member Bob can remove creator Alice; revokes Alice's tokens & active (even previously used) invites
   let rem_alice =
     http_req(
       ctx,
@@ -2339,7 +2370,7 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       "alice",
     )
     == Error(workspace.WsNotFound(
-      "invite token is invalid, expired, or already used",
+      "invite token is invalid, expired, or revoked",
     ))
 
   // Fail-closed: corrupt workspaces.json refuses actor startup without overwriting

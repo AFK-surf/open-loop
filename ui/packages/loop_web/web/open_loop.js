@@ -54,7 +54,7 @@
       }
       const invErr = (params.get('invite_error') || '').trim();
       if (invErr) {
-        initialAuthError = 'This workspace invite link is invalid, expired, or already used.';
+        initialAuthError = 'This workspace invite link is invalid, expired, or revoked.';
         params.delete('invite_error');
         dirty = true;
       }
@@ -63,7 +63,7 @@
         params.delete('auth_error');
         dirty = true;
         if (code === 'not_allowed') initialAuthError = 'Your GitHub account is not authorized for this instance.';
-        else if (code === 'invite_invalid') initialAuthError = 'This workspace invite link is invalid, expired, or already used.';
+        else if (code === 'invite_invalid') initialAuthError = 'This workspace invite link is invalid, expired, or revoked.';
         else if (code === 'invalid_state') initialAuthError = 'Sign-in session expired. Please try again.';
         else initialAuthError = 'GitHub sign-in failed. Please try again.';
       }

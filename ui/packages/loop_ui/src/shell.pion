@@ -1995,7 +1995,7 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                       } else if sec.kind == "connector" {
                         "Paste into Monoid Settings -> Connects -> Comma (auto-mounts workspace MCP on supported stations)."
                       } else {
-                        "Share this single-use link to invite an equal workspace member."
+                        "Share this reusable link (valid 7 days, revoke anytime) to invite equal workspace members."
                       }
                       <Words in={card} text=>{sec_hint} size={t_sm} ink=>{pal(app).text_tertiary} wrap />
                       DsCodeChip(card, app, sec.command_or_url)
@@ -2092,7 +2092,7 @@ fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
     children={fn(col : view::View) -> Unit {
       <Words
         in={col}
-        text=>{"All workspace members have equal permissions. Removing a member revokes their tokens and unused invites."}
+        text=>{"All workspace members have equal permissions. Removing a member revokes their tokens and active invites."}
         size={t_sm}
         ink=>{pal(app).text_tertiary}
         wrap
@@ -2126,11 +2126,12 @@ fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
           }
           if detail.invites.length() > 0 {
             HLine(col, app)
-            <SectionLabel in={col} app={app} text="Pending Invites" />
+            <SectionLabel in={col} app={app} text="Active Invites" />
             for inv in detail.invites {
               let inv_id = inv.id
+              let inv_txt = if inv.use_count > 0L { "\{inv_id} · \{inv.use_count} joined" } else { inv_id }
               <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
-                <Words text=>{inv_id} size={t_sm} ink=>{pal(app).text_secondary} shrinks />
+                <Words text=>{inv_txt} size={t_sm} ink=>{pal(app).text_secondary} shrinks />
                 <ui::Spacer />
                 <DsButton app={app} label=>{"Revoke"} size={.Xs} tone={.Secondary} on_press=>{app.revoke_workspace_invite(inv_id)} />
               </ui::Row>
