@@ -1,4 +1,6 @@
+import gleam/bit_array
 import gleam/bytes_tree
+import gleam/crypto
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -2118,7 +2120,7 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       decode.at(["workspace", "id"], decode.string),
     )
 
-  // Alice creates a single-use invite for `ws_team`
+  // Alice creates a reusable invite for `ws_team`
   let inv_resp =
     http_req(
       ctx,
@@ -2134,14 +2136,39 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
   assert string.starts_with(inv_tok, "ol_inv_")
   assert string.contains(inv_body, "https://loop.example.com/?invite=")
 
-  // Non-allowlisted Bob joins via invite; single-use replay fails
-  let assert Ok(joined) =
+  // Non-allowlisted Bob and Carol both join via the same reusable invite; re-accepting is idempotent
+  let assert Ok(inv_id) =
+    json.parse(inv_body, decode.at(["invite", "id"], decode.string))
+  let assert Ok(joined_bob) =
     workspace.accept_invite(ctx.workspaces, inv_tok, "gh:3003", "bob")
-  assert joined.id == ws_team_id
-  assert workspace.accept_invite(ctx.workspaces, inv_tok, "gh:4004", "carol")
+  assert joined_bob.id == ws_team_id
+  let assert Ok(joined_carol) =
+    workspace.accept_invite(ctx.workspaces, inv_tok, "gh:4004", "carol")
+  assert joined_carol.id == ws_team_id
+  let assert Ok(rejoined_bob) =
+    workspace.accept_invite(ctx.workspaces, inv_tok, "gh:3003", "bob")
+  assert list.length(rejoined_bob.members) == 3
+  let assert Ok(inv_after_reuse) =
+    list.find(rejoined_bob.invites, fn(i) { i.id == inv_id })
+  assert inv_after_reuse.used_by == ["gh:3003", "gh:4004"]
+
+  // Revoking the reusable invite immediately stops further joins
+  let rev_inv_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/invites/" <> inv_id <> "/revoke",
+      "",
+      [#("cookie", alice_cookie)],
+    )
+  assert rev_inv_resp.status == 200
+  assert workspace.accept_invite(ctx.workspaces, inv_tok, "gh:5005", "dave")
     == Error(workspace.WsNotFound(
-      "invite token is invalid, expired, or already used",
+      "invite token is invalid, expired, or revoked",
     ))
+  // Remove Carol so subsequent last-member checks stay on Alice + Bob
+  let assert Ok(_) =
+    workspace.remove_member(ctx.workspaces, ws_team_id, "gh:4004")
 
   // Bob's GitHub cookie is now valid because Bob is a workspace member
   let bob_cookie =
@@ -2281,7 +2308,7 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
     )
   assert mcp_admin_blocked.status == 403
 
-  // Alice mints an MCP token + unused invite in `ws_team` before being removed
+  // Alice mints an MCP token + reusable invite in `ws_team` before being removed
   let alice_mcp_resp =
     http_req(
       ctx,
@@ -2314,7 +2341,39 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       decode.at(["token"], decode.string),
     )
 
-  // Equal member Bob can remove creator Alice; revokes Alice's tokens & unused invites
+  // P1-2: Erin joins via Alice's reusable invite and is removed -> invite is automatically revoked
+  // so Erin cannot immediately re-join using the same link!
+  let assert Ok(_) =
+    workspace.accept_invite(ctx.workspaces, alice_inv2_tok, "gh:6006", "erin")
+  let assert Ok(_) =
+    workspace.remove_member(ctx.workspaces, ws_team_id, "gh:6006")
+  assert workspace.accept_invite(
+      ctx.workspaces,
+      alice_inv2_tok,
+      "gh:6006",
+      "erin",
+    )
+    == Error(workspace.WsNotFound(
+      "invite token is invalid, expired, or revoked",
+    ))
+
+  // Alice creates another active reusable invite before being removed; removing Alice revokes it too
+  let alice_inv3_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/invites",
+      "",
+      [#("cookie", alice_cookie)],
+    )
+  assert alice_inv3_resp.status == 201
+  let assert Ok(alice_inv3_tok) =
+    json.parse(
+      simulate.read_body(alice_inv3_resp),
+      decode.at(["token"], decode.string),
+    )
+
+  // Equal member Bob can remove creator Alice; revokes Alice's tokens & active invites
   let rem_alice =
     http_req(
       ctx,
@@ -2334,13 +2393,55 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
   assert alice_revoked_mcp.status == 401
   assert workspace.accept_invite(
       ctx.workspaces,
-      alice_inv2_tok,
+      alice_inv3_tok,
       "gh:1001",
       "alice",
     )
     == Error(workspace.WsNotFound(
-      "invite token is invalid, expired, or already used",
+      "invite token is invalid, expired, or revoked",
     ))
+
+  // P1-1: Legacy workspaces.json migration — already-consumed single-use invite ("used_by": "gh:999")
+  // NEVER resurrects as reusable, while unused legacy invite ("used_by": null) remains reusable.
+  let legacy_dir = "/tmp/open_loop_legacy_inv_" <> random_hex(6)
+  let assert Ok(_) = ensure_dir_erl(legacy_dir)
+  let consumed_hash =
+    crypto.hash(crypto.Sha256, <<"ol_inv_legacy_consumed":utf8>>)
+    |> bit_array.base16_encode
+    |> string.lowercase
+  let unused_hash =
+    crypto.hash(crypto.Sha256, <<"ol_inv_legacy_unused":utf8>>)
+    |> bit_array.base16_encode
+    |> string.lowercase
+  let future_exp = int.to_string(now_sec * 1000 + 600_000_000)
+  let legacy_json =
+    "[{\"id\":\"ws_leg\",\"name\":\"Legacy\",\"created_by\":\"gh:1\",\"created_at_ms\":1,\"updated_at_ms\":1,\"members\":[{\"user_id\":\"gh:1\",\"login\":\"a\",\"added_at_ms\":1}],\"invites\":[{\"id\":\"inv_used\",\"workspace_id\":\"ws_leg\",\"token_hash\":\""
+    <> consumed_hash
+    <> "\",\"created_by\":\"gh:1\",\"created_at_ms\":1,\"expires_at_ms\":"
+    <> future_exp
+    <> ",\"revoked_at_ms\":null,\"used_by\":\"gh:999\"},{\"id\":\"inv_open\",\"workspace_id\":\"ws_leg\",\"token_hash\":\""
+    <> unused_hash
+    <> "\",\"created_by\":\"gh:1\",\"created_at_ms\":1,\"expires_at_ms\":"
+    <> future_exp
+    <> ",\"revoked_at_ms\":null,\"used_by\":null}],\"tokens\":[]}]"
+  let assert Ok(_) =
+    write_atomic_erl(legacy_dir <> "/workspaces.json", legacy_json)
+  let assert Ok(started_leg) = workspace.start_with_dir(legacy_dir)
+  let leg_ws = started_leg.data
+  assert workspace.accept_invite(
+      leg_ws,
+      "ol_inv_legacy_consumed",
+      "gh:7007",
+      "mallory",
+    )
+    == Error(workspace.WsNotFound(
+      "invite token is invalid, expired, or revoked",
+    ))
+  let assert Ok(_) =
+    workspace.accept_invite(leg_ws, "ol_inv_legacy_unused", "gh:7008", "frank")
+  let assert Ok(_) =
+    workspace.accept_invite(leg_ws, "ol_inv_legacy_unused", "gh:7009", "grace")
+  let _ = remove_dir_erl(legacy_dir)
 
   // Fail-closed: corrupt workspaces.json refuses actor startup without overwriting
   let bad_ws_dir = "/tmp/open_loop_bad_ws_" <> random_hex(6)

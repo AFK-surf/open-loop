@@ -131,6 +131,7 @@ pub struct WorkspaceInvite {
   pub id : String
   pub created_by : String
   pub expires_at_ms : Int64
+  pub use_count : Int64
 }
 
 pub struct WorkspaceTokenItem {
@@ -1215,6 +1216,7 @@ pub fn decode_workspace_detail(raw : String) -> Result[WorkspaceDetail, String] 
                 id: str_or(inv, "id", ""),
                 created_by: str_or(inv, "created_by", ""),
                 expires_at_ms: i64_or(inv, "expires_at_ms", 0L),
+                use_count: i64_or(inv, "use_count", 0L),
               })
             }
           }
@@ -1263,7 +1265,7 @@ pub fn decode_invite_created(raw : String, fallback_origin : String) -> Result[M
       } else {
         "/?invite=\{token}"
       }
-      Ok({ kind: "invite", label: "Single-use invite link (7 days)", secret: token, command_or_url: url })
+      Ok({ kind: "invite", label: "Reusable invite link (7 days)", secret: token, command_or_url: url })
     }
   }
 }
