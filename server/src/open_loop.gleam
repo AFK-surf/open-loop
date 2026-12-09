@@ -17,6 +17,7 @@ import mist
 import open_loop/auth
 import open_loop/connector
 import open_loop/events
+import open_loop/github_app
 import open_loop/http
 import open_loop/monoid
 import open_loop/ops
@@ -161,15 +162,63 @@ fn start_server() -> Nil {
     Some("true") | Some("1") | Some("TRUE") -> True
     _ -> False
   }
-  let vcs_provider = case opt_env("OPEN_LOOP_GITHUB_TOKEN") {
-    Some(tok) ->
-      vcs.github_provider_with_options(
-        tok,
-        opt_env("OPEN_LOOP_GITHUB_API_BASE")
-          |> option.unwrap("https://api.github.com"),
+  let allow_dry_run = case opt_env("OPEN_LOOP_ALLOW_DRY_RUN") {
+    Some("true") | Some("1") | Some("TRUE") -> True
+    _ -> False
+  }
+  let gh_app_id = opt_env("OPEN_LOOP_GITHUB_APP_ID")
+  let gh_app_slug = opt_env("OPEN_LOOP_GITHUB_APP_SLUG")
+  let gh_app_key_raw = opt_env("OPEN_LOOP_GITHUB_APP_PRIVATE_KEY")
+  let gh_app_cfg = case gh_app_id, gh_app_slug, gh_app_key_raw {
+    None, None, None -> None
+    Some(app_id), Some(slug), Some(key_raw) ->
+      case github_app.normalize_private_key_pem(key_raw) {
+        Ok(private_key_pem) ->
+          Some(github_app.GitHubAppConfig(
+            app_id:,
+            slug:,
+            private_key_pem:,
+            api_base: auth_cfg.github_api_base,
+            oauth_base: auth_cfg.github_oauth_base,
+            client_id: option.or(
+              opt_env("OPEN_LOOP_GITHUB_APP_CLIENT_ID"),
+              auth_cfg.github_client_id,
+            ),
+            client_secret: option.or(
+              opt_env("OPEN_LOOP_GITHUB_APP_CLIENT_SECRET"),
+              auth_cfg.github_client_secret,
+            ),
+          ))
+        Error(reason) ->
+          fail("invalid OPEN_LOOP_GITHUB_APP_PRIVATE_KEY: " <> reason)
+      }
+    _, _, _ ->
+      fail(
+        "partial GitHub App configuration: set OPEN_LOOP_GITHUB_APP_ID, OPEN_LOOP_GITHUB_APP_SLUG, and OPEN_LOOP_GITHUB_APP_PRIVATE_KEY together",
+      )
+  }
+  let gh_app_name = process.new_name("open_loop_github_app")
+  let gh_app_handle =
+    option.map(gh_app_cfg, fn(cfg) { github_app.from_name(cfg, gh_app_name) })
+  let vcs_provider = case gh_app_handle, opt_env("OPEN_LOOP_GITHUB_TOKEN") {
+    Some(app), _ ->
+      vcs.github_app_provider(
+        app,
+        ws_store,
+        auth_cfg.github_api_base,
         allow_no_ci,
       )
-    None -> vcs.dry_run_vcs_provider()
+    None, Some(tok) ->
+      vcs.github_provider_with_options(
+        tok,
+        auth_cfg.github_api_base,
+        allow_no_ci,
+      )
+    None, None ->
+      case is_loopback || allow_dry_run {
+        True -> vcs.dry_run_vcs_provider()
+        False -> vcs.unconfigured_vcs_provider()
+      }
   }
 
   let deps =
@@ -198,6 +247,9 @@ fn start_server() -> Nil {
       auth: auth_cfg,
       allowed_hosts:,
       monoid_mode: monoid_client.name,
+      vcs_mode: vcs_provider.name,
+      github_app: gh_app_handle,
+      can_merge_repo: vcs_provider.can_merge_repo,
       actor: auth.LocalAdmin,
       active_workspace: None,
     )
@@ -205,11 +257,17 @@ fn start_server() -> Nil {
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
   // Single-root OTP RestForOne supervision tree:
-  //   store -> workspaces -> events -> connector -> registry -> workers -> mist
-  case
+  //   store -> workspaces -> [github_app] -> events -> connector -> registry -> workers -> mist
+  let sup0 =
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(data_dir, store_name))
     |> supervisor.add(workspace.supervised(data_dir, ws_name))
+  let sup1 = case gh_app_cfg {
+    Some(cfg) -> supervisor.add(sup0, github_app.supervised(cfg, gh_app_name))
+    None -> sup0
+  }
+  case
+    sup1
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(data_dir, connector_name))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))

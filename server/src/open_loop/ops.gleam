@@ -18,7 +18,8 @@ import open_loop/auth.{
 }
 import open_loop/connector.{type ConnectorHub}
 import open_loop/events.{type Hub, Event}
-import open_loop/model.{type Loop, Loop, Observing}
+import open_loop/github_app.{type GitHubApp}
+import open_loop/model.{type Loop, Loop, ManualReview, Observing}
 import open_loop/registry.{type Registry}
 import open_loop/store.{type Store}
 import open_loop/worker.{
@@ -41,6 +42,9 @@ pub type Context {
     auth: AuthConfig,
     allowed_hosts: List(String),
     monoid_mode: String,
+    vcs_mode: String,
+    github_app: Option(GitHubApp),
+    can_merge_repo: fn(String, String) -> Bool,
     actor: Principal,
     active_workspace: Option(String),
   )
@@ -256,6 +260,25 @@ pub fn all() -> List(Op) {
         Param("token_id", Path, Str, True, "Token identifier"),
       ],
       run: run_workspace_token_revoke,
+    ),
+    Op(
+      id: "workspace.github_disconnect",
+      mcp_name: "workspace_github_disconnect",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/github-installations/{installation_id}/disconnect",
+      success_status: 200,
+      summary: "Disconnect a GitHub App installation from this workspace",
+      params: [
+        Param("workspace_id", Path, Str, True, "Workspace identifier"),
+        Param(
+          "installation_id",
+          Path,
+          Str,
+          True,
+          "GitHub App installation numeric ID",
+        ),
+      ],
+      run: run_workspace_github_disconnect,
     ),
     Op(
       id: "template.list",
@@ -747,6 +770,10 @@ fn run_health(
   ctx: Context,
   _args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
+  let gh_app_slug = case ctx.github_app {
+    Some(app) -> json.string(github_app.config(app).slug)
+    None -> json.null()
+  }
   Ok(OpResult(
     status: 200,
     body: json.object([
@@ -754,7 +781,13 @@ fn run_health(
       #("service", json.string("open-loop")),
       #("version", json.string(ctx.version)),
       #("monoid_mode", json.string(ctx.monoid_mode)),
-      #("auto_merge_default", json.bool(True)),
+      #("vcs_mode", json.string(ctx.vcs_mode)),
+      #("github_app_configured", json.bool(option.is_some(ctx.github_app))),
+      #("github_app_slug", gh_app_slug),
+      #(
+        "auto_merge_default",
+        json.bool(ctx.vcs_mode == "github" || ctx.vcs_mode == "github_app"),
+      ),
     ]),
   ))
 }
@@ -1208,6 +1241,29 @@ fn run_workspace_token_revoke(
   ))
 }
 
+fn run_workspace_github_disconnect(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use inst_raw <- result.try(req_string_bounded(args, "installation_id", 32))
+  use inst_id <- result.try(case int.parse(string.trim(inst_raw)) {
+    Ok(n) if n > 0 -> Ok(n)
+    _ -> Error(InvalidArgument("installation_id must be a positive integer"))
+  })
+  use updated <- result.try(
+    workspace.unbind_github_installation(ctx.workspaces, ws_id, inst_id)
+    |> result.map_error(map_ws_error),
+  )
+  case ctx.github_app {
+    Some(app) -> github_app.invalidate_installation_token(app, inst_id)
+    None -> Nil
+  }
+  Ok(OpResult(status: 200, body: workspace.detail_to_json(updated)))
+}
+
 fn run_template_list(
   _ctx: Context,
   _args: Dict(String, Dynamic),
@@ -1386,10 +1442,13 @@ fn run_loop_get(
     store.list_reflections(ctx.store, id) |> result.map_error(map_store_error),
   )
   let recent = signals |> list.reverse |> list.take(50) |> list.reverse
+  let gh_connected = ctx.can_merge_repo(loop.workspace_id, loop.repo)
   Ok(OpResult(
     status: 200,
     body: json.object([
       #("loop", model.loop_to_json(loop)),
+      #("github_connected", json.bool(gh_connected)),
+      #("vcs_mode", json.string(ctx.vcs_mode)),
       #("signals", json.array(recent, model.signal_to_json)),
       #("suggestions", json.array(suggestions, model.suggestion_to_json)),
       #("solutions", json.array(solutions, model.solution_to_json)),
@@ -1751,7 +1810,14 @@ fn run_record_merge(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  use _ <- result.try(authorize_loop(ctx, loop_id))
+  use loop <- result.try(authorize_loop(ctx, loop_id))
+  use _ <- result.try(case ctx.actor, loop.merge_policy {
+    ScopedMcp(_, _), ManualReview ->
+      Error(Forbidden(
+        "Manual merge policy requires a workspace member to merge this pull request.",
+      ))
+    _, _ -> Ok(Nil)
+  })
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
   use commit_sha <- result.try(opt_string(args, "commit_sha"))
   use w <- result.try(
@@ -1926,7 +1992,8 @@ fn is_op_allowed_for_actor(op: Op, actor: Principal) -> Bool {
         | "workspace.invite_accept"
         | "workspace.invite_revoke"
         | "workspace.token_create"
-        | "workspace.token_revoke" -> False
+        | "workspace.token_revoke"
+        | "workspace.github_disconnect" -> False
         _ -> True
       }
     _ -> True

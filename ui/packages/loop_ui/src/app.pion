@@ -52,6 +52,7 @@ pub enum ApiCmd {
   RevokeInvite(String, String)
   CreateToken(String, String, String)
   RevokeToken(String, String)
+  DisconnectGitHub(String, Int64)
   FetchLoops
   FetchDetail(String)
   CreateLoop(CreateLoopInput)
@@ -234,6 +235,7 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::RevokeInvite(ws_id, inv_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/invites/\{url_encode_segment(inv_id)}/revoke", "{}", PendingKind::ExpectWorkspaceMutation("Invite revoked"))
     ApiCmd::CreateToken(ws_id, kind, label) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/tokens", "{\"kind\":\{json_quote(kind)},\"label\":\{json_quote(label)}}", PendingKind::ExpectTokenCreate)
     ApiCmd::RevokeToken(ws_id, tok_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/tokens/\{url_encode_segment(tok_id)}/revoke", "{}", PendingKind::ExpectWorkspaceMutation("Token revoked"))
+    ApiCmd::DisconnectGitHub(ws_id, inst_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/github-installations/\{inst_id}/disconnect", "{}", PendingKind::ExpectWorkspaceMutation("GitHub disconnected"))
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
     ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{url_encode_segment(loop_id)}", "", PendingKind::ExpectDetail)
     ApiCmd::CreateLoop(inp) => {
@@ -477,6 +479,10 @@ pub struct App {
   pub auth_user_id : signals::Signal[String]
   pub auth_has_github : signals::Signal[Bool]
   pub auth_has_token : signals::Signal[Bool]
+  pub vcs_mode : signals::Signal[String]
+  pub github_app_configured : signals::Signal[Bool]
+  pub github_app_slug : signals::Signal[String]
+  pub create_merge_policy : signals::Signal[String]
   pub auth_error : signals::Signal[String]
   pub auth_busy : signals::Signal[Bool]
   pub in_flight : signals::Signal[Int]
@@ -558,6 +564,10 @@ pub fn App::new(
     auth_user_id: signals::signal(""),
     auth_has_github: signals::signal(false),
     auth_has_token: signals::signal(false),
+    vcs_mode: signals::signal(if live_mode { "unconfigured" } else { "github_app" }),
+    github_app_configured: signals::signal(!live_mode),
+    github_app_slug: signals::signal(if live_mode { "" } else { "open-loop" }),
+    create_merge_policy: signals::signal("auto"),
     auth_error: signals::signal(""),
     auth_busy: signals::signal(false),
     in_flight: signals::signal(0),
@@ -568,7 +578,7 @@ pub fn App::new(
     field_unit: ui::Field::new(text="bps"),
     field_baseline: ui::Field::new(text="320"),
     field_target: ui::Field::new(text="450"),
-    field_cadence: ui::Field::new(text="5"),
+    field_cadence: ui::Field::new(text="300"),
     field_merge_policy: ui::Field::new(text="auto"),
     field_token: ui::Field::new(text=""),
     field_ws_create: ui::Field::new(text=""),
@@ -969,8 +979,35 @@ pub fn App::close_workspace(self : App) -> Unit {
   self.sync_url(false)
 }
 
-pub fn App::open_monoid(self : App) -> Unit {
+pub fn App::open_github_settings(self : App) -> Unit {
   self.open_workspace(2)
+}
+
+pub fn App::open_monoid(self : App) -> Unit {
+  self.open_workspace(3)
+}
+
+pub fn App::install_github_app(self : App) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id == "" {
+    return
+  }
+  if self.live_mode {
+    hostapi::app_tell("open_loop.navigate", "/api/v1/auth/github-app/install?workspace=\{url_encode_segment(ws_id)}")
+  }
+}
+
+pub fn App::disconnect_github_installation(self : App, inst_id : Int64) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" && inst_id > 0L {
+    self.workspace_error.set("")
+    self.worker.send(ApiCmd::DisconnectGitHub(ws_id, inst_id))
+  }
+}
+
+pub fn App::set_create_merge_policy(self : App, policy : String) -> Unit {
+  self.create_merge_policy.set(policy)
+  self.field_merge_policy.set(policy)
 }
 
 pub fn App::close_monoid(self : App) -> Unit {
@@ -1168,16 +1205,12 @@ pub fn App::submit_create(self : App) -> Unit {
   let cadence = match parse_i64_strict(self.field_cadence.text()) {
     Some(v) if v >= 0L && v <= 86400L => v
     _ => {
-      self.sheet_error.set("Cadence must be 0 (manual) or 1..86400 seconds.")
+      self.sheet_error.set("Check interval must be 0 (manual) or 1..86400 seconds.")
       return
     }
   }
-  let policy_raw = self.field_merge_policy.text().trim()
-  let merge_policy = if policy_raw == "" { "auto" } else { policy_raw }
-  if merge_policy != "auto" && merge_policy != "manual" {
-    self.sheet_error.set("Merge policy must be auto or manual.")
-    return
-  }
+  let policy_raw = self.create_merge_policy.untracked()
+  let merge_policy = if policy_raw == "manual" { "manual" } else { "auto" }
   let unit = self.field_unit.text().trim()
   let primary_dir = if baseline > target { "lower" } else { "higher" }
   let metrics : Array[CreateMetricSpec] = [
@@ -1285,6 +1318,9 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.auth_user_id.set(st.user_id)
       self.auth_has_github.set(st.has_github)
       self.auth_has_token.set(st.has_token)
+      self.vcs_mode.set(st.vcs_mode)
+      self.github_app_configured.set(st.github_app_configured)
+      self.github_app_slug.set(st.github_app_slug)
       self.auth_busy.set(false)
       self.workspaces_data.v = st.workspaces
       self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
@@ -1595,6 +1631,9 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           has_token: false,
           workspaces: [{ id: "ws_local", name: "Local", member_count: 1L }],
           active_workspace: "ws_local",
+          vcs_mode: "github_app",
+          github_app_configured: true,
+          github_app_slug: "open-loop",
         }),
       )
       ApiCmd::FetchMonoidStatus =>
@@ -1617,6 +1656,9 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           members: [{ user_id: "gh:1001", login: "alice", added_at_ms: 1L }],
           invites: [],
           tokens: [],
+          github_installations: [
+            { installation_id: 777L, account_login: "acme", account_type: "Organization", connected_by: "gh:1001", connected_at_ms: 1L },
+          ],
         }),
       )
       ApiCmd::CreateWorkspace(name) =>
@@ -1627,6 +1669,9 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           members: [{ user_id: "gh:1001", login: "alice", added_at_ms: 1L }],
           invites: [],
           tokens: [],
+          github_installations: [
+            { installation_id: 777L, account_login: "acme", account_type: "Organization", connected_by: "gh:1001", connected_at_ms: 1L },
+          ],
         }),
       )
       ApiCmd::RenameWorkspace(_, _) => emit(ApiEvent::WorkspaceMutationOk("Workspace renamed"))
@@ -1649,6 +1694,9 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           members: [{ user_id: "gh:1001", login: "alice", added_at_ms: 1L }],
           invites: [],
           tokens: [],
+          github_installations: [
+            { installation_id: 777L, account_login: "acme", account_type: "Organization", connected_by: "gh:1001", connected_at_ms: 1L },
+          ],
         }),
       )
       ApiCmd::RevokeInvite(_, _) => emit(ApiEvent::WorkspaceMutationOk("Invite revoked"))
@@ -1662,6 +1710,7 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
         }),
       )
       ApiCmd::RevokeToken(_, _) => emit(ApiEvent::WorkspaceMutationOk("Token revoked"))
+      ApiCmd::DisconnectGitHub(_, _) => emit(ApiEvent::WorkspaceMutationOk("GitHub disconnected"))
       ApiCmd::SignInToken(_) => emit(ApiEvent::SignedIn("token"))
       ApiCmd::SignOut => emit(ApiEvent::SignedOut)
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))

@@ -59,6 +59,8 @@ pub fn workspace_tab_slug(idx : Int) -> String {
   if idx == 1 {
     "members"
   } else if idx == 2 {
+    "github"
+  } else if idx == 3 {
     "stations"
   } else {
     ""
@@ -68,7 +70,8 @@ pub fn workspace_tab_slug(idx : Int) -> String {
 pub fn workspace_tab_from_slug(slug : String) -> Int {
   match slug {
     "members" => 1
-    "stations" | "monoid" => 2
+    "github" => 2
+    "stations" | "monoid" => 3
     _ => 0
   }
 }

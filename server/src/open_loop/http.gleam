@@ -22,6 +22,7 @@ import mist
 import open_loop/auth.{type Principal, GlobalToken, LocalAdmin, ScopedMcp, User}
 import open_loop/connector
 import open_loop/events
+import open_loop/github_app
 import open_loop/ops.{type Context, Context, McpAccepted, McpJson}
 import open_loop/workspace
 import wisp
@@ -117,6 +118,7 @@ pub fn serve(
 }
 
 pub fn handle_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
+  use <- wisp.rescue_crashes
   case check_host(req, ctx) {
     Error(resp) -> resp
     Ok(_) -> route_wisp(req, ctx)
@@ -145,6 +147,10 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
     Get, ["api", "v1", "auth", "github"] -> handle_auth_github(req, ctx)
     Get, ["api", "v1", "auth", "github", "callback"] ->
       handle_auth_github_callback(req, ctx)
+    Get, ["api", "v1", "auth", "github-app", "install"] ->
+      handle_github_app_install(req, ctx)
+    Get, ["api", "v1", "auth", "github-app", "callback"] ->
+      handle_github_app_callback(req, ctx)
     Post, ["mcp"] -> {
       use principal <- guard_mcp_mutation(req, ctx)
       use body <- wisp.require_string_body(req)
@@ -492,6 +498,10 @@ fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
       }
     }
   }
+  let gh_app_slug = case ctx.github_app {
+    Some(app) -> json.string(github_app.config(app).slug)
+    None -> json.null()
+  }
   wisp.json_response(
     json.to_string(
       json.object([
@@ -502,6 +512,9 @@ fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
         #("providers", json.array(auth.providers(ctx.auth), json.string)),
         #("workspaces", json.array(ws_list, workspace.summary_to_json)),
         #("active_workspace", json.nullable(active_ws, json.string)),
+        #("vcs_mode", json.string(ctx.vcs_mode)),
+        #("github_app_configured", json.bool(option.is_some(ctx.github_app))),
+        #("github_app_slug", gh_app_slug),
       ]),
     ),
     200,
@@ -767,6 +780,187 @@ fn handle_auth_github_callback(
         _, _, _ -> fail_redirect("invalid_state")
       }
     }
+  }
+}
+
+fn handle_github_app_install(req: wisp.Request, ctx: Context) -> wisp.Response {
+  case ctx.github_app {
+    None ->
+      wisp.response(302)
+      |> response.set_header("location", "/?github_error=not_configured")
+      |> response.set_header("cache-control", "no-store")
+    Some(app) ->
+      case authenticate_req(req, ctx) {
+        Ok(User(user_id:, ..)) -> {
+          let query = wisp.get_query(req)
+          let ws_id =
+            list.key_find(query, "workspace")
+            |> result.map(string.trim)
+            |> result.unwrap("")
+          case
+            ws_id != "" && workspace.is_member(ctx.workspaces, ws_id, user_id)
+          {
+            False ->
+              wisp.response(302)
+              |> response.set_header("location", "/?github_error=forbidden")
+              |> response.set_header("cache-control", "no-store")
+            True -> {
+              let state_tok = auth.random_hex(24)
+              let signed =
+                auth.mint_gh_install_state_cookie(
+                  ctx.auth,
+                  state_tok,
+                  ws_id,
+                  user_id,
+                  auth.now_ms() / 1000,
+                )
+              let secure = auth.is_https_request(req, ctx.auth)
+              let cookie =
+                auth.set_cookie_header(
+                  auth.gh_install_state_cookie_name,
+                  signed,
+                  "/api/v1/auth/github-app/callback",
+                  auth.oauth_state_ttl_seconds,
+                  secure,
+                )
+              let dest =
+                github_app.install_url(github_app.config(app), state_tok)
+              wisp.response(302)
+              |> response.set_header("location", dest)
+              |> response.set_header("cache-control", "no-store")
+              |> response.prepend_header("set-cookie", cookie)
+            }
+          }
+        }
+        _ ->
+          wisp.response(302)
+          |> response.set_header("location", "/?github_error=signin_required")
+          |> response.set_header("cache-control", "no-store")
+      }
+  }
+}
+
+fn handle_github_app_callback(
+  req: wisp.Request,
+  ctx: Context,
+) -> wisp.Response {
+  let secure = auth.is_https_request(req, ctx.auth)
+  let clear_state =
+    auth.clear_cookie_header(
+      auth.gh_install_state_cookie_name,
+      "/api/v1/auth/github-app/callback",
+      secure,
+    )
+  let redirect_err = fn(ws_opt: Option(String), code: String) {
+    let base = case ws_opt {
+      Some(ws_id) if ws_id != "" ->
+        "/w/" <> uri.percent_encode(ws_id) <> "/settings/github"
+      _ -> "/"
+    }
+    wisp.response(302)
+    |> response.set_header("location", base <> "?github_error=" <> code)
+    |> response.set_header("cache-control", "no-store")
+    |> response.prepend_header("set-cookie", clear_state)
+  }
+  case ctx.github_app {
+    None -> redirect_err(None, "not_configured")
+    Some(app) ->
+      case authenticate_req(req, ctx) {
+        Ok(User(user_id:, ..)) -> {
+          let query = wisp.get_query(req)
+          let inst_raw =
+            list.key_find(query, "installation_id")
+            |> result.map(string.trim)
+            |> result.unwrap("")
+          let state_raw =
+            list.key_find(query, "state")
+            |> result.map(string.trim)
+            |> result.unwrap("")
+          let code_opt =
+            list.key_find(query, "code")
+            |> result.map(string.trim)
+            |> option.from_result
+          let cookie_state_opt =
+            request.get_header(req, "cookie")
+            |> result.map(fn(h) {
+              auth.extract_cookie(h, auth.gh_install_state_cookie_name)
+            })
+            |> result.unwrap(None)
+          case int.parse(inst_raw), state_raw != "", cookie_state_opt {
+            Ok(inst_id), True, Some(signed_cookie) if inst_id > 0 ->
+              case
+                auth.verify_gh_install_state_cookie(
+                  ctx.auth,
+                  signed_cookie,
+                  state_raw,
+                  user_id,
+                  auth.now_ms() / 1000,
+                )
+              {
+                Error(_) -> redirect_err(None, "invalid_state")
+                Ok(ws_id) ->
+                  case workspace.is_member(ctx.workspaces, ws_id, user_id) {
+                    False -> redirect_err(None, "forbidden")
+                    True -> {
+                      let cfg = github_app.config(app)
+                      case github_app.fetch_installation(cfg, inst_id) {
+                        Error(_) -> redirect_err(Some(ws_id), "verify_failed")
+                        Ok(info) -> {
+                          let redirect_uri =
+                            auth.public_origin(req, ctx.auth)
+                            <> "/api/v1/auth/github-app/callback"
+                          case
+                            github_app.verify_user_installation_access(
+                              cfg,
+                              user_id,
+                              info,
+                              code_opt,
+                              redirect_uri,
+                            )
+                          {
+                            Error(_) ->
+                              redirect_err(Some(ws_id), "access_denied")
+                            Ok(_) ->
+                              case
+                                workspace.bind_github_installation(
+                                  ctx.workspaces,
+                                  ws_id,
+                                  info.installation_id,
+                                  info.account_login,
+                                  info.account_type,
+                                  user_id,
+                                )
+                              {
+                                Ok(_) ->
+                                  wisp.response(302)
+                                  |> response.set_header(
+                                    "location",
+                                    "/w/"
+                                      <> uri.percent_encode(ws_id)
+                                      <> "/settings/github",
+                                  )
+                                  |> response.set_header(
+                                    "cache-control",
+                                    "no-store",
+                                  )
+                                  |> response.prepend_header(
+                                    "set-cookie",
+                                    clear_state,
+                                  )
+                                Error(_) ->
+                                  redirect_err(Some(ws_id), "save_failed")
+                              }
+                          }
+                        }
+                      }
+                    }
+                  }
+              }
+            _, _, _ -> redirect_err(None, "invalid_state")
+          }
+        }
+        _ -> redirect_err(None, "signin_required")
+      }
   }
 }
 

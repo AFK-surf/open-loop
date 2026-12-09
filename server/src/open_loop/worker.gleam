@@ -1738,169 +1738,208 @@ fn do_report_pr(
           ))
       }
   })
-  // When live GitHub VCS is configured, bind provider origin, PR number, head branch, base branch,
-  // and verified head_sha immediately at report/reconfirm time so a different PR or unverified commit cannot slip in.
-  use bound_head_sha <- result.try(case state.deps.vcs.name, is_dry_run {
-    "github", True ->
-      Error(WorkerInvalid(
-        "dry-run:// PR URLs are not allowed when OPEN_LOOP_GITHUB_TOKEN is configured",
-      ))
-    "github", False -> {
-      use _ <- result.try(case url_origin == state.deps.vcs.web_origin {
-        True -> Ok(Nil)
-        False ->
-          Error(WorkerInvalid(
-            "pr_url origin '"
-            <> url_origin
-            <> "' does not match configured GitHub origin '"
-            <> state.deps.vcs.web_origin
-            <> "'",
-          ))
-      })
-      use pr_num <- result.try(case canonical_num {
-        Some(n) -> Ok(n)
-        None -> Error(WorkerInvalid("missing pull request number"))
-      })
-      use reported_sha <- result.try(case validated_head_sha {
-        Some(s) -> Ok(s)
-        None ->
-          Error(WorkerInvalid(
-            "head_sha is required when reporting a GitHub pull request",
-          ))
-      })
-      use status <- result.try(
-        state.deps.vcs.get_pr_status(loop.repo, pr_num)
-        |> result.map_error(WorkerInternal),
-      )
-      case status {
-        PrOpen(head_sha: live_sha, head_ref:, base_ref:, ..) -> {
-          use _ <- result.try(case head_ref {
-            Some(hr) if hr == run.branch -> Ok(Nil)
-            Some(hr) ->
-              Error(WorkerConflict(
-                "GitHub PR #"
-                <> int.to_string(pr_num)
-                <> " head branch '"
-                <> hr
-                <> "' does not match build branch '"
-                <> run.branch
-                <> "'",
-              ))
-            None ->
-              Error(WorkerConflict(
-                "GitHub PR #" <> int.to_string(pr_num) <> " is missing head.ref",
-              ))
-          })
-          use _ <- result.try(case base_ref {
-            Some(br) if br == loop.base_branch -> Ok(Nil)
-            Some(br) ->
-              Error(WorkerConflict(
-                "GitHub PR #"
-                <> int.to_string(pr_num)
-                <> " base branch '"
-                <> br
-                <> "' does not match '"
-                <> loop.base_branch
-                <> "'",
-              ))
-            None ->
-              Error(WorkerConflict(
-                "GitHub PR #" <> int.to_string(pr_num) <> " is missing base.ref",
-              ))
-          })
-          case live_sha {
-            Some(s) if s == reported_sha -> Ok(Some(reported_sha))
-            Some(s) ->
-              Error(WorkerConflict(
-                "GitHub PR #"
-                <> int.to_string(pr_num)
-                <> " head SHA '"
-                <> s
-                <> "' does not match reported verified head_sha '"
-                <> reported_sha
-                <> "'",
-              ))
-            None ->
-              Error(WorkerConflict(
-                "GitHub PR #" <> int.to_string(pr_num) <> " is missing head.sha",
-              ))
-          }
-        }
-        PrMerged(head_sha: live_sha, head_ref:, base_ref:, ..) ->
-          case is_reconfirm {
-            False ->
-              Error(WorkerConflict(
-                "GitHub PR #" <> int.to_string(pr_num) <> " is already merged",
-              ))
-            True -> {
-              // Allow post-merge re-confirmation on the same active PR/run after verifying branch, base, and exact head SHA.
-              use _ <- result.try(case head_ref {
-                Some(hr) if hr == run.branch -> Ok(Nil)
-                Some(hr) ->
-                  Error(WorkerConflict(
-                    "merged PR #"
-                    <> int.to_string(pr_num)
-                    <> " head branch '"
-                    <> hr
-                    <> "' does not match build branch '"
-                    <> run.branch
-                    <> "'",
-                  ))
-                None ->
-                  Error(WorkerConflict(
-                    "merged PR #"
-                    <> int.to_string(pr_num)
-                    <> " is missing head.ref",
-                  ))
-              })
-              use _ <- result.try(case base_ref {
-                Some(br) if br == loop.base_branch -> Ok(Nil)
-                Some(br) ->
-                  Error(WorkerConflict(
-                    "merged PR #"
-                    <> int.to_string(pr_num)
-                    <> " base branch '"
-                    <> br
-                    <> "' does not match '"
-                    <> loop.base_branch
-                    <> "'",
-                  ))
-                None ->
-                  Error(WorkerConflict(
-                    "merged PR #"
-                    <> int.to_string(pr_num)
-                    <> " is missing base.ref",
-                  ))
-              })
-              case live_sha {
-                Some(s) if s == reported_sha -> Ok(Some(reported_sha))
-                Some(s) ->
-                  Error(WorkerConflict(
-                    "merged PR #"
-                    <> int.to_string(pr_num)
-                    <> " head SHA '"
-                    <> s
-                    <> "' does not match reported verified head_sha '"
-                    <> reported_sha
-                    <> "'",
-                  ))
-                None ->
-                  Error(WorkerConflict(
-                    "merged PR #"
-                    <> int.to_string(pr_num)
-                    <> " is missing head.sha",
-                  ))
-              }
+  // When live GitHub VCS is active for this workspace/repo, bind provider origin, PR number,
+  // head branch, base branch, and verified head_sha immediately at report/reconfirm time so a
+  // different PR or unverified commit cannot slip in.
+  let vcs_is_github = vcs.is_github_provider(state.deps.vcs)
+  let vcs_is_dry_run = state.deps.vcs.name == "dry_run"
+  let vcs_repo_ready =
+    vcs_is_github && state.deps.vcs.can_merge_repo(loop.workspace_id, loop.repo)
+  use bound_head_sha <- result.try(
+    case vcs_is_dry_run, vcs_is_github, vcs_repo_ready, is_dry_run {
+      False, _, _, True ->
+        Error(WorkerInvalid(
+          "Simulated pull request URLs are only allowed in local demo mode",
+        ))
+      _, True, True, False -> {
+        use _ <- result.try(case url_origin == state.deps.vcs.web_origin {
+          True -> Ok(Nil)
+          False ->
+            Error(WorkerInvalid(
+              "pr_url origin '"
+              <> url_origin
+              <> "' does not match configured GitHub origin '"
+              <> state.deps.vcs.web_origin
+              <> "'",
+            ))
+        })
+        use pr_num <- result.try(case canonical_num {
+          Some(n) -> Ok(n)
+          None -> Error(WorkerInvalid("missing pull request number"))
+        })
+        use reported_sha <- result.try(case validated_head_sha {
+          Some(s) -> Ok(s)
+          None ->
+            Error(WorkerInvalid(
+              "head_sha is required when reporting a GitHub pull request",
+            ))
+        })
+        use status <- result.try(
+          state.deps.vcs.get_pr_status(loop.workspace_id, loop.repo, pr_num)
+          |> result.map_error(WorkerInternal),
+        )
+        case status {
+          PrOpen(
+            head_sha: live_sha,
+            head_ref:,
+            base_ref:,
+            head_repo:,
+            base_repo:,
+            ..,
+          ) -> {
+            use _ <- result.try(verify_same_repo_pr(
+              pr_num,
+              loop.repo,
+              head_repo,
+              base_repo,
+            ))
+            use _ <- result.try(case head_ref {
+              Some(hr) if hr == run.branch -> Ok(Nil)
+              Some(hr) ->
+                Error(WorkerConflict(
+                  "GitHub PR #"
+                  <> int.to_string(pr_num)
+                  <> " head branch '"
+                  <> hr
+                  <> "' does not match build branch '"
+                  <> run.branch
+                  <> "'",
+                ))
+              None ->
+                Error(WorkerConflict(
+                  "GitHub PR #"
+                  <> int.to_string(pr_num)
+                  <> " is missing head.ref",
+                ))
+            })
+            use _ <- result.try(case base_ref {
+              Some(br) if br == loop.base_branch -> Ok(Nil)
+              Some(br) ->
+                Error(WorkerConflict(
+                  "GitHub PR #"
+                  <> int.to_string(pr_num)
+                  <> " base branch '"
+                  <> br
+                  <> "' does not match '"
+                  <> loop.base_branch
+                  <> "'",
+                ))
+              None ->
+                Error(WorkerConflict(
+                  "GitHub PR #"
+                  <> int.to_string(pr_num)
+                  <> " is missing base.ref",
+                ))
+            })
+            case live_sha {
+              Some(s) if s == reported_sha -> Ok(Some(reported_sha))
+              Some(s) ->
+                Error(WorkerConflict(
+                  "GitHub PR #"
+                  <> int.to_string(pr_num)
+                  <> " head SHA '"
+                  <> s
+                  <> "' does not match reported verified head_sha '"
+                  <> reported_sha
+                  <> "'",
+                ))
+              None ->
+                Error(WorkerConflict(
+                  "GitHub PR #"
+                  <> int.to_string(pr_num)
+                  <> " is missing head.sha",
+                ))
             }
           }
-        PrClosed ->
-          Error(WorkerConflict(
-            "GitHub PR #" <> int.to_string(pr_num) <> " is already closed",
-          ))
+          PrMerged(
+            head_sha: live_sha,
+            head_ref:,
+            base_ref:,
+            head_repo:,
+            base_repo:,
+            ..,
+          ) ->
+            case is_reconfirm {
+              False ->
+                Error(WorkerConflict(
+                  "GitHub PR #" <> int.to_string(pr_num) <> " is already merged",
+                ))
+              True -> {
+                // Allow post-merge re-confirmation on the same active PR/run after verifying same-repo, branch, base, and exact head SHA.
+                use _ <- result.try(verify_same_repo_pr(
+                  pr_num,
+                  loop.repo,
+                  head_repo,
+                  base_repo,
+                ))
+                use _ <- result.try(case head_ref {
+                  Some(hr) if hr == run.branch -> Ok(Nil)
+                  Some(hr) ->
+                    Error(WorkerConflict(
+                      "merged PR #"
+                      <> int.to_string(pr_num)
+                      <> " head branch '"
+                      <> hr
+                      <> "' does not match build branch '"
+                      <> run.branch
+                      <> "'",
+                    ))
+                  None ->
+                    Error(WorkerConflict(
+                      "merged PR #"
+                      <> int.to_string(pr_num)
+                      <> " is missing head.ref",
+                    ))
+                })
+                use _ <- result.try(case base_ref {
+                  Some(br) if br == loop.base_branch -> Ok(Nil)
+                  Some(br) ->
+                    Error(WorkerConflict(
+                      "merged PR #"
+                      <> int.to_string(pr_num)
+                      <> " base branch '"
+                      <> br
+                      <> "' does not match '"
+                      <> loop.base_branch
+                      <> "'",
+                    ))
+                  None ->
+                    Error(WorkerConflict(
+                      "merged PR #"
+                      <> int.to_string(pr_num)
+                      <> " is missing base.ref",
+                    ))
+                })
+                case live_sha {
+                  Some(s) if s == reported_sha -> Ok(Some(reported_sha))
+                  Some(s) ->
+                    Error(WorkerConflict(
+                      "merged PR #"
+                      <> int.to_string(pr_num)
+                      <> " head SHA '"
+                      <> s
+                      <> "' does not match reported verified head_sha '"
+                      <> reported_sha
+                      <> "'",
+                    ))
+                  None ->
+                    Error(WorkerConflict(
+                      "merged PR #"
+                      <> int.to_string(pr_num)
+                      <> " is missing head.sha",
+                    ))
+                }
+              }
+            }
+          PrClosed ->
+            Error(WorkerConflict(
+              "GitHub PR #" <> int.to_string(pr_num) <> " is already closed",
+            ))
+        }
       }
-    }
-    _, _ -> Ok(validated_head_sha)
-  })
+      _, _, _, _ -> Ok(validated_head_sha)
+    },
+  )
   let finished = now_ms()
   let run_status = case is_dry_run {
     True -> "dry_run_ready"
@@ -2152,11 +2191,24 @@ fn verify_github_pr_for_merge(
       ))
   })
   use status <- result.try(
-    state.deps.vcs.get_pr_status(loop.repo, pr_num)
+    state.deps.vcs.get_pr_status(loop.workspace_id, loop.repo, pr_num)
     |> result.map_error(WorkerInternal),
   )
   case status {
-    PrMerged(commit_sha: real_sha, head_sha: merged_head, head_ref:, base_ref:) -> {
+    PrMerged(
+      commit_sha: real_sha,
+      head_sha: merged_head,
+      head_ref:,
+      base_ref:,
+      head_repo:,
+      base_repo:,
+    ) -> {
+      use _ <- result.try(verify_same_repo_pr(
+        pr_num,
+        loop.repo,
+        head_repo,
+        base_repo,
+      ))
       use _ <- result.try(case base_ref {
         Some(b) if b == loop.base_branch -> Ok(Nil)
         Some(b) ->
@@ -2211,13 +2263,26 @@ fn verify_github_pr_for_merge(
       Ok(GhAlreadyMerged(string.lowercase(real_sha)))
     }
     PrClosed -> Ok(GhClosed)
-    PrOpen(head_sha: live_sha, head_ref:, base_ref:, draft:) ->
+    PrOpen(
+      head_sha: live_sha,
+      head_ref:,
+      base_ref:,
+      head_repo:,
+      base_repo:,
+      draft:,
+    ) ->
       case draft {
         True ->
           Ok(GhPending(
             "GitHub PR #" <> int.to_string(pr_num) <> " is still draft",
           ))
         False -> {
+          use _ <- result.try(verify_same_repo_pr(
+            pr_num,
+            loop.repo,
+            head_repo,
+            base_repo,
+          ))
           use _ <- result.try(case base_ref {
             Some(b) if b == loop.base_branch -> Ok(Nil)
             Some(b) ->
@@ -2270,7 +2335,11 @@ fn verify_github_pr_for_merge(
               ))
           })
           use checks <- result.try(
-            state.deps.vcs.get_checks_status(loop.repo, verified_sha)
+            state.deps.vcs.get_checks_status(
+              loop.workspace_id,
+              loop.repo,
+              verified_sha,
+            )
             |> result.map_error(WorkerInternal),
           )
           case checks {
@@ -2281,6 +2350,57 @@ fn verify_github_pr_for_merge(
           }
         }
       }
+  }
+}
+
+fn verify_same_repo_pr(
+  pr_num: Int,
+  expected_repo: String,
+  head_repo: Option(String),
+  base_repo: Option(String),
+) -> Result(Nil, WorkerError) {
+  let exp_lc = string.lowercase(string.trim(expected_repo))
+  use _ <- result.try(case base_repo {
+    Some(br) ->
+      case string.lowercase(string.trim(br)) == exp_lc {
+        True -> Ok(Nil)
+        False ->
+          Error(WorkerConflict(
+            "PR #"
+            <> int.to_string(pr_num)
+            <> " base repository '"
+            <> br
+            <> "' does not match '"
+            <> expected_repo
+            <> "'",
+          ))
+      }
+    None ->
+      Error(WorkerConflict(
+        "PR #"
+        <> int.to_string(pr_num)
+        <> " is missing base repository metadata",
+      ))
+  })
+  case head_repo {
+    Some(hr) ->
+      case string.lowercase(string.trim(hr)) == exp_lc {
+        True -> Ok(Nil)
+        False ->
+          Error(WorkerConflict(
+            "PR #"
+            <> int.to_string(pr_num)
+            <> " comes from external fork '"
+            <> hr
+            <> "'; only same-repository branches are allowed",
+          ))
+      }
+    None ->
+      Error(WorkerConflict(
+        "PR #"
+        <> int.to_string(pr_num)
+        <> " is missing head repository metadata (external or deleted fork)",
+      ))
   }
 }
 
@@ -2382,6 +2502,7 @@ fn step_poll_pr(
       AutoMerge ->
         case
           state.deps.vcs.merge_pr(
+            loop.workspace_id,
             loop.repo,
             loop.active_pr_number,
             pr_title,
@@ -2420,9 +2541,14 @@ fn step_poll_pr(
         }
     }
   }
-  case state.deps.vcs.name, loop.active_pr_number, is_dry_run_pr(loop) {
-    // Real GitHub VCS + real PR number: strictly verify origin, branch, verified head_sha, and green checks.
-    "github", Some(pr_num), False ->
+  case
+    vcs.is_github_provider(state.deps.vcs),
+    state.deps.vcs.can_merge_repo(loop.workspace_id, loop.repo),
+    loop.active_pr_number,
+    is_dry_run_pr(loop)
+  {
+    // Real GitHub VCS + connected installation + real PR number: strictly verify origin, branch, head_sha, and green checks.
+    True, True, Some(pr_num), False ->
       case find_active_pr_run(state, loop) {
         Error(e) -> #(state, Error(e))
         Ok(BuildRun(status: "closed", ..) as closed_run) ->
@@ -2470,8 +2596,20 @@ fn step_poll_pr(
             Error(e) -> #(state, Error(e))
           }
       }
+    // Global GitHub App configured, but this workspace has not connected the repo owner yet.
+    True, False, Some(_), False -> #(
+      state,
+      Ok(AdvanceOutcome(
+        loop:,
+        action: "awaiting_github_app_install",
+        suggestion: None,
+        solution: None,
+        run: None,
+        reflection: None,
+      )),
+    )
     // Crash recovery for dry-run / manual merges or closes where `put_run` succeeded before `save_loop`:
-    "dry_run", _, _ ->
+    False, _, _, _ ->
       case find_active_pr_run(state, loop) {
         Ok(BuildRun(status: "closed", ..) as closed_run) ->
           complete_pr_close(state, loop, closed_run, now, "recovered_pr_close")
@@ -2495,13 +2633,13 @@ fn step_poll_pr(
               )
             }
             None ->
-              case is_dry_run_pr(loop) {
+              case state.deps.vcs.name == "dry_run" && is_dry_run_pr(loop) {
                 True -> try_merge_with_sha(None)
                 False -> #(
                   state,
                   Ok(AdvanceOutcome(
                     loop:,
-                    action: "awaiting_github_token_or_merge_sha",
+                    action: "awaiting_github_integration",
                     suggestion: None,
                     solution: None,
                     run: None,
@@ -2511,13 +2649,13 @@ fn step_poll_pr(
               }
           }
         Error(_) ->
-          case is_dry_run_pr(loop) {
+          case state.deps.vcs.name == "dry_run" && is_dry_run_pr(loop) {
             True -> try_merge_with_sha(None)
             False -> #(
               state,
               Ok(AdvanceOutcome(
                 loop:,
-                action: "awaiting_github_token_or_merge_sha",
+                action: "awaiting_github_integration",
                 suggestion: None,
                 solution: None,
                 run: None,
@@ -2526,19 +2664,15 @@ fn step_poll_pr(
             )
           }
       }
-    _, _, True -> #(
+    True, _, _, True -> #(
       state,
       Error(WorkerConflict(
-        "dry-run:// PR cannot be merged with live GitHub VCS provider",
+        "Simulated pull request cannot be merged with live GitHub integration",
       )),
     )
-    _, None, False -> #(
+    True, _, None, False -> #(
       state,
       Error(WorkerConflict("active pull request is missing PR number")),
-    )
-    other_vcs, Some(_), False -> #(
-      state,
-      Error(WorkerConflict("unsupported VCS provider: " <> other_vcs)),
     )
   }
 }
@@ -2586,12 +2720,30 @@ fn do_record_merge(
     let dry_pr = is_dry_run_pr(loop)
     use verified_sha <- result.try(case trimmed_opt {
       None ->
-        case state.deps.vcs.name, loop.active_pr_number, dry_pr {
-          "dry_run", _, False ->
+        case
+          vcs.is_github_provider(state.deps.vcs),
+          state.deps.vcs.can_merge_repo(loop.workspace_id, loop.repo),
+          loop.active_pr_number,
+          dry_pr
+        {
+          False, _, _, False ->
+            case state.deps.vcs.name {
+              "dry_run" ->
+                Error(WorkerConflict(
+                  "Simulated mode cannot merge a real GitHub pull request without GitHub integration.",
+                ))
+              _ ->
+                Error(WorkerConflict(
+                  "Automatic GitHub merging is not enabled on this server. Merge the pull request on GitHub.",
+                ))
+            }
+          True, False, _, False ->
             Error(WorkerConflict(
-              "cannot auto-merge a real PR without OPEN_LOOP_GITHUB_TOKEN; configure token or pass verified commit_sha",
+              "Connect GitHub in Workspace Settings before merging pull requests for "
+              <> loop.repo
+              <> ".",
             ))
-          "github", Some(pr_num), False -> {
+          True, True, Some(pr_num), False -> {
             let pr_title =
               "[open-loop] "
               <> loop.name
@@ -2616,6 +2768,7 @@ fn do_record_merge(
               GhReadyToMerge(verified_head_sha) ->
                 case
                   state.deps.vcs.merge_pr(
+                    loop.workspace_id,
                     loop.repo,
                     Some(pr_num),
                     pr_title,
@@ -2628,41 +2781,52 @@ fn do_record_merge(
                 }
             }
           }
-          "dry_run", _, True -> {
-            let pr_title =
-              "[open-loop] "
-              <> loop.name
-              <> " (cycle "
-              <> int.to_string(loop.cycle)
-              <> ")"
-            case
-              state.deps.vcs.merge_pr(
-                loop.repo,
-                loop.active_pr_number,
-                pr_title,
-                None,
-              )
-            {
-              Ok(MergeSucceeded(sha)) -> Ok(sha)
-              Ok(MergePending(reason)) -> Error(WorkerConflict(reason))
-              Error(reason) -> Error(WorkerInternal(reason))
+          False, _, _, True ->
+            case state.deps.vcs.name {
+              "dry_run" -> {
+                let pr_title =
+                  "[open-loop] "
+                  <> loop.name
+                  <> " (cycle "
+                  <> int.to_string(loop.cycle)
+                  <> ")"
+                case
+                  state.deps.vcs.merge_pr(
+                    loop.workspace_id,
+                    loop.repo,
+                    loop.active_pr_number,
+                    pr_title,
+                    None,
+                  )
+                {
+                  Ok(MergeSucceeded(sha)) -> Ok(sha)
+                  Ok(MergePending(reason)) -> Error(WorkerConflict(reason))
+                  Error(reason) -> Error(WorkerInternal(reason))
+                }
+              }
+              _ ->
+                Error(WorkerConflict(
+                  "Simulated pull requests cannot be merged in production",
+                ))
             }
-          }
-          _, _, True ->
+          True, _, _, True ->
             Error(WorkerConflict(
-              "dry-run:// PR cannot be merged with live GitHub VCS provider",
+              "Simulated pull request cannot be merged with live GitHub integration",
             ))
-          _, None, False ->
+          True, True, None, False ->
             Error(WorkerConflict("active GitHub PR number is missing"))
-          other_vcs, Some(_), False ->
-            Error(WorkerConflict("unsupported VCS provider: " <> other_vcs))
         }
       Some(raw) -> {
         use commit_sha <- result.try(
           model.validate_commit_sha(raw) |> result.map_error(WorkerInvalid),
         )
-        case state.deps.vcs.name, loop.active_pr_number, dry_pr {
-          "github", Some(pr_num), False -> {
+        case
+          vcs.is_github_provider(state.deps.vcs),
+          state.deps.vcs.can_merge_repo(loop.workspace_id, loop.repo),
+          loop.active_pr_number,
+          dry_pr
+        {
+          True, True, Some(pr_num), False -> {
             use check <- result.try(verify_github_pr_for_merge(
               state,
               loop,
@@ -2682,7 +2846,7 @@ fn do_record_merge(
                 Error(WorkerConflict(
                   "GitHub PR #"
                   <> int.to_string(pr_num)
-                  <> " is still open; omit commit_sha to merge directly or merge on GitHub first",
+                  <> " is still open; merge it on GitHub first or trigger merge directly",
                 ))
               GhClosed ->
                 Error(WorkerConflict(
@@ -2692,9 +2856,26 @@ fn do_record_merge(
                 ))
             }
           }
-          "github", None, False ->
+          True, True, None, False ->
             Error(WorkerConflict("active GitHub PR number is missing"))
-          _, _, _ -> Ok(commit_sha)
+          True, False, _, False ->
+            Error(WorkerConflict(
+              "Connect GitHub in Workspace Settings to verify and record merges for "
+              <> loop.repo
+              <> ".",
+            ))
+          False, _, _, _ ->
+            case state.deps.vcs.name {
+              "dry_run" -> Ok(commit_sha)
+              _ ->
+                Error(WorkerConflict(
+                  "GitHub integration must be configured to verify merged commits.",
+                ))
+            }
+          True, _, _, True ->
+            Error(WorkerConflict(
+              "Simulated pull request cannot be merged with live GitHub integration",
+            ))
         }
       }
     })

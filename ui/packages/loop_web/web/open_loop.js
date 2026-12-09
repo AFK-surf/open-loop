@@ -103,6 +103,15 @@
         params.delete('invite_error');
         dirty = true;
       }
+      const ghErr = (params.get('github_error') || '').trim();
+      if (ghErr) {
+        params.delete('github_error');
+        dirty = true;
+        if (ghErr === 'not_configured') initialAuthError = 'GitHub App integration is not enabled on this server.';
+        else if (ghErr === 'access_denied') initialAuthError = 'Your GitHub account could not be verified for that installation.';
+        else if (ghErr === 'invalid_state') initialAuthError = 'GitHub connection session expired. Please try again.';
+        else initialAuthError = 'Could not connect the GitHub App installation. Please try again.';
+      }
       const code = (params.get('auth_error') || '').trim();
       if (code) {
         params.delete('auth_error');

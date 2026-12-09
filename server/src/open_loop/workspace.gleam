@@ -63,6 +63,16 @@ pub type WorkspaceToken {
   )
 }
 
+pub type GitHubInstallation {
+  GitHubInstallation(
+    installation_id: Int,
+    account_login: String,
+    account_type: String,
+    connected_by: String,
+    connected_at_ms: Int,
+  )
+}
+
 pub type Workspace {
   Workspace(
     id: String,
@@ -73,6 +83,7 @@ pub type Workspace {
     members: List(Member),
     invites: List(Invite),
     tokens: List(WorkspaceToken),
+    github_installations: List(GitHubInstallation),
   )
 }
 
@@ -147,6 +158,24 @@ pub opaque type Message {
     reply: Subject(Option(#(String, String))),
   )
   IsTokenActive(ws_id: String, token_id: String, reply: Subject(Bool))
+  BindGitHubInstallation(
+    ws_id: String,
+    installation_id: Int,
+    account_login: String,
+    account_type: String,
+    connected_by: String,
+    reply: Subject(Result(Workspace, WorkspaceError)),
+  )
+  UnbindGitHubInstallation(
+    ws_id: String,
+    installation_id: Int,
+    reply: Subject(Result(Workspace, WorkspaceError)),
+  )
+  FindGitHubInstallationForRepo(
+    ws_id: String,
+    repo: String,
+    reply: Subject(Option(GitHubInstallation)),
+  )
 }
 
 type State {
@@ -399,6 +428,58 @@ pub fn is_token_active(
   process.receive(reply, 3000) |> result.unwrap(False)
 }
 
+pub fn bind_github_installation(
+  ws: WorkspaceStore,
+  ws_id: String,
+  installation_id: Int,
+  account_login: String,
+  account_type: String,
+  connected_by: String,
+) -> Result(Workspace, WorkspaceError) {
+  let reply = process.new_subject()
+  process.send(
+    ws.subject,
+    BindGitHubInstallation(
+      ws_id,
+      installation_id,
+      account_login,
+      account_type,
+      connected_by,
+      reply,
+    ),
+  )
+  case process.receive(reply, 3000) {
+    Ok(res) -> res
+    Error(_) -> Error(WsIoError("workspace store timeout"))
+  }
+}
+
+pub fn unbind_github_installation(
+  ws: WorkspaceStore,
+  ws_id: String,
+  installation_id: Int,
+) -> Result(Workspace, WorkspaceError) {
+  let reply = process.new_subject()
+  process.send(
+    ws.subject,
+    UnbindGitHubInstallation(ws_id, installation_id, reply),
+  )
+  case process.receive(reply, 3000) {
+    Ok(res) -> res
+    Error(_) -> Error(WsIoError("workspace store timeout"))
+  }
+}
+
+pub fn find_github_installation_for_repo(
+  ws: WorkspaceStore,
+  ws_id: String,
+  repo: String,
+) -> Option(GitHubInstallation) {
+  let reply = process.new_subject()
+  process.send(ws.subject, FindGitHubInstallationForRepo(ws_id, repo, reply))
+  process.receive(reply, 3000) |> result.unwrap(None)
+}
+
 pub fn token_kind_to_string(kind: TokenKind) -> String {
   case kind {
     ConnectorToken -> "connector"
@@ -441,6 +522,20 @@ pub fn detail_to_json(w: Workspace) -> Json {
     #("members", json.array(w.members, member_to_json)),
     #("invites", json.array(active_invites, invite_to_json)),
     #("tokens", json.array(active_tokens, token_to_json)),
+    #(
+      "github_installations",
+      json.array(w.github_installations, github_installation_to_json),
+    ),
+  ])
+}
+
+pub fn github_installation_to_json(inst: GitHubInstallation) -> Json {
+  json.object([
+    #("installation_id", json.int(inst.installation_id)),
+    #("account_login", json.string(inst.account_login)),
+    #("account_type", json.string(inst.account_type)),
+    #("connected_by", json.string(inst.connected_by)),
+    #("connected_at_ms", json.int(inst.connected_at_ms)),
   ])
 }
 
@@ -531,6 +626,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               members: [],
               invites: [],
               tokens: [],
+              github_installations: [],
             )
           let next_ws = [local_ws, ..state.workspaces]
           case persist_workspaces(state.data_dir, next_ws) {
@@ -576,6 +672,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               members: [Member(user_id:, login:, added_at_ms: now)],
               invites: [],
               tokens: [],
+              github_installations: [],
             )
           list.append(updated_logins, [personal])
         }
@@ -632,6 +729,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               members: initial_members,
               invites: [],
               tokens: [],
+              github_installations: [],
             )
           let next_ws = list.append(state.workspaces, [created])
           case persist_workspaces(state.data_dir, next_ws) {
@@ -764,12 +862,20 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
                         False -> t
                       }
                     })
+                  let next_installations =
+                    list.filter(w.github_installations, fn(inst) {
+                      !{
+                        inst.account_type == "User"
+                        && inst.connected_by == target_user_id
+                      }
+                    })
                   let updated =
                     Workspace(
                       ..w,
                       members: kept,
                       invites: next_invites,
                       tokens: next_tokens,
+                      github_installations: next_installations,
                       updated_at_ms: now,
                     )
                   let next_ws = replace_ws(state.workspaces, updated)
@@ -1050,6 +1156,131 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       process.send(reply, active)
       actor.continue(state)
     }
+    BindGitHubInstallation(
+      ws_id,
+      installation_id,
+      account_login,
+      account_type,
+      connected_by,
+      reply,
+    ) ->
+      case find_ws(state.workspaces, ws_id) {
+        None -> {
+          process.send(reply, Error(WsNotFound("workspace not found")))
+          actor.continue(state)
+        }
+        Some(w) -> {
+          let clean_login = string.trim(account_login)
+          let clean_type = case string.trim(account_type) {
+            "" -> "Organization"
+            other -> other
+          }
+          case installation_id <= 0 || clean_login == "" {
+            True -> {
+              process.send(
+                reply,
+                Error(WsInvalid("invalid GitHub App installation metadata")),
+              )
+              actor.continue(state)
+            }
+            False -> {
+              let now = now_ms()
+              let clean_lc = string.lowercase(clean_login)
+              let kept =
+                list.filter(w.github_installations, fn(inst) {
+                  inst.installation_id != installation_id
+                  && string.lowercase(inst.account_login) != clean_lc
+                })
+              let bound =
+                GitHubInstallation(
+                  installation_id:,
+                  account_login: clean_login,
+                  account_type: clean_type,
+                  connected_by:,
+                  connected_at_ms: now,
+                )
+              let updated =
+                Workspace(
+                  ..w,
+                  github_installations: list.append(kept, [bound]),
+                  updated_at_ms: now,
+                )
+              let next_ws = replace_ws(state.workspaces, updated)
+              case persist_workspaces(state.data_dir, next_ws) {
+                Ok(_) -> {
+                  process.send(reply, Ok(updated))
+                  actor.continue(State(..state, workspaces: next_ws))
+                }
+                Error(err) -> {
+                  process.send(reply, Error(err))
+                  actor.continue(state)
+                }
+              }
+            }
+          }
+        }
+      }
+    UnbindGitHubInstallation(ws_id, installation_id, reply) ->
+      case find_ws(state.workspaces, ws_id) {
+        None -> {
+          process.send(reply, Error(WsNotFound("workspace not found")))
+          actor.continue(state)
+        }
+        Some(w) -> {
+          let exists =
+            list.any(w.github_installations, fn(inst) {
+              inst.installation_id == installation_id
+            })
+          case exists {
+            False -> {
+              process.send(
+                reply,
+                Error(WsNotFound(
+                  "GitHub installation not connected to this workspace",
+                )),
+              )
+              actor.continue(state)
+            }
+            True -> {
+              let now = now_ms()
+              let kept =
+                list.filter(w.github_installations, fn(inst) {
+                  inst.installation_id != installation_id
+                })
+              let updated =
+                Workspace(..w, github_installations: kept, updated_at_ms: now)
+              let next_ws = replace_ws(state.workspaces, updated)
+              case persist_workspaces(state.data_dir, next_ws) {
+                Ok(_) -> {
+                  process.send(reply, Ok(updated))
+                  actor.continue(State(..state, workspaces: next_ws))
+                }
+                Error(err) -> {
+                  process.send(reply, Error(err))
+                  actor.continue(state)
+                }
+              }
+            }
+          }
+        }
+      }
+    FindGitHubInstallationForRepo(ws_id, repo, reply) -> {
+      let owner_lc = case string.split(string.trim(repo), "/") {
+        [owner, ..] -> string.lowercase(string.trim(owner))
+        _ -> ""
+      }
+      let found = case owner_lc, find_ws(state.workspaces, ws_id) {
+        "", _ -> None
+        _, None -> None
+        _, Some(w) ->
+          list.find(w.github_installations, fn(inst) {
+            string.lowercase(inst.account_login) == owner_lc
+          })
+          |> option.from_result
+      }
+      process.send(reply, found)
+      actor.continue(state)
+    }
   }
 }
 
@@ -1141,6 +1372,10 @@ fn workspace_storage_json(w: Workspace) -> Json {
     #("members", json.array(w.members, member_to_json)),
     #("invites", json.array(w.invites, invite_storage_json)),
     #("tokens", json.array(w.tokens, token_storage_json)),
+    #(
+      "github_installations",
+      json.array(w.github_installations, github_installation_to_json),
+    ),
   ])
 }
 
@@ -1270,6 +1505,25 @@ fn token_decoder() -> Decoder(WorkspaceToken) {
   }
 }
 
+fn github_installation_decoder() -> Decoder(GitHubInstallation) {
+  use installation_id <- decode.field("installation_id", decode.int)
+  use account_login <- decode.field("account_login", decode.string)
+  use account_type <- decode.optional_field(
+    "account_type",
+    "Organization",
+    decode.string,
+  )
+  use connected_by <- decode.optional_field("connected_by", "", decode.string)
+  use connected_at_ms <- decode.optional_field("connected_at_ms", 0, decode.int)
+  decode.success(GitHubInstallation(
+    installation_id:,
+    account_login:,
+    account_type:,
+    connected_by:,
+    connected_at_ms:,
+  ))
+}
+
 fn workspace_decoder() -> Decoder(Workspace) {
   use id <- decode.field("id", decode.string)
   use name <- decode.field("name", decode.string)
@@ -1291,6 +1545,11 @@ fn workspace_decoder() -> Decoder(Workspace) {
     [],
     decode.list(token_decoder()),
   )
+  use github_installations <- decode.optional_field(
+    "github_installations",
+    [],
+    decode.list(github_installation_decoder()),
+  )
   decode.success(Workspace(
     id:,
     name:,
@@ -1300,6 +1559,7 @@ fn workspace_decoder() -> Decoder(Workspace) {
     members:,
     invites:,
     tokens:,
+    github_installations:,
   ))
 }
 

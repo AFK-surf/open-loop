@@ -14,6 +14,8 @@ import gleam/result
 import gleam/string
 import gleam/uri
 import logging
+import open_loop/github_app.{type GitHubApp}
+import open_loop/workspace.{type WorkspaceStore}
 
 pub type OpenPrSpec {
   OpenPrSpec(
@@ -34,6 +36,8 @@ pub type PrStatus {
     head_sha: Option(String),
     head_ref: Option(String),
     base_ref: Option(String),
+    head_repo: Option(String),
+    base_repo: Option(String),
     draft: Bool,
   )
   PrMerged(
@@ -41,6 +45,8 @@ pub type PrStatus {
     head_sha: Option(String),
     head_ref: Option(String),
     base_ref: Option(String),
+    head_repo: Option(String),
+    base_repo: Option(String),
   )
   PrClosed
 }
@@ -60,12 +66,17 @@ pub type VcsProvider {
   VcsProvider(
     name: String,
     web_origin: String,
-    open_pr: fn(OpenPrSpec) -> Result(OpenedPr, String),
-    get_pr_status: fn(String, Int) -> Result(PrStatus, String),
-    get_checks_status: fn(String, String) -> Result(ChecksState, String),
-    merge_pr: fn(String, Option(Int), String, Option(String)) ->
+    can_merge_repo: fn(String, String) -> Bool,
+    open_pr: fn(String, OpenPrSpec) -> Result(OpenedPr, String),
+    get_pr_status: fn(String, String, Int) -> Result(PrStatus, String),
+    get_checks_status: fn(String, String, String) -> Result(ChecksState, String),
+    merge_pr: fn(String, String, Option(Int), String, Option(String)) ->
       Result(MergeOutcome, String),
   )
+}
+
+pub fn is_github_provider(vcs: VcsProvider) -> Bool {
+  vcs.name == "github" || vcs.name == "github_app"
 }
 
 pub fn web_origin_for_api_base(api_base: String) -> String {
@@ -122,9 +133,75 @@ pub fn github_provider_with_options(
   api_base: String,
   allow_no_ci: Bool,
 ) -> VcsProvider {
+  github_provider_with_resolver(
+    "github",
+    api_base,
+    allow_no_ci,
+    fn(_ws_id, _repo) { True },
+    fn(_ws_id, _repo) { Ok(token) },
+    fn(_ws_id, _repo) { Nil },
+  )
+}
+
+/// Workspace-isolated GitHub App VCS provider.
+/// Each workspace binds its own GitHub App installation(s); tokens are minted
+/// on demand with the global singleton GitHub App private key and cached.
+pub fn github_app_provider(
+  app: GitHubApp,
+  ws_store: WorkspaceStore,
+  api_base: String,
+  allow_no_ci: Bool,
+) -> VcsProvider {
+  github_provider_with_resolver(
+    "github_app",
+    api_base,
+    allow_no_ci,
+    fn(ws_id, repo) {
+      option.is_some(workspace.find_github_installation_for_repo(
+        ws_store,
+        ws_id,
+        repo,
+      ))
+    },
+    fn(ws_id, repo) {
+      case workspace.find_github_installation_for_repo(ws_store, ws_id, repo) {
+        Some(inst) ->
+          github_app.get_installation_token(app, inst.installation_id)
+        None -> {
+          let owner = case string.split(string.trim(repo), "/") {
+            [o, ..] if o != "" -> o
+            _ -> repo
+          }
+          Error(
+            "GitHub is not connected for '"
+            <> owner
+            <> "' in this workspace. Install the GitHub App in Workspace Settings.",
+          )
+        }
+      }
+    },
+    fn(ws_id, repo) {
+      case workspace.find_github_installation_for_repo(ws_store, ws_id, repo) {
+        Some(inst) ->
+          github_app.invalidate_installation_token(app, inst.installation_id)
+        None -> Nil
+      }
+    },
+  )
+}
+
+fn github_provider_with_resolver(
+  provider_name: String,
+  api_base: String,
+  allow_no_ci: Bool,
+  can_merge_repo: fn(String, String) -> Bool,
+  resolve_token: fn(String, String) -> Result(String, String),
+  on_unauthorized: fn(String, String) -> Nil,
+) -> VcsProvider {
   let base = strip_trailing_slash(api_base)
   let web_origin = web_origin_for_api_base(base)
-  let gh_get = fn(url: String, label: String) {
+  let gh_get = fn(ws_id: String, repo: String, url: String, label: String) {
+    use token <- result.try(resolve_token(ws_id, repo))
     use req0 <- result.try(
       request.to(url) |> result.replace_error("invalid GitHub URL"),
     )
@@ -132,6 +209,7 @@ pub fn github_provider_with_options(
       req0
       |> request.set_method(http.Get)
       |> request.set_header("accept", "application/vnd.github+json")
+      |> request.set_header("x-github-api-version", "2022-11-28")
       |> request.set_header("authorization", "Bearer " <> token)
       |> request.set_header("user-agent", "open-loop")
     use resp <- result.try(
@@ -149,6 +227,10 @@ pub fn github_provider_with_options(
     case resp.status == 200 {
       True -> Ok(resp.body)
       False -> {
+        case resp.status == 401 {
+          True -> on_unauthorized(ws_id, repo)
+          False -> Nil
+        }
         logging.log(
           logging.Warning,
           "github " <> label <> " HTTP " <> int.to_string(resp.status),
@@ -157,9 +239,10 @@ pub fn github_provider_with_options(
       }
     }
   }
-  let get_checks = fn(repo: String, sha: String) {
+  let get_checks = fn(ws_id: String, repo: String, sha: String) {
+    let scoped_get = fn(url, label) { gh_get(ws_id, repo, url, label) }
     use all_runs <- result.try(
-      fetch_all_check_runs(gh_get, base, repo, sha, 1, []),
+      fetch_all_check_runs(scoped_get, base, repo, sha, 1, []),
     )
     let runs_state = evaluate_check_runs(all_runs)
     case runs_state {
@@ -168,7 +251,7 @@ pub fn github_provider_with_options(
       ChecksPassed -> {
         let status_url =
           base <> "/repos/" <> repo <> "/commits/" <> sha <> "/status"
-        use status_body <- result.try(gh_get(status_url, "commit_status"))
+        use status_body <- result.try(scoped_get(status_url, "commit_status"))
         use #(status_state, status_count) <- result.try(
           parse_github_commit_status_raw(status_body),
         )
@@ -186,7 +269,7 @@ pub fn github_provider_with_options(
               True -> Ok(ChecksPassed)
               False ->
                 Ok(ChecksPending(
-                  "no successful CI check run or commit status reported yet (set OPEN_LOOP_ALLOW_NO_CI=true for repos without CI)",
+                  "Waiting for required GitHub checks to pass before merging",
                 ))
             }
           }
@@ -194,7 +277,8 @@ pub fn github_provider_with_options(
       }
     }
   }
-  let get_status = fn(repo: String, pr_number: Int) {
+  let get_status = fn(ws_id: String, repo: String, pr_number: Int) {
+    use token <- result.try(resolve_token(ws_id, repo))
     let url = base <> "/repos/" <> repo <> "/pulls/" <> int.to_string(pr_number)
     use req0 <- result.try(
       request.to(url) |> result.replace_error("invalid GitHub URL"),
@@ -203,6 +287,7 @@ pub fn github_provider_with_options(
       req0
       |> request.set_method(http.Get)
       |> request.set_header("accept", "application/vnd.github+json")
+      |> request.set_header("x-github-api-version", "2022-11-28")
       |> request.set_header("authorization", "Bearer " <> token)
       |> request.set_header("user-agent", "open-loop")
     use resp <- result.try(
@@ -219,6 +304,10 @@ pub fn github_provider_with_options(
     )
     case resp.status == 200 {
       False -> {
+        case resp.status == 401 {
+          True -> on_unauthorized(ws_id, repo)
+          False -> Nil
+        }
         logging.log(
           logging.Warning,
           "github get_pr_status HTTP " <> int.to_string(resp.status),
@@ -234,9 +323,11 @@ pub fn github_provider_with_options(
   }
 
   VcsProvider(
-    name: "github",
+    name: provider_name,
     web_origin:,
-    open_pr: fn(spec) {
+    can_merge_repo:,
+    open_pr: fn(ws_id, spec) {
+      use token <- result.try(resolve_token(ws_id, spec.repo))
       let url = base <> "/repos/" <> spec.repo <> "/pulls"
       use req0 <- result.try(
         request.to(url) |> result.replace_error("invalid GitHub URL"),
@@ -255,6 +346,7 @@ pub fn github_provider_with_options(
         req0
         |> request.set_method(http.Post)
         |> request.set_header("accept", "application/vnd.github+json")
+        |> request.set_header("x-github-api-version", "2022-11-28")
         |> request.set_header("authorization", "Bearer " <> token)
         |> request.set_header("user-agent", "open-loop")
         |> request.set_header("content-type", "application/json")
@@ -273,6 +365,10 @@ pub fn github_provider_with_options(
       )
       case resp.status >= 200 && resp.status < 300 {
         False -> {
+          case resp.status == 401 {
+            True -> on_unauthorized(ws_id, spec.repo)
+            False -> Nil
+          }
           logging.log(
             logging.Warning,
             "github open_pr HTTP "
@@ -303,11 +399,12 @@ pub fn github_provider_with_options(
     },
     get_pr_status: get_status,
     get_checks_status: get_checks,
-    merge_pr: fn(repo, pr_number, commit_title, expected_head_sha) {
+    merge_pr: fn(ws_id, repo, pr_number, commit_title, expected_head_sha) {
       use pr_num <- result.try(case pr_number {
         Some(n) -> Ok(n)
         None -> Error("missing GitHub PR number for merge")
       })
+      use token <- result.try(resolve_token(ws_id, repo))
       let url =
         base
         <> "/repos/"
@@ -331,6 +428,7 @@ pub fn github_provider_with_options(
         req0
         |> request.set_method(http.Put)
         |> request.set_header("accept", "application/vnd.github+json")
+        |> request.set_header("x-github-api-version", "2022-11-28")
         |> request.set_header("authorization", "Bearer " <> token)
         |> request.set_header("user-agent", "open-loop")
         |> request.set_header("content-type", "application/json")
@@ -368,6 +466,10 @@ pub fn github_provider_with_options(
             <> " checks or mergeability still pending",
           ))
         other -> {
+          case other == 401 {
+            True -> on_unauthorized(ws_id, repo)
+            False -> Nil
+          }
           logging.log(
             logging.Warning,
             "github merge_pr HTTP "
@@ -396,6 +498,17 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
     })
     |> decode.map(option.flatten)
   }
+  let opt_nested_repo_full_name = fn() {
+    decode.optional({
+      use repo <- decode.optional_field(
+        "repo",
+        None,
+        opt_nested_str("full_name"),
+      )
+      decode.success(repo)
+    })
+    |> decode.map(option.flatten)
+  }
   let dec = {
     use state <- decode.field("state", decode.string)
     use merged <- decode.optional_field("merged", False, decode.bool)
@@ -408,9 +521,41 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
     use head_sha <- decode.optional_field("head", None, opt_nested_str("sha"))
     use head_ref <- decode.optional_field("head", None, opt_nested_str("ref"))
     use base_ref <- decode.optional_field("base", None, opt_nested_str("ref"))
-    decode.success(#(state, merged, draft, sha, head_sha, head_ref, base_ref))
+    use head_repo <- decode.optional_field(
+      "head",
+      None,
+      opt_nested_repo_full_name(),
+    )
+    use base_repo <- decode.optional_field(
+      "base",
+      None,
+      opt_nested_repo_full_name(),
+    )
+    decode.success(#(
+      state,
+      merged,
+      draft,
+      sha,
+      head_sha,
+      head_ref,
+      base_ref,
+      head_repo,
+      base_repo,
+    ))
   }
-  use #(state, merged, draft, sha, head_sha, head_ref, base_ref) <- result.try(
+  use
+    #(
+      state,
+      merged,
+      draft,
+      sha,
+      head_sha,
+      head_ref,
+      base_ref,
+      head_repo,
+      base_repo,
+    )
+  <- result.try(
     json.parse(body, dec)
     |> result.map_error(fn(_) { "unexpected GitHub PR status JSON" }),
   )
@@ -421,6 +566,8 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
         head_sha: option.map(head_sha, string.lowercase),
         head_ref:,
         base_ref:,
+        head_repo:,
+        base_repo:,
       ))
     False, _, "closed" -> Ok(PrClosed)
     _, _, _ ->
@@ -428,6 +575,8 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
         head_sha: option.map(head_sha, string.lowercase),
         head_ref:,
         base_ref:,
+        head_repo:,
+        base_repo:,
         draft:,
       ))
   }
@@ -554,22 +703,54 @@ pub fn parse_github_commit_status(body: String) -> Result(ChecksState, String) {
 
 /// Deterministic dry-run VCS provider used when OPEN_LOOP_GITHUB_TOKEN is unset.
 /// Emits `dry-run://` refs and supports autonomous auto-merge ONLY for explicit `dry-run://` PRs.
+/// Honest production VCS provider used when neither GitHub App nor a GitHub token is configured.
+/// Never accepts `dry-run://` refs and never fabricates simulated merges.
+pub fn unconfigured_vcs_provider() -> VcsProvider {
+  VcsProvider(
+    name: "unconfigured",
+    web_origin: "https://github.com",
+    can_merge_repo: fn(_ws_id, _repo) { False },
+    open_pr: fn(_ws_id, _spec) {
+      Error("GitHub integration is not configured on this server")
+    },
+    get_pr_status: fn(_ws_id, _repo, _pr_number) {
+      Error("GitHub integration is not configured on this server")
+    },
+    get_checks_status: fn(_ws_id, _repo, _sha) {
+      Error("GitHub integration is not configured on this server")
+    },
+    merge_pr: fn(_ws_id, _repo, _pr_number, _commit_title, _expected_sha) {
+      Error("GitHub integration is not configured on this server")
+    },
+  )
+}
+
+/// Deterministic dry-run VCS provider used ONLY on loopback / explicit demo mode.
+/// Emits `dry-run://` refs and supports autonomous auto-merge ONLY for explicit `dry-run://` PRs.
 pub fn dry_run_vcs_provider() -> VcsProvider {
   VcsProvider(
     name: "dry_run",
     web_origin: "dry-run",
-    open_pr: fn(spec) {
+    can_merge_repo: fn(_ws_id, _repo) { False },
+    open_pr: fn(_ws_id, spec) {
       Ok(OpenedPr(
         url: "dry-run://" <> spec.repo <> "/" <> spec.head_branch,
         number: None,
         dry_run: True,
       ))
     },
-    get_pr_status: fn(_repo, _pr_number) {
-      Ok(PrOpen(head_sha: None, head_ref: None, base_ref: None, draft: False))
+    get_pr_status: fn(_ws_id, _repo, _pr_number) {
+      Ok(PrOpen(
+        head_sha: None,
+        head_ref: None,
+        base_ref: None,
+        head_repo: None,
+        base_repo: None,
+        draft: False,
+      ))
     },
-    get_checks_status: fn(_repo, _sha) { Ok(ChecksPassed) },
-    merge_pr: fn(repo, _pr_number, commit_title, _expected_sha) {
+    get_checks_status: fn(_ws_id, _repo, _sha) { Ok(ChecksPassed) },
+    merge_pr: fn(_ws_id, repo, _pr_number, commit_title, _expected_sha) {
       let digest =
         crypto.hash(crypto.Sha256, <<{ repo <> ":" <> commit_title }:utf8>>)
       let sha =
