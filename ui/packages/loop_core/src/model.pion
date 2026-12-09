@@ -100,12 +100,56 @@ pub struct ReflectionItem {
   pub next_action : String
 }
 
+pub struct WorkspaceSummary {
+  pub id : String
+  pub name : String
+  pub member_count : Int64
+}
+
+pub struct WorkspaceMember {
+  pub user_id : String
+  pub login : String
+  pub added_at_ms : Int64
+}
+
+pub struct WorkspaceInvite {
+  pub id : String
+  pub created_by : String
+  pub expires_at_ms : Int64
+}
+
+pub struct WorkspaceTokenItem {
+  pub id : String
+  pub kind : String
+  pub label : String
+  pub prefix : String
+  pub created_by : String
+}
+
+pub struct WorkspaceDetail {
+  pub id : String
+  pub name : String
+  pub members : Array[WorkspaceMember]
+  pub invites : Array[WorkspaceInvite]
+  pub tokens : Array[WorkspaceTokenItem]
+}
+
+pub struct MintedSecret {
+  pub kind : String
+  pub label : String
+  pub secret : String
+  pub command_or_url : String
+}
+
 pub struct AuthStatus {
   pub auth_required : Bool
   pub authenticated : Bool
   pub user : String
+  pub user_id : String
   pub has_github : Bool
   pub has_token : Bool
+  pub workspaces : Array[WorkspaceSummary]
+  pub active_workspace : String
 }
 
 pub struct MonoidStatus {
@@ -241,6 +285,8 @@ pub fn monoid_chat_label(chat : Option[String]) -> String {
       "Pending"
     } else if c.starts_with("monoid://local/") {
       "Local chat"
+    } else if c.starts_with("monoid://connector/") {
+      "Connected station"
     } else if c.length() > 26 {
       "Connected"
     } else {
@@ -850,6 +896,138 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
   }
 }
 
+fn decode_workspace_summary(item : json::Json) -> WorkspaceSummary {
+  {
+    id: str_or(item, "id", ""),
+    name: str_or(item, "name", "Workspace"),
+    member_count: i64_or(item, "member_count", 0L),
+  }
+}
+
+pub fn decode_workspaces_list(raw : String) -> Result[Array[WorkspaceSummary], String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid workspaces json")
+    Ok(doc) =>
+    match doc.get_array("workspaces") {
+      Some(arr) => {
+        let out : Array[WorkspaceSummary] = []
+        for item in arr {
+          let s = decode_workspace_summary(item)
+          if s.id != "" {
+            out.push(s)
+          }
+        }
+        Ok(out)
+      }
+      None => Err("missing workspaces array")
+    }
+  }
+}
+
+pub fn decode_workspace_detail(raw : String) -> Result[WorkspaceDetail, String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid workspace json")
+    Ok(doc) =>
+    match doc.get("workspace") {
+      None => Err("missing workspace object")
+      Some(w) => {
+        let members : Array[WorkspaceMember] = []
+        match w.get_array("members") {
+          Some(arr) =>
+          for m in arr {
+            members.push({
+              user_id: str_or(m, "user_id", ""),
+              login: str_or(m, "login", ""),
+              added_at_ms: i64_or(m, "added_at_ms", 0L),
+            })
+          }
+          None => ()
+        }
+        let invites : Array[WorkspaceInvite] = []
+        match w.get_array("invites") {
+          Some(arr) =>
+          for inv in arr {
+            invites.push({
+              id: str_or(inv, "id", ""),
+              created_by: str_or(inv, "created_by", ""),
+              expires_at_ms: i64_or(inv, "expires_at_ms", 0L),
+            })
+          }
+          None => ()
+        }
+        let tokens : Array[WorkspaceTokenItem] = []
+        match w.get_array("tokens") {
+          Some(arr) =>
+          for tok in arr {
+            tokens.push({
+              id: str_or(tok, "id", ""),
+              kind: str_or(tok, "kind", "connector"),
+              label: str_or(tok, "label", ""),
+              prefix: str_or(tok, "prefix", ""),
+              created_by: str_or(tok, "created_by", ""),
+            })
+          }
+          None => ()
+        }
+        Ok({
+          id: str_or(w, "id", ""),
+          name: str_or(w, "name", "Workspace"),
+          members: members,
+          invites: invites,
+          tokens: tokens,
+        })
+      }
+    }
+  }
+}
+
+pub fn decode_invite_created(raw : String, fallback_origin : String) -> Result[MintedSecret, String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid invite response")
+    Ok(doc) => {
+      let token = str_or(doc, "token", "")
+      if token == "" {
+        return Err("missing invite token")
+      }
+      let url_raw = str_or(doc, "invite_url", "")
+      let url = if url_raw != "" {
+        url_raw
+      } else if fallback_origin != "" {
+        "\{fallback_origin}/?invite=\{token}"
+      } else {
+        "/?invite=\{token}"
+      }
+      Ok({ kind: "invite", label: "Single-use invite link (7 days)", secret: token, command_or_url: url })
+    }
+  }
+}
+
+pub fn decode_token_created(raw : String, fallback_origin : String) -> Result[MintedSecret, String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid token response")
+    Ok(doc) => {
+      let token = str_or(doc, "token", "")
+      if token == "" {
+        return Err("missing token")
+      }
+      let (kind, label) = match doc.get("token_info") {
+        Some(info) => (str_or(info, "kind", "connector"), str_or(info, "label", "Workspace token"))
+        None => ("connector", "Workspace token")
+      }
+      let cmd_raw = str_or(doc, "connect_command", "")
+      let cmd = if cmd_raw != "" {
+        cmd_raw
+      } else if kind == "connector" {
+        let host = if fallback_origin != "" { fallback_origin } else { "https://your-open-loop-host" }
+        "comma \{host} \{token}"
+      } else {
+        token
+      }
+      Ok({ kind: kind, label: label, secret: token, command_or_url: cmd })
+    }
+  }
+}
+
 pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
   match json::parse(raw) {
     Err(_) => Err("invalid auth json")
@@ -863,6 +1041,7 @@ pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
         None => !auth_required
       }
       let user = str_or(doc, "user", "")
+      let user_id = str_or(doc, "user_id", "")
       let mut has_github = false
       let mut has_token = false
       match doc.get_array("providers") {
@@ -877,12 +1056,27 @@ pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
         }
         None => ()
       }
+      let workspaces : Array[WorkspaceSummary] = []
+      match doc.get_array("workspaces") {
+        Some(arr) =>
+        for item in arr {
+          let s = decode_workspace_summary(item)
+          if s.id != "" {
+            workspaces.push(s)
+          }
+        }
+        None => ()
+      }
+      let active_workspace = str_or(doc, "active_workspace", "")
       Ok({
         auth_required: auth_required,
         authenticated: authenticated,
         user: user,
+        user_id: user_id,
         has_github: has_github,
         has_token: has_token,
+        workspaces: workspaces,
+        active_workspace: active_workspace,
       })
     }
   }

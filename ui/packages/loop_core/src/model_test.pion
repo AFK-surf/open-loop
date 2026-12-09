@@ -90,3 +90,34 @@ test "decode_monoid_status parses connected station and offline states" {
     Err(e) => debug_assert(false, e)
   }
 }
+
+test "decode_workspace_detail, invite, and token responses parse cleanly" {
+  match decode_auth_status("{\"auth_required\":true,\"authenticated\":true,\"user\":\"alice\",\"user_id\":\"gh:1001\",\"providers\":[\"github\"],\"workspaces\":[{\"id\":\"ws_1\",\"name\":\"Core\",\"member_count\":2}],\"active_workspace\":\"ws_1\"}") {
+    Ok(st) => {
+      debug_assert(st.user_id == "gh:1001", "expected user_id")
+      debug_assert(st.workspaces.length() == 1 && st.workspaces[0].name == "Core", "expected workspace summary")
+      debug_assert(st.active_workspace == "ws_1", "expected active_workspace")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match decode_workspace_detail("{\"workspace\":{\"id\":\"ws_1\",\"name\":\"Core\",\"members\":[{\"user_id\":\"gh:1001\",\"login\":\"alice\",\"added_at_ms\":1}],\"invites\":[{\"id\":\"inv_1\",\"created_by\":\"gh:1001\",\"expires_at_ms\":9}],\"tokens\":[{\"id\":\"tok_1\",\"kind\":\"connector\",\"label\":\"Office Mac\",\"prefix\":\"ol_conn_123456\",\"created_by\":\"gh:1001\"}]}}") {
+    Ok(w) => {
+      debug_assert(w.id == "ws_1" && w.name == "Core", "expected workspace detail")
+      debug_assert(w.members.length() == 1 && w.members[0].login == "alice", "expected member")
+      debug_assert(w.invites.length() == 1 && w.tokens.length() == 1, "expected invite and token")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match decode_token_created("{\"token_info\":{\"id\":\"tok_1\",\"kind\":\"connector\",\"label\":\"Office Mac\"},\"token\":\"ol_conn_abc\",\"connect_command\":\"comma https://loop.example.com ol_conn_abc\"}", "https://loop.example.com") {
+    Ok(m) => {
+      debug_assert(m.kind == "connector" && m.command_or_url == "comma https://loop.example.com ol_conn_abc", "expected connect command")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match decode_invite_created("{\"invite\":{\"id\":\"inv_1\"},\"token\":\"ol_inv_xyz\",\"invite_url\":null}", "https://loop.example.com") {
+    Ok(m) => {
+      debug_assert(m.kind == "invite" && m.command_or_url == "https://loop.example.com/?invite=ol_inv_xyz", "expected fallback invite url")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
