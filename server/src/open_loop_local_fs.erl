@@ -118,7 +118,7 @@ ephemeral_root() ->
     Root.
 
 probe(Root) ->
-    Key = <<".healthcheck.tmp.", (open_loop_ffi:random_hex(8))/binary>>,
+    Key = <<".healthcheck.tmp.", (open_loop_ffi:random_hex(6))/binary>>,
     case write(Root, Key, <<"create">>, <<>>, <<"ok">>) of
         {ok, _} ->
             case delete(Root, Key) of

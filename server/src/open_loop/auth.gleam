@@ -325,63 +325,77 @@ pub fn mint_session_cookie(
   sign_value(cfg.session_key, "session-v1", json.to_string(json.object(fields)))
 }
 
+pub type AuthError {
+  Unauthorized(String)
+  AuthUnavailable
+}
+
+pub fn github_user_access(
+  cfg: AuthConfig,
+  login: String,
+  subject: String,
+  is_known_member: fn(String) -> Result(Bool, e),
+) -> Result(Bool, e) {
+  case is_github_user_allowed(cfg, login) {
+    True -> Ok(True)
+    False -> is_known_member(subject)
+  }
+}
+
 pub fn verify_session_cookie_value(
   cfg: AuthConfig,
   cookie_val: String,
   now_sec: Int,
-  is_known_member: fn(String) -> Bool,
-) -> Option(SessionUser) {
-  case verify_value(cfg.session_key, "session-v1", cookie_val) {
-    Error(_) -> None
-    Ok(payload) -> {
-      let dec = {
-        use subject <- decode.field("sub", decode.string)
-        use login <- decode.field("login", decode.string)
-        use method <- decode.field("method", decode.string)
-        use exp_sec <- decode.field("exp", decode.int)
-        use tfp <- decode.optional_field(
-          "tfp",
-          None,
-          decode.optional(decode.string),
-        )
-        decode.success(#(SessionUser(subject:, login:, method:, exp_sec:), tfp))
-      }
-      case json.parse(payload, dec) {
-        Error(_) -> None
-        Ok(#(user, tfp)) ->
-          case user.exp_sec > now_sec {
-            False -> None
-            True ->
-              case user.method {
-                "token" ->
-                  case cfg.token, tfp {
-                    Some(tok), Some(given_fp) ->
-                      case
-                        crypto.secure_compare(<<given_fp:utf8>>, <<
-                          token_fingerprint(tok):utf8,
-                        >>)
-                      {
-                        True -> Some(user)
-                        False -> None
-                      }
-                    _, _ -> None
-                  }
-                "github" ->
-                  case
-                    has_github(cfg)
-                    && {
-                      is_github_user_allowed(cfg, user.login)
-                      || is_known_member(user.subject)
-                    }
-                  {
-                    True -> Some(user)
-                    False -> None
-                  }
-                _ -> None
-              }
+  is_known_member: fn(String) -> Result(Bool, AuthError),
+) -> Result(Option(SessionUser), AuthError) {
+  let decoder = {
+    use subject <- decode.field("sub", decode.string)
+    use login <- decode.field("login", decode.string)
+    use method <- decode.field("method", decode.string)
+    use exp_sec <- decode.field("exp", decode.int)
+    use tfp <- decode.optional_field(
+      "tfp",
+      None,
+      decode.optional(decode.string),
+    )
+    decode.success(#(SessionUser(subject:, login:, method:, exp_sec:), tfp))
+  }
+  let session =
+    verify_value(cfg.session_key, "session-v1", cookie_val)
+    |> result.try(fn(payload) {
+      json.parse(payload, decoder) |> result.replace_error(Nil)
+    })
+  case session {
+    Ok(#(user, tfp)) if user.exp_sec > now_sec ->
+      case user.method, cfg.token, tfp {
+        "token", Some(tok), Some(given_fp) ->
+          case
+            crypto.secure_compare(<<given_fp:utf8>>, <<
+              token_fingerprint(tok):utf8,
+            >>)
+          {
+            True -> Ok(Some(user))
+            False -> Ok(None)
           }
+        "github", _, _ ->
+          case has_github(cfg) {
+            False -> Ok(None)
+            True -> {
+              use allowed <- result.map(github_user_access(
+                cfg,
+                user.login,
+                user.subject,
+                is_known_member,
+              ))
+              case allowed {
+                True -> Some(user)
+                False -> None
+              }
+            }
+          }
+        _, _, _ -> Ok(None)
       }
-    }
+    _ -> Ok(None)
   }
 }
 
@@ -408,9 +422,9 @@ pub fn extract_cookie(cookie_header: String, name: String) -> Option(String) {
 pub fn authenticate_principal(
   req: Request(body),
   cfg: AuthConfig,
-  verify_mcp_token: fn(String) -> Option(#(String, String)),
-  is_known_member: fn(String) -> Bool,
-) -> Result(Principal, String) {
+  verify_mcp_token: fn(String) -> Result(Option(#(String, String)), AuthError),
+  is_known_member: fn(String) -> Result(Bool, AuthError),
+) -> Result(Principal, AuthError) {
   case request.get_header(req, "authorization") {
     Ok(header) -> {
       let trimmed = string.trim(header)
@@ -421,13 +435,14 @@ pub fn authenticate_principal(
             True -> Ok(GlobalToken)
             False ->
               case verify_mcp_token(given) {
-                Some(#(ws_id, tok_id)) ->
+                Ok(Some(#(ws_id, tok_id))) ->
                   Ok(ScopedMcp(workspace_id: ws_id, token_id: tok_id))
-                None -> Error("invalid bearer token")
+                Ok(None) -> Error(Unauthorized("invalid bearer token"))
+                Error(error) -> Error(error)
               }
           }
         }
-        False -> Error("expected Authorization: Bearer <token>")
+        False -> Error(Unauthorized("expected Authorization: Bearer <token>"))
       }
     }
     Error(_) ->
@@ -446,14 +461,16 @@ pub fn authenticate_principal(
                       is_known_member,
                     )
                   {
-                    Some(SessionUser(method: "token", ..)) -> Ok(GlobalToken)
-                    Some(SessionUser(subject:, login:, method: "github", ..)) ->
+                    Ok(Some(SessionUser(method: "token", ..))) ->
+                      Ok(GlobalToken)
+                    Ok(Some(SessionUser(subject:, login:, method: "github", ..))) ->
                       Ok(User(user_id: subject, login:))
-                    _ -> Error("session expired or invalid")
+                    Ok(_) -> Error(Unauthorized("session expired or invalid"))
+                    Error(error) -> Error(error)
                   }
-                None -> Error("authentication required")
+                None -> Error(Unauthorized("authentication required"))
               }
-            Error(_) -> Error("authentication required")
+            Error(_) -> Error(Unauthorized("authentication required"))
           }
       }
   }

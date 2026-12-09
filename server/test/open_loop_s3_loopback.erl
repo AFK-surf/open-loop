@@ -207,11 +207,14 @@ list_xml(Query, PageSize, Objects) ->
         false -> "<IsTruncated>false</IsTruncated>"
     end,
     {Encoding, Encode} = case maps:get(<<"encoding-type">>, Query, none) of
-        <<"url">> -> {"<EncodingType>url</EncodingType>", fun(Name) -> uri_string:quote(Name, "/") end};
+        <<"url">> -> {"<EncodingType>url</EncodingType>", fun form_encode_key/1};
         _ -> {<<>>, fun escape/1}
     end,
     ["<ListBucketResult>", Encoding, Pagination, [entry_xml(Encode(Key), Type)
       || {Key, Type} <- Page], "</ListBucketResult>"].
+
+form_encode_key(Name) ->
+    binary:replace(uri_string:quote(Name, "/"), <<"%20">>, <<"+">>, [global]).
 
 entry_xml(Key, directory) -> ["<CommonPrefixes><Prefix>", Key, "</Prefix></CommonPrefixes>"];
 entry_xml(Key, Size) ->

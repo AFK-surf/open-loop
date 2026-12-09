@@ -35,7 +35,12 @@ pub type TokenKind {
 }
 
 pub type Member {
-  Member(user_id: String, login: String, added_at_ms: Int)
+  Member(
+    user_id: String,
+    login: String,
+    added_at_ms: Int,
+    index_generation: Option(String),
+  )
 }
 
 pub type Invite {
@@ -154,12 +159,15 @@ fn start_with_options(
   name: Option(process.Name(Message)),
 ) -> Result(actor.Started(WorkspaceStore), actor.StartError) {
   let builder =
-    actor.new_with_initialiser(60_000, fn(self) {
+    actor.new_with_initialiser(port.operation_timeout_ms + 15_000, fn(self) {
       let storage = case configured {
         None -> local_fs.new(ephemeral_root())
         Some(storage) -> storage
       }
-      case migrate(storage) {
+      case
+        migrate(storage)
+        |> result.try(fn(_) { backfill_member_indexes(storage) })
+      {
         Error(error) -> Error(string.inspect(error))
         Ok(_) ->
           Ok(
@@ -189,8 +197,12 @@ pub fn list_all(ws: WorkspaceStore) -> List(Workspace) {
   backend(ws) |> result.try(read_all) |> result.unwrap([])
 }
 
-pub fn list_for_user(ws: WorkspaceStore, user_id: String) -> List(Workspace) {
-  list_all(ws) |> list.filter(has_member(_, user_id))
+pub fn list_for_user(
+  ws: WorkspaceStore,
+  user_id: String,
+) -> Result(List(Workspace), WorkspaceError) {
+  use storage <- result.try(backend(ws))
+  read_for_user(storage, user_id)
 }
 
 pub fn get(
@@ -205,8 +217,13 @@ pub fn is_member(ws: WorkspaceStore, ws_id: String, user_id: String) -> Bool {
   get(ws, ws_id) |> result.map(has_member(_, user_id)) |> result.unwrap(False)
 }
 
-pub fn is_known_member(ws: WorkspaceStore, user_id: String) -> Bool {
-  list.any(list_all(ws), has_member(_, user_id))
+pub fn is_known_member(
+  ws: WorkspaceStore,
+  user_id: String,
+) -> Result(Bool, WorkspaceError) {
+  use storage <- result.try(backend(ws))
+  use paths <- result.try(membership_paths(storage, user_id))
+  has_membership(storage, user_id, paths)
 }
 
 pub fn ensure_local(ws: WorkspaceStore) -> Result(Workspace, WorkspaceError) {
@@ -228,10 +245,9 @@ pub fn ensure_user(
   ws: WorkspaceStore,
   user_id: String,
   login: String,
-) -> List(Workspace) {
+) -> Result(List(Workspace), WorkspaceError) {
   backend(ws)
   |> result.try(fn(storage) { refresh_user(storage, user_id, login) })
-  |> result.unwrap([])
 }
 
 fn refresh_user(
@@ -239,8 +255,7 @@ fn refresh_user(
   user_id: String,
   login: String,
 ) -> Result(List(Workspace), WorkspaceError) {
-  use workspaces <- result.try(read_all(storage))
-  let mine = list.filter(workspaces, has_member(_, user_id))
+  use mine <- result.try(read_for_user(storage, user_id))
   case mine {
     [] -> {
       let name = case string.trim(login) {
@@ -251,28 +266,27 @@ fn refresh_user(
       |> result.map(fn(personal) { [personal] })
     }
     _ ->
-      Ok(
-        list.filter_map(mine, fn(w) {
-          case
-            change(storage, w.id, fn(current) {
-              use _ <- result.try(require_member(current, user_id))
-              let members =
-                list.map(current.members, fn(member) {
-                  case member.user_id == user_id {
-                    True -> Member(..member, login:)
-                    False -> member
-                  }
-                })
-              let updated = Workspace(..current, members:)
-              Ok(#(Some(updated), updated))
-            })
-          {
-            Ok(updated) -> Ok(updated)
-            Error(WsForbidden(_)) | Error(WsNotFound(_)) -> Error(Nil)
-            Error(_) -> Ok(w)
-          }
-        }),
-      )
+      list.try_fold(mine, [], fn(refreshed, w) {
+        case
+          change(storage, w.id, fn(current) {
+            use _ <- result.try(require_member(current, user_id))
+            let members =
+              list.map(current.members, fn(member) {
+                case member.user_id == user_id {
+                  True -> Member(..member, login:)
+                  False -> member
+                }
+              })
+            let updated = Workspace(..current, members:)
+            Ok(#(Some(updated), updated))
+          })
+        {
+          Ok(updated) -> Ok([updated, ..refreshed])
+          Error(WsForbidden(_)) | Error(WsNotFound(_)) -> Ok(refreshed)
+          Error(error) -> Error(error)
+        }
+      })
+      |> result.map(list.reverse)
   }
 }
 
@@ -292,7 +306,7 @@ fn ensure_personal(
     )
   let personal =
     new_workspace(id, name, user_id, [
-      Member(user_id:, login:, added_at_ms: now_ms()),
+      Member(user_id:, login:, added_at_ms: now_ms(), index_generation: None),
     ])
   case create_workspace(storage, personal) {
     Error(WsConflict(_)) ->
@@ -322,7 +336,12 @@ pub fn create(
   let members = case creator_id {
     "" -> []
     _ -> [
-      Member(user_id: creator_id, login: creator_login, added_at_ms: now_ms()),
+      Member(
+        user_id: creator_id,
+        login: creator_login,
+        added_at_ms: now_ms(),
+        index_generation: None,
+      ),
     ]
   }
   new_workspace("ws_" <> random_hex(6), name, creator_id, members)
@@ -496,7 +515,14 @@ pub fn accept_invite(
         w.invites,
       )
       False -> #(
-        list.append(w.members, [Member(user_id:, login:, added_at_ms: now)]),
+        list.append(w.members, [
+          Member(
+            user_id:,
+            login:,
+            added_at_ms: now,
+            index_generation: Some(random_hex(12)),
+          ),
+        ]),
         list.map(w.invites, fn(i) {
           case i.id == invite.id && !list.contains(i.used_by, user_id) {
             True -> Invite(..i, used_by: list.append(i.used_by, [user_id]))
@@ -609,12 +635,23 @@ pub fn verify_token(
   plaintext: String,
   kind: TokenKind,
 ) -> Option(#(String, String)) {
+  verify_token_result(ws, plaintext, kind) |> result.unwrap(None)
+}
+
+pub fn verify_token_result(
+  ws: WorkspaceStore,
+  plaintext: String,
+  kind: TokenKind,
+) -> Result(Option(#(String, String)), WorkspaceError) {
   let clean = string.trim(plaintext)
   case clean {
-    "" -> None
+    "" -> Ok(None)
     _ ->
-      verify_token_from_storage(ws, sha256_hex(clean), kind)
-      |> option.from_result
+      case verify_token_from_storage(ws, sha256_hex(clean), kind) {
+        Ok(hit) -> Ok(Some(hit))
+        Error(WsNotFound(_)) -> Ok(None)
+        Error(error) -> Error(error)
+      }
   }
 }
 
@@ -974,6 +1011,10 @@ fn read_all(storage: Storage) -> Result(List(Workspace), WorkspaceError) {
       }
     }),
   )
+  sort_workspaces(workspaces)
+}
+
+fn sort_workspaces(workspaces: List(Workspace)) -> List(Workspace) {
   workspaces
   |> list.reverse
   |> list.sort(fn(a, b) {
@@ -994,6 +1035,7 @@ fn create_workspace(
   storage: Storage,
   w: Workspace,
 ) -> Result(Workspace, WorkspaceError) {
+  use _ <- result.try(index_members(storage, w.id, w.members, Creating))
   use _ <- result.map(
     storage.put_if_none_match(workspace_key(w.id), encode_workspace(w))
     |> result.map_error(ws_error),
@@ -1017,6 +1059,12 @@ fn change_attempt(
 ) -> Result(a, WorkspaceError) {
   use #(before, etag) <- result.try(read_workspace(storage, id))
   use #(after, value) <- result.try(update(before))
+  let additions = case after {
+    Some(w) ->
+      list.filter(w.members, fn(member) { !has_member(before, member.user_id) })
+    None -> []
+  }
+  use _ <- result.try(index_members(storage, id, additions, Revising(etag)))
   let write = case after {
     Some(w) if w == before -> Ok(etag)
     Some(w) ->
@@ -1042,15 +1090,206 @@ fn prune_indexes(
   after: Option(Workspace),
 ) -> Nil {
   let removed = case after {
-    None -> index_keys(before)
+    None -> list.append(index_keys(before), member_keys(before))
     Some(current) -> {
-      let remaining = active_index_keys(current)
-      list.filter(active_index_keys(before), fn(key) {
-        !list.contains(remaining, key)
-      })
+      let remaining =
+        list.append(active_index_keys(current), member_keys(current))
+      list.filter(
+        list.append(active_index_keys(before), member_keys(before)),
+        fn(key) { !list.contains(remaining, key) },
+      )
     }
   }
   list.each(removed, remove_index(storage, _))
+}
+
+type MembershipWrite {
+  Creating
+  Revising(etag: String)
+  Backfilling
+}
+
+fn member_prefix(user_id: String) -> String {
+  "workspace_members/" <> sha256_hex(user_id)
+}
+
+fn member_key(ws_id: String, member: Member) -> String {
+  let suffix = case member.index_generation {
+    None -> ""
+    Some(generation) -> "~" <> generation
+  }
+  member_prefix(member.user_id) <> "/" <> ws_id <> suffix <> ".json"
+}
+
+fn member_keys(w: Workspace) -> List(String) {
+  list.map(w.members, member_key(w.id, _))
+}
+
+fn index_members(
+  storage: Storage,
+  id: String,
+  members: List(Member),
+  write: MembershipWrite,
+) -> Result(Nil, WorkspaceError) {
+  let basis = case write {
+    Creating -> json.string("creating")
+    Revising(etag) -> json.string(etag)
+    Backfilling -> json.null()
+  }
+  let raw =
+    json.to_string(
+      json.object([#("workspace_id", json.string(id)), #("basis", basis)]),
+    )
+  list.try_each(members, fn(member) {
+    case storage.put_if_none_match(member_key(id, member), <<raw:utf8>>) {
+      Ok(_) | Error(port.PreconditionFailed) -> Ok(Nil)
+      Error(error) -> Error(ws_error(error))
+    }
+  })
+}
+
+fn membership_paths(
+  storage: Storage,
+  user_id: String,
+) -> Result(List(String), WorkspaceError) {
+  use entries <- result.map(
+    storage.list(member_prefix(user_id)) |> result.map_error(ws_error),
+  )
+  list.filter_map(entries, fn(entry) {
+    case !entry.is_dir && string.ends_with(entry.path, ".json") {
+      True -> Ok(entry.path)
+      False -> Error(Nil)
+    }
+  })
+}
+
+fn read_for_user(
+  storage: Storage,
+  user_id: String,
+) -> Result(List(Workspace), WorkspaceError) {
+  use paths <- result.try(membership_paths(storage, user_id))
+  use workspaces <- result.map(
+    list.try_fold(paths, [], fn(found, path) {
+      use item <- result.map(verify_membership(storage, user_id, path))
+      case item {
+        None -> found
+        Some(w) -> [w, ..found]
+      }
+    }),
+  )
+  sort_workspaces(workspaces)
+}
+
+fn has_membership(
+  storage: Storage,
+  user_id: String,
+  paths: List(String),
+) -> Result(Bool, WorkspaceError) {
+  case paths {
+    [] -> Ok(False)
+    [path, ..rest] ->
+      case verify_membership(storage, user_id, path) {
+        Ok(Some(_)) -> Ok(True)
+        Ok(None) -> has_membership(storage, user_id, rest)
+        Error(error) ->
+          case has_membership(storage, user_id, rest) {
+            Ok(False) -> Error(error)
+            outcome -> outcome
+          }
+      }
+  }
+}
+
+fn verify_membership(
+  storage: Storage,
+  user_id: String,
+  path: String,
+) -> Result(Option(Workspace), WorkspaceError) {
+  let name =
+    path
+    |> string.remove_prefix(member_prefix(user_id) <> "/")
+    |> string.drop_end(5)
+  let id = case string.split_once(name, "~") {
+    Ok(#(id, _generation)) -> id
+    Error(_) -> name
+  }
+  case storage.read_object(workspace_key(id)) {
+    Ok(object) if object.bytes == tombstone -> {
+      remove_index(storage, path)
+      Ok(None)
+    }
+    Ok(object) -> {
+      use w <- result.try(read_json(object.bytes, workspace_decoder()))
+      case
+        w.id == id,
+        list.any(w.members, fn(member) {
+          member.user_id == user_id && member_key(id, member) == path
+        })
+      {
+        False, _ ->
+          Error(WsIoError("workspace identifier does not match its key"))
+        True, True -> Ok(Some(w))
+        True, False -> {
+          prune_uncommitted_member_index(storage, path, Some(object.etag))
+          Ok(None)
+        }
+      }
+    }
+    Error(port.NotFound) -> {
+      prune_uncommitted_member_index(storage, path, None)
+      Ok(None)
+    }
+    Error(error) -> Error(ws_error(error))
+  }
+}
+
+fn prune_uncommitted_member_index(
+  storage: Storage,
+  path: String,
+  current: Option(String),
+) -> Nil {
+  // An index is created before its workspace update. While the base version
+  // still exists, the conditional write could commit and use that index.
+  // Grants use fresh keys, so deletion can't remove a later grant's index.
+  let basis_decoder =
+    decode.optional_field(
+      "basis",
+      None,
+      decode.optional(decode.string),
+      decode.success,
+    )
+  case storage.read_object(path) {
+    Ok(object) ->
+      case read_json(object.bytes, basis_decoder) {
+        Ok(Some("creating")) if current == None -> Nil
+        Ok(Some(expected)) if current == Some(expected) -> Nil
+        Ok(_) -> remove_index(storage, path)
+        Error(_) ->
+          logging.log(logging.Warning, "invalid workspace membership index")
+      }
+    Error(_) -> Nil
+  }
+}
+
+fn backfill_member_indexes(storage: Storage) -> Result(Nil, WorkspaceError) {
+  let marker = "workspace_members.version"
+  case storage.read_object(marker) {
+    Ok(_) -> Ok(Nil)
+    Error(port.NotFound) -> {
+      // Also cover data already split before membership indexes existed.
+      use workspaces <- result.try(read_all(storage))
+      use _ <- result.try(
+        list.try_each(workspaces, fn(w) {
+          index_members(storage, w.id, w.members, Backfilling)
+        }),
+      )
+      case storage.put_if_none_match(marker, <<"1":utf8>>) {
+        Ok(_) | Error(port.PreconditionFailed) -> Ok(Nil)
+        Error(error) -> Error(ws_error(error))
+      }
+    }
+    Error(error) -> Error(ws_error(error))
+  }
 }
 
 fn index_keys(w: Workspace) -> List(String) {
@@ -1156,7 +1395,22 @@ fn valid_invite(
 
 fn migrate(storage: Storage) -> Result(Nil, WorkspaceError) {
   case storage.read_object(migrated_key) {
-    Ok(_) -> Ok(Nil)
+    Ok(_) -> {
+      case storage.read_object(legacy_key) {
+        Ok(_) ->
+          logging.log(
+            logging.Warning,
+            "workspaces.json exists after migration (possible rollback); using the split workspace records",
+          )
+        Error(port.NotFound) -> Nil
+        Error(_) ->
+          logging.log(
+            logging.Warning,
+            "could not check for legacy workspaces.json after migration",
+          )
+      }
+      Ok(Nil)
+    }
     Error(port.NotFound) ->
       case storage.read_object(legacy_key) {
         Error(port.NotFound) -> Ok(Nil)
@@ -1264,13 +1518,22 @@ fn workspace_storage_json(w: Workspace) -> Json {
     #("created_by", json.string(w.created_by)),
     #("created_at_ms", json.int(w.created_at_ms)),
     #("updated_at_ms", json.int(w.updated_at_ms)),
-    #("members", json.array(w.members, member_to_json)),
+    #("members", json.array(w.members, member_storage_json)),
     #("invites", json.array(w.invites, invite_storage_json)),
     #("tokens", json.array(w.tokens, token_storage_json)),
     #(
       "github_installations",
       json.array(w.github_installations, github_installation_to_json),
     ),
+  ])
+}
+
+fn member_storage_json(member: Member) -> Json {
+  json.object([
+    #("user_id", json.string(member.user_id)),
+    #("login", json.string(member.login)),
+    #("added_at_ms", json.int(member.added_at_ms)),
+    #("index_generation", json.nullable(member.index_generation, json.string)),
   ])
 }
 
@@ -1305,7 +1568,12 @@ fn member_decoder() -> Decoder(Member) {
   use user_id <- decode.field("user_id", decode.string)
   use login <- decode.field("login", decode.string)
   use added_at_ms <- decode.field("added_at_ms", decode.int)
-  decode.success(Member(user_id:, login:, added_at_ms:))
+  use index_generation <- decode.optional_field(
+    "index_generation",
+    None,
+    decode.optional(decode.string),
+  )
+  decode.success(Member(user_id:, login:, added_at_ms:, index_generation:))
 }
 
 fn invite_decoder() -> Decoder(Invite) {

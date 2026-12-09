@@ -2536,6 +2536,64 @@ pub fn auth_session_cookie_and_github_oauth_test() {
   let _ = remove_dir_erl(data_dir)
 }
 
+pub fn s3_session_auth_and_workspace_list_report_storage_outage_test() {
+  let #(bucket, endpoint) = s3_loopback.start(10)
+  let storage = s3_loopback.storage(endpoint, "session-memberships")
+  let assert Ok(started) = workspace.start_with_storage(storage)
+  let assert Ok(_) = workspace.create(started.data, "Invited", "gh:42", "lin")
+  let #(base, data_dir) =
+    start_test_ctx_full(
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let cfg =
+    auth.AuthConfig(
+      ..base.auth,
+      github_client_id: Some("client"),
+      github_client_secret: Some("secret"),
+      github_allowed_users: ["admin"],
+    )
+  let ctx = ops.Context(..base, auth: cfg, workspaces: started.data)
+  let cookie = fn(login) {
+    #(
+      "cookie",
+      auth.session_cookie_name
+        <> "="
+        <> auth.mint_session_cookie(
+        cfg,
+        "gh:42",
+        login,
+        "github",
+        auth.now_ms() / 1000,
+      ),
+    )
+  }
+  let member_headers = [cookie("lin")]
+  assert http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", member_headers).status
+    == 200
+  s3_loopback.fail_next(bucket, 4, 503)
+  let auth_error =
+    http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", member_headers)
+  assert auth_error.status == 503
+  assert string.contains(simulate.read_body(auth_error), "\"unavailable\"")
+  s3_loopback.fail_next(bucket, 4, 503)
+  assert http_req(ctx, ghttp.Get, "/api/v1/auth/status", "", member_headers).status
+    == 503
+  // Allowlisted sessions skip membership validation, so this exercises the
+  // failure in the workspace directory lookup after auth already succeeded.
+  s3_loopback.fail_next(bucket, 4, 503)
+  assert http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", [cookie("admin")]).status
+    == 503
+  assert http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", [
+      #("cookie", "invalid"),
+    ]).status
+    == 401
+  let _ = remove_dir_erl(data_dir)
+  s3_loopback.stop(bucket)
+}
+
 pub fn cross_replica_connector_revocation_closes_active_socket_test() {
   let #(bucket, endpoint) = s3_loopback.start(10)
   let assert Ok(a) =
@@ -2888,7 +2946,8 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
   let ctx = ops.Context(..base_ctx, auth: gh_cfg)
 
   // Alice (allowlisted) gets personal workspace `ws_a`
-  let alice_ws_list = workspace.ensure_user(ctx.workspaces, "gh:1001", "alice")
+  let assert Ok(alice_ws_list) =
+    workspace.ensure_user(ctx.workspaces, "gh:1001", "alice")
   let assert [ws_a] = alice_ws_list
   let now_sec = auth.now_ms() / 1000
   let alice_cookie =

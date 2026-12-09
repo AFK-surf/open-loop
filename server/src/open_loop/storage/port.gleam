@@ -3,6 +3,10 @@
 import gleam/list
 import gleam/string
 
+/// Caller budget for one storage operation, including the S3 client's
+/// initial attempt and three retries with separate connect and request timers.
+pub const operation_timeout_ms = 105_000
+
 pub type Entry {
   Entry(path: String, is_dir: Bool, size: Int, mtime_ms: Int)
 }

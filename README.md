@@ -88,8 +88,14 @@ server and copy the data directory contents to the target prefix before
 starting with the S3 configuration.
 
 Replicas sharing a prefix read workspace credentials and membership from
-storage on each authorization check. The storage layer supports conditional
-loop updates. Production orchestration uses a single application instance
+storage on each authorization check. The membership directory is keyed by
+the hash of each user ID. A session lists only that user's index and reads
+the corresponding workspace records. Initial memberships use
+`workspace_members/<user-hash>/<workspace-id>.json`. Invitation grants add
+a unique suffix so cleanup of old grants cannot delete a newer grant's
+index. Existing split workspaces are indexed once on upgrade.
+
+The storage layer supports conditional loop updates. Production orchestration uses a single application instance
 per prefix because worker timers and connector WebSocket routing are
 process-local.
 

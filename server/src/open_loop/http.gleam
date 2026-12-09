@@ -88,7 +88,10 @@ pub fn serve(
             "forbidden",
             "Host header is not trusted for this instance",
           )
-        Ok(_), Error(msg) -> mist_json_error(401, "unauthorized", msg)
+        Ok(_), Error(error) -> {
+          let #(status, code, message) = auth_error_info(error)
+          mist_json_error(status, code, message)
+        }
         Ok(_), Ok(principal) -> {
           let req_ws = extract_events_workspace(req)
           let allowed = case req_ws {
@@ -319,7 +322,7 @@ fn guard_mcp_mutation(
   next: fn(Principal) -> wisp.Response,
 ) -> wisp.Response {
   case authenticate_mcp_req(req, ctx) {
-    Error(msg) -> json_error(401, "unauthorized", msg)
+    Error(error) -> auth_error_response(error)
     Ok(principal) -> guard_origin_and_json(req, fn(_) { next(principal) })
   }
 }
@@ -422,62 +425,89 @@ fn extract_events_workspace(req: Request(body)) -> Option(String) {
 fn authenticate_req(
   req: Request(body),
   ctx: Context,
-) -> Result(Principal, String) {
+) -> Result(Principal, auth.AuthError) {
   auth.authenticate_principal(
     req,
     ctx.auth,
-    fn(tok) { workspace.verify_token(ctx.workspaces, tok, workspace.McpToken) },
-    fn(uid) { workspace.is_known_member(ctx.workspaces, uid) },
+    fn(token) { verify_bearer(ctx, token, workspace.McpToken) },
+    fn(uid) { known_member(ctx, uid) },
   )
 }
 
 fn authenticate_mcp_req(
   req: Request(body),
   ctx: Context,
-) -> Result(Principal, String) {
+) -> Result(Principal, auth.AuthError) {
   auth.authenticate_principal(
     req,
     ctx.auth,
-    fn(tok) {
-      case workspace.verify_token(ctx.workspaces, tok, workspace.McpToken) {
-        Some(hit) -> Some(hit)
-        None ->
-          workspace.verify_token(ctx.workspaces, tok, workspace.ConnectorToken)
+    fn(token) {
+      case verify_bearer(ctx, token, workspace.McpToken) {
+        Ok(None) -> verify_bearer(ctx, token, workspace.ConnectorToken)
+        result -> result
       }
     },
-    fn(uid) { workspace.is_known_member(ctx.workspaces, uid) },
+    fn(uid) { known_member(ctx, uid) },
   )
+}
+
+fn known_member(ctx: Context, user_id: String) -> Result(Bool, auth.AuthError) {
+  workspace.is_known_member(ctx.workspaces, user_id)
+  |> result.replace_error(auth.AuthUnavailable)
+}
+
+fn verify_bearer(
+  ctx: Context,
+  token: String,
+  kind: workspace.TokenKind,
+) -> Result(Option(#(String, String)), auth.AuthError) {
+  workspace.verify_token_result(ctx.workspaces, token, kind)
+  |> result.replace_error(auth.AuthUnavailable)
+}
+
+fn auth_error_info(error: auth.AuthError) -> #(Int, String, String) {
+  case error {
+    auth.Unauthorized(message) -> #(401, "unauthorized", message)
+    auth.AuthUnavailable ->
+      ops.failure_info(ops.Unavailable(
+        "Workspace storage temporarily unavailable",
+      ))
+  }
+}
+
+fn auth_error_response(error: auth.AuthError) -> wisp.Response {
+  let #(status, code, message) = auth_error_info(error)
+  json_error(status, code, message)
+}
+
+fn auth_unavailable() -> wisp.Response {
+  auth_error_response(auth.AuthUnavailable)
 }
 
 fn check_auth(
   req: Request(body),
   ctx: Context,
 ) -> Result(Principal, wisp.Response) {
-  case authenticate_req(req, ctx) {
-    Ok(p) -> Ok(p)
-    Error(msg) -> Error(json_error(401, "unauthorized", msg))
-  }
+  authenticate_req(req, ctx) |> result.map_error(auth_error_response)
 }
 
 fn workspaces_for_principal(
   ctx: Context,
   principal: Principal,
-) -> List(workspace.Workspace) {
+) -> Result(List(workspace.Workspace), workspace.WorkspaceError) {
   case principal {
     User(user_id, _) -> workspace.list_for_user(ctx.workspaces, user_id)
     ScopedMcp(ws_id, _) ->
       case workspace.get(ctx.workspaces, ws_id) {
-        Ok(w) -> [w]
-        Error(_) -> []
+        Ok(w) -> Ok([w])
+        Error(workspace.WsNotFound(_)) -> Ok([])
+        Error(error) -> Error(error)
       }
     LocalAdmin | GlobalToken ->
       case workspace.list_all(ctx.workspaces) {
         [] ->
-          case workspace.ensure_local(ctx.workspaces) {
-            Ok(w) -> [w]
-            Error(_) -> []
-          }
-        all_ws -> all_ws
+          workspace.ensure_local(ctx.workspaces) |> result.map(fn(w) { [w] })
+        all_ws -> Ok(all_ws)
       }
   }
 }
@@ -505,46 +535,33 @@ fn pick_active_workspace(
 }
 
 fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
-  let required = auth.is_required(ctx.auth)
-  let req_ws = extract_workspace_header(req)
-  let #(authed, user_json, user_id_json, ws_list, active_ws) = case
-    authenticate_req(req, ctx)
-  {
-    Error(_) -> #(False, json.null(), json.null(), [], None)
-    Ok(principal) -> {
-      let ws_items = workspaces_for_principal(ctx, principal)
-      let active = pick_active_workspace(req_ws, ws_items)
-      case principal {
-        LocalAdmin -> #(
-          True,
-          json.null(),
-          json.string("local"),
-          ws_items,
-          active,
-        )
-        GlobalToken -> #(
-          True,
-          json.string("token"),
-          json.string("token"),
-          ws_items,
-          active,
-        )
-        ScopedMcp(_, tok_id) -> #(
-          True,
-          json.string("mcp"),
-          json.string(tok_id),
-          ws_items,
-          active,
-        )
-        User(uid, login) -> #(
-          True,
-          json.string(login),
-          json.string(uid),
-          ws_items,
-          active,
-        )
+  case authenticate_req(req, ctx) {
+    Error(auth.AuthUnavailable) -> auth_unavailable()
+    Error(auth.Unauthorized(_)) -> auth_status_response(ctx, None, [], None)
+    Ok(principal) ->
+      case workspaces_for_principal(ctx, principal) {
+        Error(_) -> auth_unavailable()
+        Ok(ws_list) -> {
+          let active =
+            pick_active_workspace(extract_workspace_header(req), ws_list)
+          auth_status_response(ctx, Some(principal), ws_list, active)
+        }
       }
-    }
+  }
+}
+
+fn auth_status_response(
+  ctx: Context,
+  principal: Option(Principal),
+  ws_list: List(workspace.Workspace),
+  active_ws: Option(String),
+) -> wisp.Response {
+  let #(user_json, user_id_json) = case principal {
+    None -> #(json.null(), json.null())
+    Some(LocalAdmin) -> #(json.null(), json.string("local"))
+    Some(GlobalToken) -> #(json.string("token"), json.string("token"))
+    Some(ScopedMcp(_, tok_id)) -> #(json.string("mcp"), json.string(tok_id))
+    Some(User(uid, login)) -> #(json.string(login), json.string(uid))
   }
   let gh_app_slug = case ctx.github_app {
     Some(app) -> json.string(github_app.config(app).slug)
@@ -553,8 +570,8 @@ fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
   wisp.json_response(
     json.to_string(
       json.object([
-        #("auth_required", json.bool(required)),
-        #("authenticated", json.bool(authed)),
+        #("auth_required", json.bool(auth.is_required(ctx.auth))),
+        #("authenticated", json.bool(option.is_some(principal))),
         #("user", user_json),
         #("user_id", user_id_json),
         #("providers", json.array(auth.providers(ctx.auth), json.string)),
@@ -763,62 +780,45 @@ fn handle_auth_github_callback(
               case auth.exchange_github_code(ctx.auth, code, redirect_uri) {
                 Error(err_code) -> fail_redirect(err_code)
                 Ok(auth.GithubIdentity(user_id:, login:)) -> {
-                  let base_allowed =
-                    auth.is_github_user_allowed(ctx.auth, login)
-                    || workspace.is_known_member(ctx.workspaces, user_id)
+                  let finish_login = fn(dest: String) {
+                    case workspace.ensure_user(ctx.workspaces, user_id, login) {
+                      Ok(_) -> ok_redirect(user_id, login, dest)
+                      Error(_) -> auth_unavailable()
+                    }
+                  }
+                  let allowed = fn() {
+                    auth.github_user_access(
+                      ctx.auth,
+                      login,
+                      user_id,
+                      known_member(ctx, _),
+                    )
+                  }
                   case invite_opt {
-                    Some(inv_tok) ->
+                    Some(invite) ->
                       case
                         workspace.accept_invite(
                           ctx.workspaces,
-                          inv_tok,
+                          invite,
                           user_id,
                           login,
                         )
                       {
-                        Ok(joined) -> {
-                          let _ =
-                            workspace.ensure_user(
-                              ctx.workspaces,
-                              user_id,
-                              login,
-                            )
-                          ok_redirect(
-                            user_id,
-                            login,
-                            "/w/" <> uri.percent_encode(joined.id),
-                          )
-                        }
+                        Ok(joined) ->
+                          finish_login("/w/" <> uri.percent_encode(joined.id))
+                        Error(workspace.WsIoError(_)) -> auth_unavailable()
                         Error(_) ->
-                          case base_allowed {
-                            True -> {
-                              let _ =
-                                workspace.ensure_user(
-                                  ctx.workspaces,
-                                  user_id,
-                                  login,
-                                )
-                              ok_redirect(
-                                user_id,
-                                login,
-                                "/?invite_error=invalid",
-                              )
-                            }
-                            False -> fail_redirect("invite_invalid")
+                          case allowed() {
+                            Ok(True) -> finish_login("/?invite_error=invalid")
+                            Ok(False) -> fail_redirect("invite_invalid")
+                            Error(_) -> auth_unavailable()
                           }
                       }
                     None ->
-                      case base_allowed {
-                        False -> fail_redirect("not_allowed")
-                        True -> {
-                          let _ =
-                            workspace.ensure_user(
-                              ctx.workspaces,
-                              user_id,
-                              login,
-                            )
-                          ok_redirect(user_id, login, "/")
-                        }
+                      case allowed() {
+                        Ok(True) -> finish_login("/")
+                        Ok(False) -> fail_redirect("not_allowed")
+                        Error(_) -> auth_unavailable()
                       }
                   }
                 }
@@ -859,6 +859,7 @@ fn start_github_app_redirect(
       |> response.set_header("cache-control", "no-store")
     Some(app) ->
       case authenticate_req(req, ctx) {
+        Error(auth.AuthUnavailable) -> auth_unavailable()
         Ok(User(user_id:, ..)) -> {
           let query = wisp.get_query(req)
           let ws_id =
@@ -925,6 +926,7 @@ fn handle_github_app_candidates(
       )
     Some(app) ->
       case authenticate_req(req, ctx) {
+        Error(auth.AuthUnavailable) -> auth_unavailable()
         Ok(User(user_id:, ..)) -> {
           let query = wisp.get_query(req)
           let ws_id =
@@ -986,6 +988,7 @@ fn handle_github_app_connect_bind(
           )
         Some(app) ->
           case authenticate_req(req, ctx) {
+            Error(auth.AuthUnavailable) -> auth_unavailable()
             Ok(User(user_id:, ..)) -> {
               use body <- wisp.require_string_body(req)
               let dec = {
@@ -1100,6 +1103,7 @@ fn handle_github_app_callback(
     None -> redirect_err(None, "not_configured")
     Some(app) ->
       case authenticate_req(req, ctx) {
+        Error(auth.AuthUnavailable) -> auth_unavailable()
         Ok(User(user_id:, ..)) -> {
           let query = wisp.get_query(req)
           let setup_action =

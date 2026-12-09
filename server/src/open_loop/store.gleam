@@ -247,7 +247,7 @@ fn start_with_name(
     |> result.map_error(fn(e) { actor.InitFailed(string.inspect(e)) }),
   )
   let builder =
-    actor.new_with_initialiser(60_000, fn(self) {
+    actor.new_with_initialiser(port.operation_timeout_ms + 15_000, fn(self) {
       let store = Store(subject: self, storage_mode: storage.mode)
       actor.initialised(migrate_loops_on_boot(storage, legacy_workspace))
       |> actor.returning(store)
@@ -332,7 +332,7 @@ fn store_call(
 ) -> Result(a, StoreError) {
   let reply = process.new_subject()
   process.send(store.subject, build(reply))
-  case process.receive(reply, 10_000) {
+  case process.receive(reply, port.operation_timeout_ms) {
     Ok(res) -> res
     Error(_) -> Error(IoError("storage request timed out"))
   }
@@ -341,7 +341,7 @@ fn store_call(
 pub fn health(store: Store) -> StoreHealth {
   let reply = process.new_subject()
   process.send(store.subject, CheckHealth(reply:))
-  case process.receive(reply, 5000) {
+  case process.receive(reply, port.operation_timeout_ms) {
     Ok(h) -> h
     Error(_) ->
       StoreHealth(

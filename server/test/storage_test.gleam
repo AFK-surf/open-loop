@@ -125,7 +125,7 @@ pub fn s3_xml_list_and_error_test() {
 
 pub fn s3_storage_cas_and_loopback_test() {
   let #(server, endpoint) = s3_loopback.start(1)
-  let storage = s3_loopback.storage(endpoint, "namespace+%/β")
+  let storage = s3_loopback.storage(endpoint, "namespace +%/β")
   assert storage.test_connection() == Ok("s3")
   assert storage.mkdir_p("records") == Ok(Nil)
   assert storage.list("records") == Ok([])
@@ -425,6 +425,82 @@ pub fn s3_workspace_migration_resumes_without_overwriting_test() {
   assert workspace.delete(second.data, imported.id) == Ok(Nil)
   let assert Ok(third) = workspace.start_with_storage(a)
   assert result.is_error(workspace.get(third.data, imported.id))
+  s3_loopback.stop(server)
+}
+
+pub fn workspace_membership_lookup_is_scoped_and_prunes_old_grants_test() {
+  let #(server, endpoint) = s3_loopback.start(2)
+  let storage = s3_loopback.storage(endpoint, "member-index")
+  let assert Ok(started) = workspace.start_with_storage(storage)
+  let ws = started.data
+  let assert Ok(team) = workspace.create(ws, "Team", "gh:1", "ada")
+  list.each(list.repeat(Nil, 7), fn(_) {
+    let assert Ok(_) = workspace.create(ws, "Unrelated", "gh:9", "unrelated")
+    Nil
+  })
+  let before = s3_loopback.requests(server)
+  assert workspace.is_known_member(ws, "gh:1") == Ok(True)
+  assert s3_loopback.requests(server) == before + 2
+  let before = s3_loopback.requests(server)
+  assert workspace.list_for_user(ws, "gh:1") == Ok([team])
+  assert s3_loopback.requests(server) == before + 2
+  let before = s3_loopback.requests(server)
+  assert workspace.is_known_member(ws, "gh:404") == Ok(False)
+  assert s3_loopback.requests(server) == before + 1
+
+  let assert Ok(#(_, invite)) = workspace.create_invite(ws, team.id, "gh:1")
+  let assert Ok(_) = workspace.accept_invite(ws, invite, "gh:2", "lin")
+  let dir = "workspace_members/" <> s3_sigv4.hash(<<"gh:2":utf8>>)
+  let assert Ok([first]) = storage.list(dir)
+  let assert Ok(_) = workspace.remove_member(ws, team.id, "gh:2")
+  assert storage.read_object(first.path) == Error(port.NotFound)
+  assert workspace.list_for_user(ws, "gh:2") == Ok([])
+  // A different invite can grant the membership again even as a replica
+  // cleans up an orphan for an older grant.
+  let assert Ok(#(_, next_invite)) =
+    workspace.create_invite(ws, team.id, "gh:1")
+  let assert Ok(current) =
+    workspace.accept_invite(ws, next_invite, "gh:2", "lin")
+  let assert Ok([second]) = storage.list(dir)
+  assert second.path != first.path
+  let assert Ok(_) =
+    storage.write_atomic(first.path, <<"{\"basis\":null}":utf8>>)
+  assert workspace.list_for_user(ws, "gh:2") == Ok([current])
+  assert storage.read_object(first.path) == Error(port.NotFound)
+  let assert Ok(_) = workspace.delete(ws, team.id)
+  assert storage.list(dir) == Ok([])
+  s3_loopback.stop(server)
+}
+
+pub fn workspace_member_indexes_backfill_and_protect_an_inflight_grant_test() {
+  let #(server, endpoint) = s3_loopback.start(5)
+  let storage = s3_loopback.storage(endpoint, "backfill")
+  let old =
+    "{\"id\":\"ws_existing\",\"name\":\"Pre-index team\",\"created_by\":\"gh:1\","
+    <> "\"created_at_ms\":1,\"updated_at_ms\":1,\"members\":[{\"user_id\":\"gh:1\",\"login\":\"ada\",\"added_at_ms\":1}]}"
+  let assert Ok(_) =
+    storage.write_atomic("workspaces/ws_existing.json", <<old:utf8>>)
+  let assert Ok(started) = workspace.start_with_storage(storage)
+  let ws = started.data
+  assert workspace.is_known_member(ws, "gh:1") == Ok(True)
+  let canonical =
+    "workspace_members/"
+    <> s3_sigv4.hash(<<"gh:1":utf8>>)
+    <> "/ws_existing.json"
+  let assert Ok(_) = storage.read_object(canonical)
+  let assert Ok(object) = storage.read_object("workspaces/ws_existing.json")
+  let pending =
+    "workspace_members/"
+    <> s3_sigv4.hash(<<"gh:2":utf8>>)
+    <> "/ws_existing~pending.json"
+  let raw =
+    json.object([#("basis", json.string(object.etag))]) |> json.to_string
+  let assert Ok(_) = storage.write_atomic(pending, <<raw:utf8>>)
+  assert workspace.is_known_member(ws, "gh:2") == Ok(False)
+  let assert Ok(_) = storage.read_object(pending)
+  let assert Ok(_) = workspace.rename(ws, "ws_existing", "Changed")
+  assert workspace.is_known_member(ws, "gh:2") == Ok(False)
+  assert storage.read_object(pending) == Error(port.NotFound)
   s3_loopback.stop(server)
 }
 

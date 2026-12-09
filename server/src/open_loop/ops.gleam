@@ -1162,11 +1162,12 @@ fn resolve_workspace_id(ctx: Context) -> Result(String, Failure) {
           }
         None ->
           case workspace.list_for_user(ctx.workspaces, user_id) {
-            [first, ..] -> Ok(first.id)
-            [] ->
+            Ok([first, ..]) -> Ok(first.id)
+            Ok([]) ->
               Error(Forbidden(
                 "no workspace membership; create or join a workspace",
               ))
+            Error(error) -> Error(map_ws_error(error))
           }
       }
     LocalAdmin | GlobalToken ->
@@ -1296,23 +1297,24 @@ fn run_workspace_list(
   ctx: Context,
   _args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  let items = case ctx.actor {
-    User(user_id, _) -> workspace.list_for_user(ctx.workspaces, user_id)
-    ScopedMcp(ws_id, _) ->
-      case workspace.get(ctx.workspaces, ws_id) {
-        Ok(w) -> [w]
-        Error(_) -> []
-      }
-    LocalAdmin | GlobalToken ->
-      case workspace.list_all(ctx.workspaces) {
-        [] ->
-          case workspace.ensure_local(ctx.workspaces) {
-            Ok(w) -> [w]
-            Error(_) -> []
-          }
-        all_ws -> all_ws
-      }
-  }
+  use items <- result.try(
+    case ctx.actor {
+      User(user_id, _) -> workspace.list_for_user(ctx.workspaces, user_id)
+      ScopedMcp(ws_id, _) ->
+        case workspace.get(ctx.workspaces, ws_id) {
+          Ok(w) -> Ok([w])
+          Error(WsNotFound(_)) -> Ok([])
+          Error(error) -> Error(error)
+        }
+      LocalAdmin | GlobalToken ->
+        case workspace.list_all(ctx.workspaces) {
+          [] ->
+            workspace.ensure_local(ctx.workspaces) |> result.map(fn(w) { [w] })
+          all_ws -> Ok(all_ws)
+        }
+    }
+    |> result.map_error(map_ws_error),
+  )
   Ok(OpResult(
     status: 200,
     body: json.object([
@@ -3136,7 +3138,7 @@ fn map_ws_error(e: WorkspaceError) -> Failure {
     WsForbidden(m) -> Forbidden(m)
     WsInvalid(m) -> InvalidArgument(m)
     WsConflict(m) -> Conflict(m)
-    WsIoError(m) -> InternalError(m)
+    WsIoError(m) -> Unavailable(m)
   }
 }
 

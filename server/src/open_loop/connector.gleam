@@ -932,7 +932,7 @@ fn parse_hello_tasks(raw: String) -> List(#(String, Int)) {
 fn next_task_seq(hub: ConnectorHub, task_id: String) -> Result(Int, String) {
   let reply = process.new_subject()
   process.send(hub.subject, NextTaskSeq(task_id, reply))
-  case process.receive(reply, 10_000) {
+  case process.receive(reply, port.operation_timeout_ms + 25_000) {
     Ok(seq) -> seq
     Error(_) -> Error("connector hub timed out allocating task sequence")
   }
@@ -946,7 +946,7 @@ fn record_post(
 ) -> Result(Int, String) {
   let reply = process.new_subject()
   process.send(hub.subject, RecordPost(conn_id:, task_id:, post_key:, reply:))
-  case process.receive(reply, 10_000) {
+  case process.receive(reply, port.operation_timeout_ms + 25_000) {
     Ok(res) -> res
     Error(_) -> Error("connector hub timed out recording task post")
   }

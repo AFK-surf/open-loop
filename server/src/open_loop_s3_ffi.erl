@@ -1,12 +1,12 @@
 -module(open_loop_s3_ffi).
--export([amz_date/0, request/5]).
+-export([amz_date/0, request/6]).
 
 amz_date() ->
     {{Y, M, D}, {H, Min, S}} = calendar:universal_time(),
     iolist_to_binary(io_lib:format("~4..0B~2..0B~2..0BT~2..0B~2..0B~2..0BZ",
                                   [Y, M, D, H, Min, S])).
 
-request(Method, Url, SignedHeaders, Body, Timeout) ->
+request(Method, Url, SignedHeaders, Body, ConnectMs, RequestMs) ->
     try
         ok = ensure_profile(),
         Address = binary_to_list(Url),
@@ -15,7 +15,7 @@ request(Method, Url, SignedHeaders, Body, Timeout) ->
             put -> {Address, Headers, "application/octet-stream", Body};
             _ -> {Address, Headers}
         end,
-        Options = [{timeout, Timeout}, {connect_timeout, Timeout}, {autoredirect, false}]
+        Options = [{timeout, RequestMs}, {connect_timeout, ConnectMs}, {autoredirect, false}]
             ++ tls(Url),
         case httpc:request(Method, Request, Options, [{body_format, binary}], open_loop_s3) of
             {ok, {{_, Status, _}, ResponseHeaders, ResponseBody}} ->

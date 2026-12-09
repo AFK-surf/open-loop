@@ -296,7 +296,7 @@ fn child_name(
   encoded: Bool,
 ) -> Result(String, Nil) {
   use key <- result.try(case encoded {
-    True -> uri.percent_decode(raw)
+    True -> string.replace(raw, "+", "%20") |> uri.percent_decode
     False -> Ok(raw)
   })
   use _ <- result.try(case string.starts_with(key, prefix) {
@@ -343,6 +343,14 @@ type Response {
   Response(status: Int, headers: List(#(String, String)), body: BitArray)
 }
 
+const connect_timeout_ms = 10_000
+
+const request_timeout_ms = 15_000
+
+const retry_count = 3
+
+const initial_backoff_ms = 50
+
 fn send(
   client: Client,
   method: Method,
@@ -379,10 +387,17 @@ fn send(
       payload_hash: s3_sigv4.hash(body),
     )
   use response <- result.try(
-    attempt(conditions == [], 3, 50, fn() {
+    attempt(conditions == [], retry_count, initial_backoff_ms, fn() {
       let headers =
         s3_sigv4.sign(request, client.credentials, client.region, amz_date())
-      http_request(method, url, headers, body, 1000)
+      http_request(
+        method,
+        url,
+        headers,
+        body,
+        connect_timeout_ms,
+        request_timeout_ms,
+      )
     }),
   )
   case response.status {
@@ -441,7 +456,8 @@ fn http_request(
   url: String,
   headers: List(#(String, String)),
   body: BitArray,
-  timeout_ms: Int,
+  connect_ms: Int,
+  request_ms: Int,
 ) -> Result(#(Int, List(#(String, String)), BitArray), Nil)
 
 @external(erlang, "open_loop_s3_ffi", "amz_date")
