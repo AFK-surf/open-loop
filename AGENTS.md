@@ -21,8 +21,9 @@
      - **Mobile Native (`< 820px`)**: Native iOS HIG shell (`lg::PageShell` floating Liquid Glass navigation bar, `lg::BackButton`, `lg::BarPillGroup`, `InsetGrouped` list with `ChevronRight` and `>= 44pt` touch targets, `13 / 16 / 20` phone type scale, safe-area bottom breathing room).
    - Zero hand-rolled `paint::Glass::liquid` in application code (enforced in CI).
    - Every UI view and overlay MUST pass `lg::assert_apple_ui(t, label=...)` (covering layout stability, scrollable hygiene, and `ui_craft_audit` in light & dark modes on desktop and mobile).
-5. **Single-Job `<= 3m` CI Policy**:
+5. **Single-Job `<= 3m` CI & Railway Deploy Policy**:
    - `.github/workflows/ci.yml` MUST remain a single job with `timeout-minutes: 3` and a `> 60s` duration warning.
+   - `.github/workflows/deploy.yml` is a deployment workflow (never triggered on pull requests; `push` to `main` and `workflow_dispatch` only, fork-guarded to `AFK-surf/open-loop`, `cancel-in-progress: false`, `timeout-minutes: 10`), validated by `scripts/ci-policy/open_loop_rules.py`.
    - Never split CI into multiple jobs or matrix shards; optimize parallelism inside `scripts/ci-lanes.sh`.
    - Run `sh scripts/check-ci-policy.sh` and `sh scripts/check-ci-policy.sh --self-test` before pushing workflow or script changes.
 6. **Public Repository Hygiene**:
