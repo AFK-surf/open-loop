@@ -501,7 +501,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       log_excerpt,
       reply,
     ) -> {
-      let res =
+      let result_with_head_change =
         do_report_pr(
           state,
           run_id,
@@ -511,15 +511,31 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           test_summary,
           log_excerpt,
         )
-      process.send(reply, res)
-      case res {
-        Ok(_) ->
+      process.send(
+        reply,
+        result.map(result_with_head_change, fn(reported) {
+          #(reported.0, reported.1)
+        }),
+      )
+      case result_with_head_change {
+        Ok(#(_, _, head_changed)) ->
           actor.continue(
             State(
               ..state,
               last_prompt_key: None,
-              prompt_in_flight: None,
+              prompt_in_flight: case state.prompt_in_flight {
+                Some(key) ->
+                  case is_pr_feedback_key(key) {
+                    True -> Some(key)
+                    False -> None
+                  }
+                None -> None
+              },
               pr_feedback_key: None,
+              pr_feedback_count: case head_changed {
+                True -> 0
+                False -> state.pr_feedback_count
+              },
             ),
           )
         Error(_) -> actor.continue(state)
@@ -903,6 +919,10 @@ fn do_rebind_chat(state: State) -> #(State, Result(Loop, WorkerError)) {
   }
 }
 
+fn is_pr_feedback_key(key: String) -> Bool {
+  string.starts_with(key, "pr_feedback:")
+}
+
 fn on_prompt_finished(
   state: State,
   key: String,
@@ -914,12 +934,15 @@ fn on_prompt_finished(
     Some(k) if k == key -> None
     other -> other
   }
+  let is_pr_feedback = is_pr_feedback_key(key)
   case outcome {
+    _ if is_pr_feedback && state.pr_feedback_key != Some(key) ->
+      State(..state, prompt_in_flight: cleared_inflight)
     Ok(Nil) -> {
       case load_loop(state) {
         Ok(loop) -> {
           let _ = case
-            !string.starts_with(key, "pr_feedback:")
+            !is_pr_feedback
             && loop.monoid_chat == Some(chat_ref)
             && prompt_key_matches_stage(key, loop)
           {
@@ -939,6 +962,15 @@ fn on_prompt_finished(
       )
     }
     Error(err) -> {
+      let state = case is_pr_feedback {
+        True ->
+          State(
+            ..state,
+            pr_feedback_key: None,
+            pr_feedback_count: int.max(0, state.pr_feedback_count - 1),
+          )
+        False -> state
+      }
       let matches_current_chat = case load_loop(state) {
         Ok(loop) -> loop.monoid_chat == Some(chat_ref)
         Error(_) -> False
@@ -1791,8 +1823,7 @@ fn wait_for_conflict(msg: String, now: Int) -> LoopWait {
     string.contains(lower, "draft"),
     string.contains(lower, "head sha"),
     string.contains(lower, "no checks"),
-    string.contains(lower, "not mergeable")
-    || string.contains(lower, "conflict")
+    vcs.is_merge_conflict_message(msg) || string.contains(lower, "conflict")
   {
     True, _, _, _, _ ->
       LoopWait(
@@ -2625,7 +2656,7 @@ fn do_report_pr(
   head_sha_opt: Option(String),
   test_summary: String,
   log_excerpt: String,
-) -> Result(#(Loop, BuildRun), WorkerError) {
+) -> Result(#(Loop, BuildRun, Bool), WorkerError) {
   use loop <- result.try(load_loop(state))
   // Allow initial report in Building OR re-confirming newly verified head_sha on the SAME active PR in AwaitingPrReview (P1-4).
   use is_reconfirm <- result.try(case loop.stage {
@@ -2956,7 +2987,7 @@ fn do_report_pr(
       at_ms: finished,
     ),
   )
-  Ok(#(saved_loop, saved_run))
+  Ok(#(saved_loop, saved_run, run.head_sha != saved_run.head_sha))
 }
 
 fn on_build_dispatch_failed(
@@ -3343,19 +3374,28 @@ fn verify_github_pr_for_merge(
                 "PR #" <> int.to_string(pr_num) <> " is missing head.sha",
               ))
           })
-          use checks <- result.try(
-            state.deps.vcs.get_checks_status(
-              loop.workspace_id,
-              loop.repo,
-              verified_sha,
-            )
-            |> result.map_error(WorkerInternal),
-          )
-          case checks {
-            ChecksPassed -> Ok(GhReadyToMerge(verified_sha))
-            ChecksPending(reason) -> Ok(GhPending(reason))
-            ChecksFailed(reason) ->
-              Error(WorkerConflict("PR checks failed: " <> reason))
+          case mergeable, mergeable_state {
+            None, None | None, Some("unknown") ->
+              Ok(GhPending(
+                "GitHub is still computing mergeability for PR #"
+                <> int.to_string(pr_num),
+              ))
+            _, _ -> {
+              use checks <- result.try(
+                state.deps.vcs.get_checks_status(
+                  loop.workspace_id,
+                  loop.repo,
+                  verified_sha,
+                )
+                |> result.map_error(WorkerInternal),
+              )
+              case checks {
+                ChecksPassed -> Ok(GhReadyToMerge(verified_sha))
+                ChecksPending(reason) -> Ok(GhPending(reason))
+                ChecksFailed(reason) ->
+                  Error(WorkerConflict("PR checks failed: " <> reason))
+              }
+            }
           }
         }
       }
@@ -3498,8 +3538,7 @@ fn classify_pr_feedback(msg: String) -> Option(String) {
   let lower = string.lowercase(msg)
   case
     string.contains(lower, "checks failed"),
-    string.contains(lower, "merge conflict")
-    || string.contains(lower, "not mergeable"),
+    vcs.is_merge_conflict_message(msg),
     string.contains(lower, "head sha changed")
   {
     True, _, _ -> Some("checks_failed")
@@ -3538,8 +3577,13 @@ fn maybe_notify_pr_feedback(
         <> kind
         <> ":"
         <> string.slice(msg, 0, 120)
+      let sending_feedback =
+        state.prompt_in_flight
+        |> option.map(is_pr_feedback_key)
+        |> option.unwrap(False)
       case
         !skip_head_moved
+        && !sending_feedback
         && state.pr_feedback_key != Some(fb_key)
         && state.pr_feedback_count < max_pr_feedback_retries
       {

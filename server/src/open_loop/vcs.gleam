@@ -477,23 +477,37 @@ fn github_provider_with_resolver(
           )
           Ok(MergeSucceeded(string.lowercase(sha)))
         }
-        405 | 409 -> {
-          let lower_body = string.lowercase(resp.body)
-          case string.contains(lower_body, "merge conflict") {
-            True ->
+        405 | 409 | 422 -> {
+          let decoder = {
+            use message <- decode.field("message", decode.string)
+            decode.success(message)
+          }
+          let message = json.parse(resp.body, decoder) |> result.unwrap("")
+          let lower = string.lowercase(message)
+          let pr = "GitHub PR #" <> int.to_string(pr_num)
+          // Ref movement invalidates this snapshot. Let the worker re-check
+          // the head SHA and mergeability against the latest refs on its next poll.
+          case
+            resp.status == 409
+            && {
+              string.contains(lower, "head branch was modified")
+              || string.contains(lower, "base branch was modified")
+            },
+            is_merge_conflict_message(message),
+            resp.status
+          {
+            True, _, _ ->
+              Ok(MergePending(pr <> ": " <> string.slice(message, 0, 300)))
+            False, True, _ ->
               Error(
-                "GitHub PR #"
-                <> int.to_string(pr_num)
-                <> " has a merge conflict and is not mergeable",
+                pr
+                <> " has a merge conflict and is not mergeable: "
+                <> string.slice(message, 0, 300),
               )
-            False ->
-              // Never bypass PR head/branch verification inside merge_pr: return MergePending so
-              // the unified verify_github_pr_for_merge path inspects live PR state on the next check.
-              Ok(MergePending(
-                "GitHub PR #"
-                <> int.to_string(pr_num)
-                <> " checks or mergeability still pending",
-              ))
+            False, False, 422 ->
+              Error(format_github_http_error("merge_pr", resp))
+            False, False, _ ->
+              Ok(MergePending(pr <> " checks or mergeability still pending"))
           }
         }
         other -> {
@@ -513,6 +527,16 @@ fn github_provider_with_resolver(
       }
     },
   )
+}
+
+pub fn is_merge_conflict_message(message: String) -> Bool {
+  let lower = string.lowercase(message)
+  string.contains(lower, "merge conflict")
+  || string.contains(lower, "not mergeable")
+  || string.contains(lower, "cannot be rebased")
+  || string.contains(lower, "out of date")
+  || string.contains(lower, "out-of-date")
+  || string.contains(lower, "conflicts")
 }
 
 pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
