@@ -23,6 +23,7 @@ pub fn run(version: String) -> Bool {
       id: "smoke_1",
       workspace_id: "ws_local",
       name: "Smoke Loop",
+      instructions: "",
       repo: "acme/web",
       base_branch: "main",
       template: Custom,

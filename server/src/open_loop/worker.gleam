@@ -52,6 +52,23 @@ pub opaque type Worker {
   Worker(subject: Subject(Message))
 }
 
+pub type LoopPatch {
+  LoopPatch(
+    name: Option(String),
+    instructions: Option(String),
+    base_branch: Option(String),
+    metrics: Option(List(model.LoopMetric)),
+    max_cycles: Option(Int),
+    cadence_ms: Option(Int),
+    merge_policy: Option(model.MergePolicy),
+    merge_method: Option(model.MergeMethod),
+    monoid_station: Option(String),
+    monoid_runtime: Option(String),
+    monoid_model: Option(String),
+    monoid_preset: Option(String),
+  )
+}
+
 pub type AdvanceOutcome {
   AdvanceOutcome(
     loop: Loop,
@@ -118,6 +135,7 @@ type Message {
     metrics_after: Dict(String, Int),
     reply: Subject(Result(#(Loop, Reflection), WorkerError)),
   )
+  UpdateLoop(patch: LoopPatch, reply: Subject(Result(Loop, WorkerError)))
   Pause(reply: Subject(Result(Loop, WorkerError)))
   Resume(reply: Subject(Result(Loop, WorkerError)))
   Advance(reply: Subject(Result(AdvanceOutcome, WorkerError)))
@@ -357,6 +375,13 @@ pub fn create_reflection(
   ))
 }
 
+pub fn update_loop(
+  worker: Worker,
+  patch: LoopPatch,
+) -> Result(Loop, WorkerError) {
+  process.call(worker.subject, 10_000, UpdateLoop(patch:, reply: _))
+}
+
 pub fn pause(worker: Worker) -> Result(Loop, WorkerError) {
   process.call(worker.subject, 10_000, Pause(reply: _))
 }
@@ -528,6 +553,11 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         Error(_) -> actor.continue(state)
       }
     }
+    UpdateLoop(patch, reply) -> {
+      let #(next_state, res) = do_update_loop(state, patch)
+      process.send(reply, res)
+      actor.continue(next_state)
+    }
     Pause(reply) -> {
       let #(next_state, res) = do_pause(state)
       process.send(reply, res)
@@ -576,6 +606,159 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     ChatUrlResolved(expected_ref, outcome) ->
       actor.continue(on_chat_url_resolved(state, expected_ref, outcome))
     Tick(epoch) -> actor.continue(on_tick(state, epoch))
+  }
+}
+
+fn do_update_loop(
+  state: State,
+  patch: LoopPatch,
+) -> #(State, Result(Loop, WorkerError)) {
+  let now = now_ms()
+  let res = {
+    use _ <- result.try(case patch {
+      LoopPatch(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+      ) -> Error(WorkerInvalid("at least one updatable field is required"))
+      _ -> Ok(Nil)
+    })
+    use loop <- result.try(load_loop(state))
+    use _ <- result.try(case loop.stage {
+      Converged | Exhausted ->
+        Error(WorkerConflict("cannot update a terminal loop"))
+      _ -> Ok(Nil)
+    })
+    let base_branch = option.unwrap(patch.base_branch, loop.base_branch)
+    let has_active_build_or_pr =
+      loop.stage == Building
+      || loop.stage == AwaitingPrReview
+      || loop.paused_from == Some(Building)
+      || loop.paused_from == Some(AwaitingPrReview)
+      || option.is_some(loop.active_pr_url)
+    use _ <- result.try(
+      case base_branch != loop.base_branch && has_active_build_or_pr {
+        True ->
+          Error(WorkerConflict(
+            "cannot change base_branch while a build or pull request is active",
+          ))
+        False -> Ok(Nil)
+      },
+    )
+    let max_cycles = option.unwrap(patch.max_cycles, loop.max_cycles)
+    use _ <- result.try(case max_cycles >= loop.cycle {
+      True -> Ok(Nil)
+      False ->
+        Error(WorkerInvalid("max_cycles must be at least the current cycle"))
+    })
+
+    let merge_policy = option.unwrap(patch.merge_policy, loop.merge_policy)
+    let enabled_auto_merge =
+      loop.merge_policy == ManualReview && merge_policy == AutoMerge
+    let wake = loop.stage == AwaitingPrReview && enabled_auto_merge
+    let waiting_for_review =
+      loop.stage == AwaitingPrReview
+      || { loop.stage == Paused && loop.paused_from == Some(AwaitingPrReview) }
+    let wait = case waiting_for_review && enabled_auto_merge, loop.wait {
+      True, Some(LoopWait(code: "awaiting_human_review", ..)) -> None
+      _, _ ->
+        case loop.stage, loop.merge_policy, merge_policy {
+          AwaitingPrReview, AutoMerge, ManualReview ->
+            wait_for_action("awaiting_human_review", now)
+          _, _, _ -> loop.wait
+        }
+    }
+    let updated =
+      Loop(
+        ..loop,
+        name: option.unwrap(patch.name, loop.name),
+        instructions: option.unwrap(patch.instructions, loop.instructions),
+        base_branch:,
+        max_cycles:,
+        cadence_ms: option.unwrap(patch.cadence_ms, loop.cadence_ms),
+        merge_policy:,
+        merge_method: option.unwrap(patch.merge_method, loop.merge_method),
+        monoid: model.MonoidChatConfig(
+          station: patch_override(loop.monoid.station, patch.monoid_station),
+          runtime: patch_override(loop.monoid.runtime, patch.monoid_runtime),
+          model: patch_override(loop.monoid.model, patch.monoid_model),
+          preset: patch_override(loop.monoid.preset, patch.monoid_preset),
+        ),
+        wait:,
+        updated_at_ms: now,
+      )
+    let updated = case patch.metrics {
+      None -> updated
+      Some(definitions) -> {
+        let metrics =
+          model.apply_metric_updates(
+            definitions,
+            model.metrics_snapshot(loop.metrics),
+          )
+        Loop(
+          ..updated,
+          metrics:,
+          post_merge_metrics: model.filter_defined_metrics(
+            metrics,
+            loop.post_merge_metrics,
+          ),
+          post_merge_metric: None,
+        )
+        |> model.sync_primary_fields
+      }
+    }
+    use saved <- result.try(save_loop(state, updated))
+    publish_loop(state, "loop.updated", saved, now)
+    Ok(#(saved, wake, saved.cadence_ms != loop.cadence_ms))
+  }
+
+  case res {
+    Error(e) -> #(state, Error(e))
+    Ok(#(saved, wake, cadence_changed)) -> {
+      let next_state = case wake || cadence_changed {
+        False -> state
+        True -> {
+          let epoch = state.tick_epoch + 1
+          case wake {
+            True -> {
+              let delay = int.max(50, state.vcs_backoff_until_ms - now)
+              let _ = process.send_after(state.self, delay, Tick(epoch))
+              Nil
+            }
+            False ->
+              schedule_if_autonomous(
+                state.self,
+                state.deps,
+                saved,
+                epoch,
+                state.vcs_backoff_until_ms,
+              )
+          }
+          State(..state, tick_epoch: epoch, cadence_ms: saved.cadence_ms)
+        }
+      }
+      #(next_state, Ok(saved))
+    }
+  }
+}
+
+fn patch_override(
+  current: Option(String),
+  update: Option(String),
+) -> Option(String) {
+  case option.map(update, string.trim) {
+    None -> current
+    Some("") -> None
+    Some(value) -> Some(value)
   }
 }
 

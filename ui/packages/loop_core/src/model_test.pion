@@ -304,3 +304,15 @@ test "loops decode their configured merge method and default older responses to 
     Err(msg) => panic(msg)
   }
 }
+
+test "loop details decode configured merge method and default older loops to squash" {
+  let configured = decode_loop_detail("{\"loop\":{\"id\":\"loop_a\",\"stage\":\"observing\",\"merge_method\":\"rebase\"}}")
+  let legacy = decode_loop_detail("{\"loop\":{\"id\":\"loop_b\",\"stage\":\"observing\"}}")
+  match (configured, legacy) {
+    (Ok(a), Ok(b)) => {
+      debug_assert(a.loop_item.merge_method == "rebase", "server merge method must reach Properties")
+      debug_assert(b.loop_item.merge_method == "squash", "legacy responses default to squash")
+    }
+    _ => debug_assert(false, "both loop responses must decode")
+  }
+}

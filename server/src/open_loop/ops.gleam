@@ -6,7 +6,7 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
-import gleam/http.{type Method, Get, Post}
+import gleam/http.{type Method, Get, Patch, Post}
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
@@ -62,6 +62,8 @@ const title_max_length = 500
 const optimization_goal_max_length = 8192
 
 const loop_name_max_length = 300
+
+const monoid_override_max_length = 256
 
 const pr_url_max_length = 2048
 
@@ -472,6 +474,13 @@ pub fn all() -> List(Op) {
           True,
           "Human-readable loop name",
         ),
+        Param(
+          "instructions",
+          Body,
+          StrMax(narrative_max_length),
+          False,
+          "Persistent optimization objectives and constraints included in stage prompts",
+        ),
         Param("repo", Body, Str, True, "Target repository (owner/name)"),
         Param(
           "base_branch",
@@ -546,7 +555,7 @@ pub fn all() -> List(Op) {
         Param(
           "merge_policy",
           Body,
-          Str,
+          EnumStr(["auto", "manual"]),
           False,
           "PR merge policy: auto (default, fully autonomous) or manual",
         ),
@@ -560,28 +569,28 @@ pub fn all() -> List(Op) {
         Param(
           "monoid_station",
           Body,
-          Str,
+          StrMax(monoid_override_max_length),
           False,
           "Optional Monoid station routing override for this loop's chat",
         ),
         Param(
           "monoid_runtime",
           Body,
-          Str,
+          StrMax(monoid_override_max_length),
           False,
           "Optional Monoid runtime override (e.g. claude, codex, agy)",
         ),
         Param(
           "monoid_model",
           Body,
-          Str,
+          StrMax(monoid_override_max_length),
           False,
           "Optional Monoid model override for this loop's chat",
         ),
         Param(
           "monoid_preset",
           Body,
-          Str,
+          StrMax(monoid_override_max_length),
           False,
           "Optional Monoid preset override for this loop's chat",
         ),
@@ -597,6 +606,102 @@ pub fn all() -> List(Op) {
       summary: "Fetch a single loop, recent signals, suggestions, solutions, runs, and reflections",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_get,
+    ),
+    Op(
+      id: "loop.update",
+      mcp_name: "loop_update",
+      method: Patch,
+      path: "/api/v1/loops/{id}",
+      success_status: 200,
+      summary: "Update an existing non-terminal loop in place (provide at least one field)",
+      params: [
+        Param("id", Path, Str, True, "Loop identifier"),
+        Param(
+          "name",
+          Body,
+          StrMax(loop_name_max_length),
+          False,
+          "Human-readable loop name",
+        ),
+        Param(
+          "instructions",
+          Body,
+          StrMax(narrative_max_length),
+          False,
+          "Persistent objectives and constraints for stage prompts; empty clears",
+        ),
+        Param(
+          "base_branch",
+          Body,
+          Str,
+          False,
+          "Target repository base branch; changes require no active build or pull request",
+        ),
+        Param(
+          "metrics",
+          Body,
+          MetricsListType,
+          False,
+          "Replace metric definitions; preserve readings for matching names",
+        ),
+        Param(
+          "max_cycles",
+          Body,
+          IntType,
+          False,
+          "Maximum cycles (from the current cycle up to 1000000)",
+        ),
+        Param(
+          "cadence_seconds",
+          Body,
+          IntType,
+          False,
+          "Autonomous tick cadence in seconds (0 = manual advance, 30..31536000 in live mode, 1..31536000 in dry-run mode)",
+        ),
+        Param(
+          "merge_policy",
+          Body,
+          EnumStr(["auto", "manual"]),
+          False,
+          "PR merge policy; unavailable to workspace-scoped credentials",
+        ),
+        Param(
+          "merge_method",
+          Body,
+          EnumStr(["squash", "rebase", "merge"]),
+          False,
+          "GitHub PR merge method",
+        ),
+        Param(
+          "monoid_station",
+          Body,
+          StrMax(monoid_override_max_length),
+          False,
+          "Monoid station override; empty restores the default",
+        ),
+        Param(
+          "monoid_runtime",
+          Body,
+          StrMax(monoid_override_max_length),
+          False,
+          "Monoid runtime override; empty restores the default",
+        ),
+        Param(
+          "monoid_model",
+          Body,
+          StrMax(monoid_override_max_length),
+          False,
+          "Monoid model override; empty restores the default",
+        ),
+        Param(
+          "monoid_preset",
+          Body,
+          StrMax(monoid_override_max_length),
+          False,
+          "Monoid preset override; empty restores the default",
+        ),
+      ],
+      run: run_loop_update,
     ),
     Op(
       id: "loop.pause",
@@ -1099,12 +1204,20 @@ fn authorize_workspace(
 }
 
 fn authorize_loop(ctx: Context, loop_id: String) -> Result(Loop, Failure) {
+  authorize_loop_with_denial(ctx, loop_id, NotFound("resource not found"))
+}
+
+fn authorize_loop_with_denial(
+  ctx: Context,
+  loop_id: String,
+  denied: Failure,
+) -> Result(Loop, Failure) {
   use loop <- result.try(
     store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
   )
   case can_access_workspace(ctx, loop.workspace_id) {
     True -> Ok(loop)
-    False -> Error(NotFound("resource not found"))
+    False -> Error(denied)
   }
 }
 
@@ -1850,16 +1963,15 @@ fn run_loop_create(
   use validated_metrics <- result.try(parse_create_metrics(args, template))
   use max_cycles_opt <- result.try(opt_int(args, "max_cycles"))
   let max_cycles = max_cycles_opt |> option.unwrap(10)
-  use _ <- result.try(case max_cycles > 0 && max_cycles <= max_cycles_limit {
-    True -> Ok(Nil)
-    False ->
-      Error(InvalidArgument(
-        "max_cycles must be between 1 and " <> int.to_string(max_cycles_limit),
-      ))
-  })
+  use max_cycles <- result.try(validate_max_cycles(max_cycles))
   use cadence_opt <- result.try(opt_int(args, "cadence_seconds"))
   let cadence_seconds = cadence_opt |> option.unwrap(0)
   use _ <- result.try(validate_cadence(ctx, cadence_seconds))
+  use instructions <- result.try(opt_trimmed_string_bounded(
+    args,
+    "instructions",
+    narrative_max_length,
+  ))
   use merge_policy_opt <- result.try(opt_string(args, "merge_policy"))
   use merge_policy <- result.try(
     merge_policy_opt
@@ -1874,10 +1986,26 @@ fn run_loop_create(
     |> model.merge_method_from_string
     |> result.map_error(InvalidArgument),
   )
-  use monoid_station <- result.try(opt_string(args, "monoid_station"))
-  use monoid_runtime <- result.try(opt_string(args, "monoid_runtime"))
-  use monoid_model <- result.try(opt_string(args, "monoid_model"))
-  use monoid_preset <- result.try(opt_string(args, "monoid_preset"))
+  use monoid_station <- result.try(opt_string_bounded(
+    args,
+    "monoid_station",
+    monoid_override_max_length,
+  ))
+  use monoid_runtime <- result.try(opt_string_bounded(
+    args,
+    "monoid_runtime",
+    monoid_override_max_length,
+  ))
+  use monoid_model <- result.try(opt_string_bounded(
+    args,
+    "monoid_model",
+    monoid_override_max_length,
+  ))
+  use monoid_preset <- result.try(opt_string_bounded(
+    args,
+    "monoid_preset",
+    monoid_override_max_length,
+  ))
   let monoid_cfg =
     model.MonoidChatConfig(
       station: monoid_station,
@@ -1892,7 +2020,8 @@ fn run_loop_create(
       schema_version: model.current_schema_version,
       id:,
       workspace_id: ws_id,
-      name: string.trim(name),
+      name:,
+      instructions: option.unwrap(instructions, ""),
       repo:,
       base_branch:,
       template:,
@@ -1986,6 +2115,165 @@ fn run_loop_get(
       #("reflections", json.array(reflections, model.reflection_to_json)),
     ]),
   ))
+}
+
+fn run_loop_update(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use id <- result.try(req_string_bounded(args, "id", 96))
+  let denied = case ctx.actor {
+    ScopedMcp(_, _) -> Forbidden("loop belongs to a different workspace")
+    _ -> NotFound("resource not found")
+  }
+  use loop <- result.try(authorize_loop_with_denial(ctx, id, denied))
+  use _ <- result.try(case ctx.active_workspace {
+    Some(ws_id) if ws_id != loop.workspace_id ->
+      Error(Forbidden("loop belongs to a different workspace"))
+    _ -> Ok(Nil)
+  })
+
+  use _ <- result.try(case ctx.actor, dict.has_key(args, "merge_policy") {
+    ScopedMcp(_, _), True ->
+      Error(Forbidden("scoped MCP tokens cannot change merge_policy"))
+    _, _ -> Ok(Nil)
+  })
+
+  use name <- result.try(case dict.has_key(args, "name") {
+    True ->
+      req_string_bounded(args, "name", loop_name_max_length) |> result.map(Some)
+    False -> Ok(None)
+  })
+  use instructions <- result.try(opt_trimmed_string_bounded(
+    args,
+    "instructions",
+    narrative_max_length,
+  ))
+  use branch_arg <- result.try(opt_raw_string(args, "base_branch"))
+  use base_branch <- result.try(
+    validate_optional(branch_arg, fn(branch) {
+      model.validate_branch_name(branch) |> result.map_error(InvalidArgument)
+    }),
+  )
+  use metrics <- result.try(case dict.has_key(args, "metrics") {
+    True -> parse_metrics_array(args, loop.template) |> result.map(Some)
+    False -> Ok(None)
+  })
+  use max_cycles_arg <- result.try(opt_int(args, "max_cycles"))
+  use max_cycles <- result.try(validate_optional(
+    max_cycles_arg,
+    validate_max_cycles,
+  ))
+  use cadence_arg <- result.try(opt_int(args, "cadence_seconds"))
+  use cadence_ms <- result.try(
+    validate_optional(cadence_arg, fn(seconds) {
+      use _ <- result.try(validate_cadence(ctx, seconds))
+      Ok(seconds * 1000)
+    }),
+  )
+  use policy_arg <- result.try(opt_nonempty_string(args, "merge_policy"))
+  use merge_policy <- result.try(
+    validate_optional(policy_arg, fn(policy) {
+      model.merge_policy_from_string(policy)
+      |> result.map_error(InvalidArgument)
+    }),
+  )
+  use method_arg <- result.try(opt_nonempty_string(args, "merge_method"))
+  use merge_method <- result.try(
+    validate_optional(method_arg, fn(method) {
+      model.merge_method_from_string(method)
+      |> result.map_error(InvalidArgument)
+    }),
+  )
+  use monoid_station <- result.try(opt_trimmed_string_bounded(
+    args,
+    "monoid_station",
+    monoid_override_max_length,
+  ))
+  use monoid_runtime <- result.try(opt_trimmed_string_bounded(
+    args,
+    "monoid_runtime",
+    monoid_override_max_length,
+  ))
+  use monoid_model <- result.try(opt_trimmed_string_bounded(
+    args,
+    "monoid_model",
+    monoid_override_max_length,
+  ))
+  use monoid_preset <- result.try(opt_trimmed_string_bounded(
+    args,
+    "monoid_preset",
+    monoid_override_max_length,
+  ))
+
+  let patch =
+    worker.LoopPatch(
+      name:,
+      instructions:,
+      base_branch:,
+      metrics:,
+      max_cycles:,
+      cadence_ms:,
+      merge_policy:,
+      merge_method:,
+      monoid_station:,
+      monoid_runtime:,
+      monoid_model:,
+      monoid_preset:,
+    )
+  use w <- result.try(
+    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
+  )
+  use saved <- result.try(
+    worker.update_loop(w, patch) |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("loop", model.loop_to_json(saved))]),
+  ))
+}
+
+fn validate_optional(
+  value: Option(a),
+  validate: fn(a) -> Result(b, Failure),
+) -> Result(Option(b), Failure) {
+  case value {
+    Some(value) -> validate(value) |> result.map(Some)
+    None -> Ok(None)
+  }
+}
+
+fn opt_nonempty_string(
+  args: Dict(String, Dynamic),
+  key: String,
+) -> Result(Option(String), Failure) {
+  use raw <- result.try(opt_raw_string(args, key))
+  case option.map(raw, string.trim) {
+    Some("") -> Error(InvalidArgument("field must not be empty: " <> key))
+    other -> Ok(other)
+  }
+}
+
+fn opt_trimmed_string_bounded(
+  args: Dict(String, Dynamic),
+  key: String,
+  max_length: Int,
+) -> Result(Option(String), Failure) {
+  use raw <- result.try(opt_raw_string(args, key))
+  validate_optional(raw, fn(value) {
+    use _ <- result.try(check_string_length(value, key, max_length))
+    Ok(string.trim(value))
+  })
+}
+
+fn validate_max_cycles(max_cycles: Int) -> Result(Int, Failure) {
+  case max_cycles > 0 && max_cycles <= max_cycles_limit {
+    True -> Ok(max_cycles)
+    False ->
+      Error(InvalidArgument(
+        "max_cycles must be between 1 and " <> int.to_string(max_cycles_limit),
+      ))
+  }
 }
 
 fn run_loop_pause(

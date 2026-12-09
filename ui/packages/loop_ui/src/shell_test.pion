@@ -671,3 +671,45 @@ test "create loop recommends workspace metrics and passes desktop and mobile App
     t.dispose()
   }
 }
+
+test "loop settings mutations use PATCH with an encoded loop id and a partial body" {
+  let body = "{\"merge_method\":\"merge\"}"
+  let (method, path, payload, _) = api_request_parts(ApiCmd::UpdateLoop("loop/one", body))
+  debug_assert(method == "PATCH", "updates must use PATCH")
+  debug_assert(path == "/api/v1/loops/loop%2Fone", "updates must address the existing loop")
+  debug_assert(payload == body, "updates must use the supplied partial body")
+}
+
+test "merge Properties controls update the selected loop on desktop and mobile in both themes" {
+  let sizes : Array[(Double, Double)] = [(1280.0, 820.0), (390.0, 844.0)]
+  for size in sizes {
+    for dark in [false, true] {
+      let (t, app) = tester(size.0, size.1)
+      app.dark.set(dark)
+      app.show_detail.set(true)
+      t.frames(16)
+      if size.0 < 820.0 {
+        t.wheel(180.0, 530.0, 1800.0)
+        t.frames(16)
+      }
+      lg::assert_apple_ui(t, label="merge_properties_before")
+      let transport = Transport::new()
+      t.click(view::Role::Button, label="Rebase")
+      app.drain_ready(transport)
+      t.frames(8)
+      t.click(view::Role::Button, label="Manual")
+      app.drain_ready(transport)
+      t.frames(8)
+      lg::assert_apple_ui(t, label="merge_properties_after")
+      match app.current_detail_untracked() {
+        Some(detail) => {
+          debug_assert(detail.loop_item.id == "loop_demo_conversion", "selection must remain on the edited loop")
+          debug_assert(detail.loop_item.merge_policy == "manual", "Manual should update only the merge policy")
+          debug_assert(detail.loop_item.merge_method == "rebase", "Rebase should update only the merge method")
+        }
+        None => debug_assert(false, "loop detail must stay loaded after either update")
+      }
+      t.dispose()
+    }
+  }
+}
