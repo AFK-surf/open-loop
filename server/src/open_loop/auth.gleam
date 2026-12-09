@@ -229,18 +229,24 @@ pub fn mint_gh_install_state_cookie(
   state: String,
   workspace_id: String,
   user_id: String,
+  pending_installation_id: Option(Int),
   now_sec: Int,
 ) -> String {
   let exp_sec = now_sec + oauth_state_ttl_seconds
-  let payload =
-    json.to_string(
-      json.object([
-        #("state", json.string(state)),
-        #("workspace_id", json.string(workspace_id)),
-        #("user_id", json.string(user_id)),
-        #("exp", json.int(exp_sec)),
-      ]),
-    )
+  let base_fields = [
+    #("state", json.string(state)),
+    #("workspace_id", json.string(workspace_id)),
+    #("user_id", json.string(user_id)),
+    #("exp", json.int(exp_sec)),
+  ]
+  let fields = case pending_installation_id {
+    Some(inst_id) if inst_id > 0 -> [
+      #("installation_id", json.int(inst_id)),
+      ..base_fields
+    ]
+    _ -> base_fields
+  }
+  let payload = json.to_string(json.object(fields))
   sign_value(cfg.session_key, "gh-install-state-v1", payload)
 }
 
@@ -250,7 +256,7 @@ pub fn verify_gh_install_state_cookie(
   given_state: String,
   expected_user_id: String,
   now_sec: Int,
-) -> Result(String, Nil) {
+) -> Result(#(String, Option(Int)), Nil) {
   case verify_value(cfg.session_key, "gh-install-state-v1", cookie_val) {
     Error(_) -> Error(Nil)
     Ok(payload) -> {
@@ -259,11 +265,22 @@ pub fn verify_gh_install_state_cookie(
         use workspace_id <- decode.field("workspace_id", decode.string)
         use user_id <- decode.field("user_id", decode.string)
         use exp_sec <- decode.field("exp", decode.int)
-        decode.success(#(expected_state, workspace_id, user_id, exp_sec))
+        use pending_inst <- decode.optional_field(
+          "installation_id",
+          None,
+          decode.optional(decode.int),
+        )
+        decode.success(#(
+          expected_state,
+          workspace_id,
+          user_id,
+          exp_sec,
+          pending_inst,
+        ))
       }
       case json.parse(payload, dec) {
         Error(_) -> Error(Nil)
-        Ok(#(expected_state, workspace_id, user_id, exp_sec)) ->
+        Ok(#(expected_state, workspace_id, user_id, exp_sec, pending_inst)) ->
           case
             exp_sec > now_sec
             && workspace_id != ""
@@ -272,7 +289,13 @@ pub fn verify_gh_install_state_cookie(
               expected_state:utf8,
             >>)
           {
-            True -> Ok(workspace_id)
+            True -> {
+              let valid_pending = case pending_inst {
+                Some(id) if id > 0 -> Some(id)
+                _ -> None
+              }
+              Ok(#(workspace_id, valid_pending))
+            }
             False -> Error(Nil)
           }
       }
