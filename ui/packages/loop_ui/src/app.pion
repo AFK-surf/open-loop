@@ -40,6 +40,7 @@ pub enum ApiEvent {
   AuthLoaded(loop_core::AuthStatus)
   SignedIn(String)
   SignedOut
+  AuthStatusFailed(String)
   AuthFailed(String)
   AuthExpired
   LoopsLoaded(Array[loop_core::LoopItem])
@@ -237,7 +238,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                           PendingKind::ExpectAuthStatus =>
                           match loop_core::decode_auth_status(body) {
                             Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
-                            Err(msg) => (req.emit)(ApiEvent::AuthFailed("Auth check failed: \{msg}"))
+                            Err(msg) => (req.emit)(ApiEvent::AuthStatusFailed("Auth check failed: \{msg}"))
                           }
                           PendingKind::ExpectSignIn => {
                             let user = match json::parse(body) {
@@ -270,7 +271,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                         let msg = loop_core::decode_error_message(body, status)
                         match req.kind {
                           PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
-                          PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthFailed(msg))
+                          PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
                           PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
                           PendingKind::ExpectMutation(_, _) =>
                           if status == 401 {
@@ -324,9 +325,8 @@ pub struct App {
   pub show_detail : signals::Signal[Bool]
   pub stage_tab : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
-  pub token_open : signals::Signal[Bool]
-  pub has_token : signals::Signal[Bool]
   pub auth_checked : signals::Signal[Bool]
+  pub auth_failed : signals::Signal[Bool]
   pub auth_required : signals::Signal[Bool]
   pub authenticated : signals::Signal[Bool]
   pub auth_user : signals::Signal[String]
@@ -380,9 +380,8 @@ pub fn App::new(
     show_detail: signals::signal(false),
     stage_tab: signals::signal(0),
     create_open: signals::signal(false),
-    token_open: signals::signal(false),
-    has_token: signals::signal(false),
     auth_checked: signals::signal(!live_mode),
+    auth_failed: signals::signal(false),
     auth_required: signals::signal(false),
     authenticated: signals::signal(!live_mode),
     auth_user: signals::signal(""),
@@ -465,7 +464,7 @@ pub fn App::current_detail_untracked(self : App) -> Option[loop_core::LoopDetail
 }
 
 pub fn App::needs_signin(self : App) -> Bool {
-  self.auth_checked.get() && self.auth_required.get() && !self.authenticated.get()
+  self.auth_checked.get() && (self.auth_failed.get() || (self.auth_required.get() && !self.authenticated.get()))
 }
 
 pub fn App::start(self : App) -> Unit {
@@ -480,7 +479,6 @@ pub fn App::start(self : App) -> Unit {
     if init_err != "" {
       self.auth_error.set(init_err)
     }
-    self.has_token.set(hostapi::app_said("open_loop.has_token") == "1")
     self.worker.send(ApiCmd::FetchAuthStatus)
   }
 }
@@ -571,25 +569,6 @@ pub fn App::open_create(self : App) -> Unit {
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
-}
-
-pub fn App::open_token(self : App) -> Unit {
-  self.token_open.set(true)
-}
-
-pub fn App::close_token(self : App) -> Unit {
-  self.token_open.set(false)
-}
-
-pub fn App::save_token(self : App) -> Unit {
-  let tok = self.field_token.text().trim()
-  if self.live_mode {
-    hostapi::app_tell("open_loop.set_token", tok)
-  }
-  self.has_token.set(tok != "")
-  self.field_token.set("")
-  self.token_open.set(false)
-  self.refresh()
 }
 
 pub fn App::open_pr_url(self : App, url : String) -> Unit {
@@ -696,6 +675,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
   match ev {
     ApiEvent::AuthLoaded(st) => {
       self.auth_checked.set(true)
+      self.auth_failed.set(false)
       self.auth_required.set(st.auth_required)
       self.authenticated.set(st.authenticated)
       self.auth_user.set(st.user)
@@ -712,6 +692,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
     }
     ApiEvent::SignedIn(user) => {
       self.auth_checked.set(true)
+      self.auth_failed.set(false)
       self.authenticated.set(true)
       self.auth_user.set(user)
       self.auth_error.set("")
@@ -725,17 +706,23 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
     }
     ApiEvent::SignedOut => {
       self.auth_busy.set(false)
+      self.auth_failed.set(false)
       self.authenticated.set(false)
       self.auth_user.set("")
       self.auth_error.set("")
       self.error_banner.set("")
       self.create_open.set(false)
-      self.token_open.set(false)
       self.loops_data.v = []
       self.loops_rev.set(self.loops_rev.untracked() + 1)
       self.selected_id.set("")
       self.detail_data.v = None
       self.detail_rev.set(self.detail_rev.untracked() + 1)
+    }
+    ApiEvent::AuthStatusFailed(msg) => {
+      self.auth_checked.set(true)
+      self.auth_failed.set(true)
+      self.auth_busy.set(false)
+      self.auth_error.set(msg)
     }
     ApiEvent::AuthFailed(msg) => {
       self.auth_checked.set(true)
@@ -744,13 +731,13 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
     }
     ApiEvent::AuthExpired => {
       self.auth_checked.set(true)
+      self.auth_failed.set(false)
       self.auth_required.set(true)
       self.authenticated.set(false)
       self.auth_busy.set(false)
       self.in_flight.set(0)
       self.error_banner.set("")
       self.create_open.set(false)
-      self.token_open.set(false)
       if self.auth_error.untracked() == "" {
         self.auth_error.set("Your session has expired. Please sign in again.")
       }

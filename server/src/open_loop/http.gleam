@@ -1,10 +1,9 @@
 //// HTTP server with clean middleware:
-////   1. Optional constant-time Bearer token auth (when OPEN_LOOP_TOKEN is set)
-////   2. Same-origin Origin check + JSON Content-Type guard on non-empty bodies
-////   3. Strict /api/v1/* dispatch through ops.gleam
+////   1. Optional Bearer token / HttpOnly HMAC session cookie auth (token + GitHub OAuth)
+////   2. Same-origin Origin + Sec-Fetch-Site check + JSON Content-Type guard on non-empty bodies
+////   3. Strict /api/v1/* dispatch through ops.gleam (plus /api/v1/auth/* and /api/v1/events)
 
 import gleam/bytes_tree
-import gleam/crypto
 import gleam/dict
 import gleam/dynamic
 import gleam/dynamic/decode
@@ -43,7 +42,7 @@ pub fn serve(
           mist_json_error(
             resp.status,
             "unauthorized",
-            "missing or invalid bearer token",
+            "authentication required",
           )
         Ok(_), Ok(_) -> events.stream(req, ctx.hub, 15_000)
       }
@@ -367,7 +366,8 @@ fn handle_auth_github(req: wisp.Request, ctx: Context) -> wisp.Response {
           |> response.set_header("cache-control", "no-store")
         Ok(target_url) -> {
           let secure = auth.is_https_request(req, ctx.auth)
-          let signed_state = auth.sign_value(ctx.auth.session_key, state)
+          let signed_state =
+            auth.mint_oauth_state_cookie(ctx.auth, state, auth.now_ms() / 1000)
           let state_cookie =
             auth.set_cookie_header(
               auth.oauth_state_cookie_name,
@@ -419,46 +419,45 @@ fn handle_auth_github_callback(
         Some(code), Some(given_state), Some(signed_cookie)
           if code != "" && given_state != ""
         ->
-          case auth.verify_value(ctx.auth.session_key, signed_cookie) {
-            Ok(expected_state) ->
-              case
-                crypto.secure_compare(<<given_state:utf8>>, <<
-                  expected_state:utf8,
-                >>)
-              {
-                False -> fail_redirect("invalid_state")
-                True -> {
-                  let redirect_uri =
-                    auth.public_origin(req, ctx.auth)
-                    <> "/api/v1/auth/github/callback"
-                  case auth.exchange_github_code(ctx.auth, code, redirect_uri) {
-                    Error(err_code) -> fail_redirect(err_code)
-                    Ok(login) -> {
-                      let session_val =
-                        auth.mint_session_cookie(
-                          ctx.auth,
-                          login,
-                          "github",
-                          auth.now_ms() / 1000,
-                        )
-                      let session_cookie =
-                        auth.set_cookie_header(
-                          auth.session_cookie_name,
-                          session_val,
-                          "/",
-                          auth.session_ttl_seconds,
-                          secure,
-                        )
-                      wisp.response(302)
-                      |> response.set_header("location", "/")
-                      |> response.set_header("cache-control", "no-store")
-                      |> response.prepend_header("set-cookie", clear_state)
-                      |> response.prepend_header("set-cookie", session_cookie)
-                    }
-                  }
+          case
+            auth.verify_oauth_state_cookie(
+              ctx.auth,
+              signed_cookie,
+              given_state,
+              auth.now_ms() / 1000,
+            )
+          {
+            False -> fail_redirect("invalid_state")
+            True -> {
+              let redirect_uri =
+                auth.public_origin(req, ctx.auth)
+                <> "/api/v1/auth/github/callback"
+              case auth.exchange_github_code(ctx.auth, code, redirect_uri) {
+                Error(err_code) -> fail_redirect(err_code)
+                Ok(login) -> {
+                  let session_val =
+                    auth.mint_session_cookie(
+                      ctx.auth,
+                      login,
+                      "github",
+                      auth.now_ms() / 1000,
+                    )
+                  let session_cookie =
+                    auth.set_cookie_header(
+                      auth.session_cookie_name,
+                      session_val,
+                      "/",
+                      auth.session_ttl_seconds,
+                      secure,
+                    )
+                  wisp.response(302)
+                  |> response.set_header("location", "/")
+                  |> response.set_header("cache-control", "no-store")
+                  |> response.prepend_header("set-cookie", clear_state)
+                  |> response.prepend_header("set-cookie", session_cookie)
                 }
               }
-            Error(_) -> fail_redirect("invalid_state")
+            }
           }
         _, _, _ -> fail_redirect("invalid_state")
       }

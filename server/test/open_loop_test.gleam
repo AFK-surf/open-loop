@@ -1545,12 +1545,27 @@ pub fn auth_session_cookie_and_github_oauth_test() {
       github_client_id: Some("gh_client_123"),
       github_client_secret: Some("gh_secret_456"),
       github_allowed_users: ["alice"],
+      github_allow_any: False,
       public_url: Some("https://loop.example.com"),
       session_key: auth.derive_session_key(None, Some("gh_secret_456"), None),
       github_oauth_base: mock_base,
       github_api_base: mock_base,
     )
   let ctx = ops.Context(..base_ctx, auth: gh_cfg)
+
+  // 0. Fail-closed: empty GitHub allowlist disables GitHub sign-in unless github_allow_any=True
+  let closed_gh_cfg =
+    auth.AuthConfig(..gh_cfg, github_allowed_users: [], github_allow_any: False)
+  assert !auth.has_github(closed_gh_cfg)
+  assert !auth.is_github_user_allowed(closed_gh_cfg, "alice")
+  assert http.handle_wisp(
+      simulate.request(ghttp.Get, "/api/v1/auth/github"),
+      ops.Context(..base_ctx, auth: closed_gh_cfg),
+    ).status
+    == 404
+  let open_gh_cfg = auth.AuthConfig(..closed_gh_cfg, github_allow_any: True)
+  assert auth.has_github(open_gh_cfg)
+  assert auth.is_github_user_allowed(open_gh_cfg, "anyone")
 
   // 1. Unauthenticated /api/v1/auth/status reports providers without 401
   let st_resp =
@@ -1617,6 +1632,20 @@ pub fn auth_session_cookie_and_github_oauth_test() {
     |> request.set_header("cookie", cookie_pair)
     |> request.set_header("authorization", "Bearer wrong")
   assert http.handle_wisp(bad_bearer, ctx).status == 401
+
+  // Rotating OPEN_LOOP_TOKEN immediately revokes existing token cookies even if session_key is unchanged
+  let rotated_ctx =
+    ops.Context(
+      ..ctx,
+      auth: auth.AuthConfig(..gh_cfg, token: Some("rotated-token")),
+    )
+  assert http.handle_wisp(loops_with_cookie, rotated_ctx).status == 401
+
+  // OAuth state verification enforces server-side expiry and purpose separation
+  let expired_state = auth.mint_oauth_state_cookie(gh_cfg, "abc", 1000)
+  assert !auth.verify_oauth_state_cookie(gh_cfg, expired_state, "abc", 2000)
+  let raw_session_val = string.drop_start(cookie_pair, 18)
+  assert !auth.verify_oauth_state_cookie(gh_cfg, raw_session_val, "abc", 1000)
 
   // 5. Logout clears session cookie
   let out_resp =

@@ -74,12 +74,30 @@ fn start_server() -> Nil {
       |> list.map(fn(s) { string.lowercase(string.trim(s)) })
       |> list.filter(fn(s) { s != "" })
   }
+  let github_allow_any = case opt_env("OPEN_LOOP_GITHUB_ALLOW_ANY") {
+    Some("true") | Some("1") | Some("TRUE") -> True
+    _ -> False
+  }
+  case
+    option.is_some(github_client_id)
+    && option.is_some(github_client_secret)
+    && github_allowed_users == []
+    && !github_allow_any
+  {
+    True ->
+      logging.log(
+        logging.Warning,
+        "GitHub OAuth credentials are set without OPEN_LOOP_GITHUB_ALLOWED_USERS (or OPEN_LOOP_GITHUB_ALLOW_ANY=true); GitHub sign-in is disabled (fail-closed)",
+      )
+    False -> Nil
+  }
   let auth_cfg =
     auth.AuthConfig(
       token: auth_token,
       github_client_id:,
       github_client_secret:,
       github_allowed_users:,
+      github_allow_any:,
       public_url: opt_env("OPEN_LOOP_PUBLIC_URL"),
       session_key: auth.derive_session_key(
         opt_env("OPEN_LOOP_SESSION_SECRET"),
@@ -97,7 +115,7 @@ fn start_server() -> Nil {
       fail(
         "refusing to bind non-loopback address "
         <> bind
-        <> " without OPEN_LOOP_TOKEN or GitHub OAuth",
+        <> " without OPEN_LOOP_TOKEN or GitHub OAuth (with OPEN_LOOP_GITHUB_ALLOWED_USERS or OPEN_LOOP_GITHUB_ALLOW_ANY=true)",
       )
     False -> Nil
   }

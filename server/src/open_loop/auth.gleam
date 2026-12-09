@@ -33,6 +33,7 @@ pub type AuthConfig {
     github_client_id: Option(String),
     github_client_secret: Option(String),
     github_allowed_users: List(String),
+    github_allow_any: Bool,
     public_url: Option(String),
     session_key: BitArray,
     github_oauth_base: String,
@@ -50,6 +51,7 @@ pub fn token_only(token: Option(String)) -> AuthConfig {
     github_client_id: None,
     github_client_secret: None,
     github_allowed_users: [],
+    github_allow_any: False,
     public_url: None,
     session_key: derive_session_key(None, None, token),
     github_oauth_base: "https://github.com",
@@ -78,6 +80,7 @@ pub fn derive_session_key(
 pub fn has_github(cfg: AuthConfig) -> Bool {
   option.is_some(cfg.github_client_id)
   && option.is_some(cfg.github_client_secret)
+  && { cfg.github_allowed_users != [] || cfg.github_allow_any }
 }
 
 pub fn has_token(cfg: AuthConfig) -> Bool {
@@ -105,7 +108,7 @@ pub fn is_github_user_allowed(cfg: AuthConfig, login: String) -> Bool {
     "" -> False
     _ ->
       case cfg.github_allowed_users {
-        [] -> True
+        [] -> cfg.github_allow_any
         allowed -> list.any(allowed, fn(u) { u == clean })
       }
   }
@@ -118,19 +121,31 @@ pub fn verify_token_secret(cfg: AuthConfig, given: String) -> Bool {
   }
 }
 
-pub fn sign_value(key: BitArray, payload: String) -> String {
+fn token_fingerprint(token: String) -> String {
+  crypto.hmac(<<"open-loop-token-fp-v1":utf8>>, crypto.Sha256, <<token:utf8>>)
+  |> bit_array.base64_url_encode(False)
+  |> string.slice(0, 22)
+}
+
+pub fn sign_value(key: BitArray, purpose: String, payload: String) -> String {
   let encoded = bit_array.base64_url_encode(<<payload:utf8>>, False)
+  let signing_input = purpose <> ":" <> encoded
   let mac =
-    crypto.hmac(<<encoded:utf8>>, crypto.Sha256, key)
+    crypto.hmac(<<signing_input:utf8>>, crypto.Sha256, key)
     |> bit_array.base64_url_encode(False)
   encoded <> "." <> mac
 }
 
-pub fn verify_value(key: BitArray, raw: String) -> Result(String, Nil) {
+pub fn verify_value(
+  key: BitArray,
+  purpose: String,
+  raw: String,
+) -> Result(String, Nil) {
   case string.split(raw, ".") {
     [encoded, given_mac] -> {
+      let signing_input = purpose <> ":" <> encoded
       let expected_mac =
-        crypto.hmac(<<encoded:utf8>>, crypto.Sha256, key)
+        crypto.hmac(<<signing_input:utf8>>, crypto.Sha256, key)
         |> bit_array.base64_url_encode(False)
       case crypto.secure_compare(<<given_mac:utf8>>, <<expected_mac:utf8>>) {
         False -> Error(Nil)
@@ -145,6 +160,48 @@ pub fn verify_value(key: BitArray, raw: String) -> Result(String, Nil) {
   }
 }
 
+pub fn mint_oauth_state_cookie(
+  cfg: AuthConfig,
+  state: String,
+  now_sec: Int,
+) -> String {
+  let exp_sec = now_sec + oauth_state_ttl_seconds
+  let payload =
+    json.to_string(
+      json.object([
+        #("state", json.string(state)),
+        #("exp", json.int(exp_sec)),
+      ]),
+    )
+  sign_value(cfg.session_key, "oauth-state-v1", payload)
+}
+
+pub fn verify_oauth_state_cookie(
+  cfg: AuthConfig,
+  cookie_val: String,
+  given_state: String,
+  now_sec: Int,
+) -> Bool {
+  case verify_value(cfg.session_key, "oauth-state-v1", cookie_val) {
+    Error(_) -> False
+    Ok(payload) -> {
+      let dec = {
+        use expected_state <- decode.field("state", decode.string)
+        use exp_sec <- decode.field("exp", decode.int)
+        decode.success(#(expected_state, exp_sec))
+      }
+      case json.parse(payload, dec) {
+        Error(_) -> False
+        Ok(#(expected_state, exp_sec)) ->
+          exp_sec > now_sec
+          && crypto.secure_compare(<<given_state:utf8>>, <<
+            expected_state:utf8,
+          >>)
+      }
+    }
+  }
+}
+
 pub fn mint_session_cookie(
   cfg: AuthConfig,
   subject: String,
@@ -152,15 +209,17 @@ pub fn mint_session_cookie(
   now_sec: Int,
 ) -> String {
   let exp_sec = now_sec + session_ttl_seconds
-  let payload =
-    json.to_string(
-      json.object([
-        #("sub", json.string(subject)),
-        #("method", json.string(method)),
-        #("exp", json.int(exp_sec)),
-      ]),
-    )
-  sign_value(cfg.session_key, payload)
+  let base_fields = [
+    #("sub", json.string(subject)),
+    #("method", json.string(method)),
+    #("exp", json.int(exp_sec)),
+  ]
+  let fields = case method, cfg.token {
+    "token", Some(tok) ->
+      list.append(base_fields, [#("tfp", json.string(token_fingerprint(tok)))])
+    _, _ -> base_fields
+  }
+  sign_value(cfg.session_key, "session-v1", json.to_string(json.object(fields)))
 }
 
 pub fn verify_session_cookie_value(
@@ -168,26 +227,39 @@ pub fn verify_session_cookie_value(
   cookie_val: String,
   now_sec: Int,
 ) -> Option(SessionUser) {
-  case verify_value(cfg.session_key, cookie_val) {
+  case verify_value(cfg.session_key, "session-v1", cookie_val) {
     Error(_) -> None
     Ok(payload) -> {
       let dec = {
         use subject <- decode.field("sub", decode.string)
         use method <- decode.field("method", decode.string)
         use exp_sec <- decode.field("exp", decode.int)
-        decode.success(SessionUser(subject:, method:, exp_sec:))
+        use tfp <- decode.optional_field(
+          "tfp",
+          None,
+          decode.optional(decode.string),
+        )
+        decode.success(#(SessionUser(subject:, method:, exp_sec:), tfp))
       }
       case json.parse(payload, dec) {
         Error(_) -> None
-        Ok(user) ->
+        Ok(#(user, tfp)) ->
           case user.exp_sec > now_sec {
             False -> None
             True ->
               case user.method {
                 "token" ->
-                  case has_token(cfg) {
-                    True -> Some(user)
-                    False -> None
+                  case cfg.token, tfp {
+                    Some(tok), Some(given_fp) ->
+                      case
+                        crypto.secure_compare(<<given_fp:utf8>>, <<
+                          token_fingerprint(tok):utf8,
+                        >>)
+                      {
+                        True -> Some(user)
+                        False -> None
+                      }
+                    _, _ -> None
                   }
                 "github" ->
                   case
@@ -342,7 +414,6 @@ pub fn build_github_authorize_url(
         uri.query_to_string([
           #("client_id", client_id),
           #("redirect_uri", redirect_uri),
-          #("scope", "read:user"),
           #("state", state),
         ])
       Ok(base <> "/login/oauth/authorize?" <> qs)

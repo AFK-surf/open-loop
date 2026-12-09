@@ -72,7 +72,6 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   })
 
   build_create_dialog(root, app)
-  build_token_dialog(root, app)
 }
 
 // ── Shared Action Predicates ──
@@ -131,6 +130,7 @@ fn build_signin_gate(parent : view::View, app : App, mobile : Bool) -> Unit {
       let _ = col.box(fn(center_wrap : view::View) -> Unit {
         let _ = center_wrap.fill().by_room(fn(rv : view::View, room : view::Room) -> Unit {
           let _ = rv.fill().center().padding(view::Live::Is((s16, s16, s16, g32)))
+          <ui::Spacer in={rv} />
           let _ = rv.box(fn(card : view::View) -> Unit {
             let _ = card
             .width(view::Live::By(fn() {
@@ -271,6 +271,7 @@ fn build_signin_gate(parent : view::View, app : App, mobile : Bool) -> Unit {
               )
             })
           })
+          <ui::Spacer in={rv} />
         })
       })
     }}
@@ -1686,33 +1687,6 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
               let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             }}
           />
-        }}
-      />
-    }}
-  />
-}
-
-fn build_token_dialog(root : view::View, app : App) -> Unit {
-  <lg::Sheet
-    in={root}
-    open_by=>{app.token_open.get()}
-    on_close=>{app.close_token()}
-    title="API bearer token"
-    subtitle="Sent as Authorization: Bearer when OPEN_LOOP_TOKEN is enabled"
-    footer={fn(ft : view::View) -> Unit {
-      <ui::Row in={ft} gap={s8} align={.Middle} rigid>
-        <ui::Spacer />
-        <DsButton app={app} label=>{"Cancel"} size={.Sm} tone={.Secondary} on_press=>{app.close_token()} />
-        <DsButton app={app} label=>{"Save Token"} size={.Sm} tone={.Primary} on_press=>{app.save_token()} />
-      </ui::Row>
-    }}
-    children={fn(body : view::View) -> Unit {
-      <ui::Col
-        in={body}
-        pad={s16}
-        gap={s12}
-        children={fn(d : view::View) -> Unit {
-          let _ = DsField(d, app, app.field_token, placeholder="Paste OPEN_LOOP_TOKEN (empty to clear)", label="Bearer token", secret=true)
         }}
       />
     }}
