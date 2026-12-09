@@ -77,7 +77,21 @@ test "decode_loop_detail, sparkline_bars, and decode_error_message work end-to-e
     == "missing bearer token",
     "extracts structured JSON error message",
   )
-  debug_assert(decode_error_message("not-json", 502) == "HTTP 502", "falls back to status code")
+  debug_assert(decode_error_message("not-json", 502) == "Request failed. Please try again.", "falls back to friendly error copy")
+  debug_assert(decode_error_message("not-json", 0) == "Unable to reach server. Retrying…", "falls back to friendly offline copy")
+  let mixed = "{\"loops\":[{\"id\":\"loop_ok\",\"stage\":\"observing\",\"wait\":{\"code\":\"station_offline\",\"since_ms\":123,\"detail\":\"No online station\"}},{\"id\":\"loop_future\",\"stage\":\"future_stage\"}]}"
+  match decode_loops_response(mixed) {
+    Ok(items) => {
+      debug_assert(items.length() == 1 && items[0].id == "loop_ok", "mixed list skips unknown stage without failing valid loops")
+      debug_assert(items[0].wait_code == "station_offline" && items[0].wait_detail == "No online station", "wait state decodes cleanly")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(
+    decode_advance_status("{\"action\":\"awaiting_pr_checks\",\"loop\":{\"wait\":{\"code\":\"awaiting_pr_checks\",\"detail\":\"Waiting for GitHub checks to finish on this pull request.\"}}}")
+    == "Waiting for GitHub checks to finish on this pull request.",
+    "decode_advance_status surfaces real wait detail",
+  )
 }
 
 test "decode_auth_status parses GitHub and token providers cleanly" {

@@ -107,6 +107,7 @@ enum PendingKind {
   ExpectSignOut
   ExpectLoops
   ExpectDetail
+  ExpectAdvance
   ExpectMutation(String, Bool)
 }
 
@@ -256,17 +257,17 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
       ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", true))
     }
     ApiCmd::AdvanceLoop(loop_id) =>
-    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/advance", "{}", PendingKind::ExpectMutation("Loop advanced", false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/advance", "{}", PendingKind::ExpectAdvance)
     ApiCmd::PauseLoop(loop_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/pause", "{}", PendingKind::ExpectMutation("Loop paused", false))
     ApiCmd::ResumeLoop(loop_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/resume", "{}", PendingKind::ExpectMutation("Loop resumed", false))
     ApiCmd::SelectSuggestion(loop_id, sid) =>
-    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/suggestions/\{url_encode_segment(sid)}/select", "{}", PendingKind::ExpectMutation("Sent plan prompt to Monoid chat", false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/suggestions/\{url_encode_segment(sid)}/select", "{}", PendingKind::ExpectMutation("Requested implementation plan", false))
     ApiCmd::ApproveSolution(loop_id, sol_id) =>
-    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/solutions/\{url_encode_segment(sol_id)}/approve", "{}", PendingKind::ExpectMutation("Build dispatched to Monoid chat", false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/solutions/\{url_encode_segment(sol_id)}/approve", "{}", PendingKind::ExpectMutation("Implementation started", false))
     ApiCmd::MergePr(loop_id, run_id) =>
-    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/runs/\{url_encode_segment(run_id)}/merged", "{}", PendingKind::ExpectMutation("PR merged; reflecting", false))
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/runs/\{url_encode_segment(run_id)}/merged", "{}", PendingKind::ExpectMutation("Pull request merged", false))
   }
   self.pending.set(id, PendingReq::{ kind: kind, emit: emit })
   let payload = if body == "" {
@@ -318,7 +319,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                             PendingKind::ExpectAuthStatus =>
                             match loop_core::decode_auth_status(body) {
                               Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
-                              Err(msg) => (req.emit)(ApiEvent::AuthStatusFailed("Auth check failed: \{msg}"))
+                              Err(_) => (req.emit)(ApiEvent::AuthStatusFailed("Unable to verify sign-in status. Please retry."))
                             }
                             PendingKind::ExpectMonoidStatus =>
                             match loop_core::decode_monoid_status(body) {
@@ -380,7 +381,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                                 self.applied_loops_id.v = req_id
                                 (req.emit)(ApiEvent::LoopsLoaded(loops))
                               }
-                              Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                              Err(_) => (req.emit)(ApiEvent::RequestFailed("Unable to read server response. Please refresh.", false))
                             }
                             PendingKind::ExpectDetail =>
                             match loop_core::decode_loop_detail(body) {
@@ -388,7 +389,11 @@ pub fn Transport::poll(self : Transport) -> Bool {
                                 self.applied_detail_id.v = req_id
                                 (req.emit)(ApiEvent::DetailLoaded(detail))
                               }
-                              Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                              Err(_) => (req.emit)(ApiEvent::RequestFailed("Unable to read server response. Please refresh.", false))
+                            }
+                            PendingKind::ExpectAdvance => {
+                              let status_msg = loop_core::decode_advance_status(body)
+                              (req.emit)(ApiEvent::CommandSucceeded(status_msg, false))
                             }
                             PendingKind::ExpectMutation(ok_msg, close_create) =>
                             (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))
@@ -408,7 +413,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                               (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
                             PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
-                            PendingKind::ExpectMutation(_, _) =>
+                            PendingKind::ExpectAdvance | PendingKind::ExpectMutation(_, _) =>
                             if status == 401 {
                               (req.emit)(ApiEvent::AuthExpired)
                             } else {
@@ -1212,11 +1217,11 @@ pub fn App::monoid_footer_label(self : App) -> String {
       "Monoid · \{station}"
     }
   } else if mode == "monoid_connector" {
-    "Monoid · Offline"
+    "Station offline"
   } else if mode == "monoid_mcp" {
-    "Monoid · MCP"
+    "Station connected"
   } else {
-    "Monoid · Local"
+    "Demo mode"
   }
 }
 
@@ -1477,7 +1482,13 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         if self.live_mode {
           hostapi::app_tell("open_loop.subscribe", "1")
         }
-        self.refresh()
+        self.silent_refresh()
+      } else {
+        let gh_err = self.pending_github_error.v
+        if gh_err != "" {
+          self.pending_github_error.v = ""
+          self.auth_error.set(gh_err)
+        }
       }
     }
     ApiEvent::MonoidLoaded(st) => {

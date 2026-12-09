@@ -55,6 +55,9 @@ pub struct LoopItem {
   pub merge_policy : String
   pub monoid_chat : Option[String]
   pub monoid_chat_url : Option[String]
+  pub wait_code : String
+  pub wait_detail : String
+  pub wait_since_ms : Int64
   pub updated_at_ms : Int64
 }
 
@@ -246,12 +249,74 @@ pub fn verdict_label(v : MetricVerdict) -> String {
 pub fn run_status_label(status : String) -> String {
   match status {
     "pr_opened" => "PR Opened"
-    "dry_run_ready" => "Dry Run"
+    "dry_run_ready" => "Demo Ready"
     "merged" => "Merged"
     "running" => "Running"
     "failed" => "Failed"
     "cancelled" => "Cancelled"
-    _ => status
+    "interrupted" => "Interrupted"
+    "closed" => "Closed"
+    _ => "Pending"
+  }
+}
+
+pub fn wait_heading(code : String) -> String {
+  match code {
+    "github_not_connected" => "GitHub not connected"
+    "github_unconfigured" => "Manual GitHub merge required"
+    "awaiting_pr_checks" => "Waiting for GitHub checks"
+    "awaiting_human_review" => "Awaiting manual review"
+    "awaiting_agent" => "Waiting for workspace agent"
+    "awaiting_post_merge_signal" => "Waiting for post-merge data"
+    "pr_checks_failed" => "GitHub checks failed"
+    "pr_draft" => "Pull request is a draft"
+    "pr_head_moved" => "New commits awaiting verification"
+    "pr_no_checks" => "No automated checks found"
+    "pr_merge_conflict" => "Pull request has merge conflicts"
+    "station_offline" => "Workspace station offline"
+    "chat_missing" => "Workspace session unavailable"
+    "external_error" => "Retrying external service"
+    _ => "Waiting to continue"
+  }
+}
+
+pub fn decode_advance_status(raw : String) -> String {
+  match json::parse(raw) {
+    Err(_) => "Updated"
+    Ok(doc) => {
+      let action = str_or(doc, "action", "")
+      let mut wait_detail = ""
+      match doc.get("loop") {
+        Some(lv) =>
+        match lv.get("wait") {
+          Some(wv) => wait_detail = str_or(wv, "detail", "")
+          None => ()
+        }
+        None => ()
+      }
+      if wait_detail != "" {
+        wait_detail
+      } else {
+        match action {
+          "already_converged" => "Goal already reached"
+          "budget_exhausted" => "Cycle limit reached"
+          "pr_auto_merged" => "Pull request merged"
+          "pr_merge_detected" => "Detected merged pull request"
+          "pr_closed_without_merge" => "Pull request closed; restarting cycle"
+          "solution_approved" => "Approved plan and started build"
+          "awaiting_pr_checks" => "Waiting for GitHub checks to pass"
+          "awaiting_github_app_install" => "Connect GitHub in Workspace Settings to merge"
+          "awaiting_github_integration" => "Merge pull request on GitHub to continue"
+          "awaiting_human_review" => "Awaiting manual merge review"
+          "awaiting_monoid_suggestion" => "Waiting for workspace agent suggestion"
+          "awaiting_monoid_solution" => "Waiting for workspace agent plan"
+          "awaiting_monoid_pr" => "Waiting for workspace agent pull request"
+          "awaiting_post_merge_signal" => "Waiting for post-merge measurements"
+          "awaiting_monoid_reflection" => "Waiting for post-merge reflection"
+          _ => "Checked loop status"
+        }
+      }
+    }
   }
 }
 
@@ -324,7 +389,7 @@ pub fn monoid_chat_label(chat : Option[String]) -> String {
     if c == "" {
       "Pending"
     } else if c.starts_with("monoid://local/") {
-      "Local chat"
+      "Demo session"
     } else if c.starts_with("monoid://connector/") {
       "Connected station"
     } else if c.length() > 26 {
@@ -619,6 +684,9 @@ pub fn showcase_loops() -> Array[LoopItem] {
       merge_policy: "auto",
       monoid_chat: Some("monoid://connector/ws_demo/office-mac/open-loop-loop_demo_checkout"),
       monoid_chat_url: Some("https://app.still.fail/o/ws_demo/st_demo/comma%3ATASK%3A1796730000.000001"),
+      wait_code: "",
+      wait_detail: "",
+      wait_since_ms: 0L,
       updated_at_ms: 1796730000000L,
     },
     {
@@ -653,6 +721,9 @@ pub fn showcase_loops() -> Array[LoopItem] {
       merge_policy: "auto",
       monoid_chat: Some("https://monoid.example.com/c/security"),
       monoid_chat_url: Some("https://monoid.example.com/c/security"),
+      wait_code: "",
+      wait_detail: "",
+      wait_since_ms: 0L,
       updated_at_ms: 1796729400000L,
     },
     {
@@ -687,6 +758,9 @@ pub fn showcase_loops() -> Array[LoopItem] {
       merge_policy: "manual",
       monoid_chat: Some("https://monoid.example.com/c/search"),
       monoid_chat_url: Some("https://monoid.example.com/c/search"),
+      wait_code: "",
+      wait_detail: "",
+      wait_since_ms: 0L,
       updated_at_ms: 1796728800000L,
     },
   ]
@@ -1014,6 +1088,17 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
       role: "goal",
     })
   }
+  let mut wait_code = ""
+  let mut wait_detail = ""
+  let mut wait_since_ms = 0L
+  match item.get("wait") {
+    Some(wv) => {
+      wait_code = str_or(wv, "code", "")
+      wait_detail = str_or(wv, "detail", "")
+      wait_since_ms = i64_or(wv, "since_ms", 0L)
+    }
+    None => ()
+  }
   Ok({
     id: str_or(item, "id", ""),
     name: str_or(item, "name", "Untitled Loop"),
@@ -1036,6 +1121,9 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     merge_policy: str_or(item, "merge_policy", "auto"),
     monoid_chat: opt_str(item, "monoid_chat"),
     monoid_chat_url: opt_str(item, "monoid_chat_url"),
+    wait_code: wait_code,
+    wait_detail: wait_detail,
+    wait_since_ms: wait_since_ms,
     updated_at_ms: i64_or(item, "updated_at_ms", 0L),
   })
 }
@@ -1047,13 +1135,18 @@ pub fn decode_loops_response(raw : String) -> Result[Array[LoopItem], String] {
     match doc.get_array("loops") {
       Some(items) => {
         let out : Array[LoopItem] = []
+        let mut first_err = ""
         for item in items {
           match decode_loop_item(item) {
             Ok(parsed) => out.push(parsed)
-            Err(e) => return Err(e)
+            Err(e) => if first_err == "" { first_err = e }
           }
         }
-        Ok(out)
+        if items.length() > 0 && out.length() == 0 && first_err != "" {
+          Err(first_err)
+        } else {
+          Ok(out)
+        }
       }
       None => Err("missing loops array")
     }
@@ -1463,9 +1556,14 @@ pub fn decode_error_message(raw : String, status : Int) -> String {
   match json::parse(raw) {
     Ok(doc) =>
     match doc.get_str("message") {
-      Some(msg) => if msg == "" { "HTTP \{status}" } else { msg }
-      None => "HTTP \{status}"
+      Some(msg) =>
+      if msg == "" {
+        if status == 0 { "Unable to reach server. Retrying…" } else { "Request failed. Please try again." }
+      } else {
+        msg
+      }
+      None => if status == 0 { "Unable to reach server. Retrying…" } else { "Request failed. Please try again." }
     }
-    Err(_) => if status == 0 { "Network unreachable" } else { "HTTP \{status}" }
+    Err(_) => if status == 0 { "Unable to reach server. Retrying…" } else { "Request failed. Please try again." }
   }
 }

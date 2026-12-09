@@ -22,13 +22,13 @@ import gleam/string
 import logging
 import open_loop/events.{type Hub, Event}
 import open_loop/model.{
-  type BuildRun, type Loop, type Reflection, type Signal, type Solution,
-  type Suggestion, AutoMerge, AwaitingPrReview, BuildFailed, BuildRun, Building,
-  ContinueNextCycle, Converged, Exhausted, GoalConverged, Loop, ManualReview,
-  MaxCyclesReached, Observing, PauseRequested, Paused, Planning,
-  PrClosedWithoutMerge, PrMerged as LoopPrMerged, PrOpened, Reflecting,
-  Reflection, ResumeRequested, Signal, SignalsReady, Solution, SolutionApproved,
-  Suggesting, Suggestion, SuggestionSelected,
+  type BuildRun, type Loop, type LoopWait, type Reflection, type Signal,
+  type Solution, type Suggestion, AutoMerge, AwaitingPrReview, BuildFailed,
+  BuildRun, Building, ContinueNextCycle, Converged, Exhausted, GoalConverged,
+  Loop, LoopWait, ManualReview, MaxCyclesReached, Observing, PauseRequested,
+  Paused, Planning, PrClosedWithoutMerge, PrMerged as LoopPrMerged, PrOpened,
+  Reflecting, Reflection, ResumeRequested, Signal, SignalsReady, Solution,
+  SolutionApproved, Suggesting, Suggestion, SuggestionSelected,
 }
 import open_loop/monoid.{type MonoidClient}
 import open_loop/store.{type Store}
@@ -519,16 +519,20 @@ fn on_prompt_finished(
         last_prompt_key: Some(key),
       )
     Error(err) -> {
-      logging.log(
-        logging.Warning,
-        "Monoid prompt failed for "
-          <> state.loop_id
-          <> " ("
-          <> key
-          <> "): "
-          <> err
-          <> "; will retry on next tick",
-      )
+      let now = now_ms()
+      case load_loop(state) {
+        Ok(loop) -> {
+          let _ =
+            persist_wait_if_changed(
+              state,
+              loop,
+              Some(wait_for_internal(err, now)),
+              now,
+            )
+          Nil
+        }
+        Error(_) -> Nil
+      }
       State(..state, prompt_in_flight: cleared_inflight, last_prompt_key: None)
     }
   }
@@ -572,14 +576,8 @@ fn on_tick(state: State, epoch: Int) -> State {
           next_state
         }
         Error(WorkerNotFound(_)) -> next_state
-        Error(err) -> {
-          logging.log(
-            logging.Warning,
-            "autonomous tick error for "
-              <> next_state.loop_id
-              <> ": "
-              <> string.inspect(err),
-          )
+        Error(_) -> {
+          // Wait state & state-change warning are persisted centrally in do_advance.
           rearm(next_state)
           next_state
         }
@@ -1122,39 +1120,266 @@ fn do_advance(
     Error(e) -> #(state, Error(e))
     Ok(loop) -> {
       let state = maybe_backfill_chat_url(state, loop)
-      case loop.stage {
-        Observing -> step_observe_prompt(state, loop, force_prompt)
-        Suggesting -> step_suggest_prompt(state, loop, force_prompt)
-        Planning -> step_approve_top_solution(state, loop)
-        Building -> step_building_check(state, loop, force_prompt)
-        AwaitingPrReview -> step_poll_pr(state, loop)
-        Reflecting -> step_reflect_prompt(state, loop, force_prompt)
-        Converged -> #(
-          state,
-          Ok(AdvanceOutcome(
-            loop:,
-            action: "already_converged",
-            suggestion: None,
-            solution: None,
-            run: None,
-            reflection: None,
-          )),
-        )
-        Exhausted -> #(
-          state,
-          Ok(AdvanceOutcome(
-            loop:,
-            action: "budget_exhausted",
-            suggestion: None,
-            solution: None,
-            run: None,
-            reflection: None,
-          )),
-        )
-        Paused -> #(
-          state,
-          Error(WorkerConflict("loop is paused; resume before advancing")),
-        )
+      let #(next_state, res) = do_advance_stage(state, loop, force_prompt)
+      let now = now_ms()
+      case res {
+        Ok(outcome) -> {
+          let wait_opt = wait_for_action(outcome.action, now)
+          let synced =
+            persist_wait_if_changed(next_state, outcome.loop, wait_opt, now)
+          #(next_state, Ok(AdvanceOutcome(..outcome, loop: synced)))
+        }
+        Error(WorkerConflict(msg)) as err -> {
+          let _ = case loop.stage {
+            Paused -> loop
+            _ ->
+              persist_wait_if_changed(
+                next_state,
+                loop,
+                Some(wait_for_conflict(msg, now)),
+                now,
+              )
+          }
+          #(next_state, err)
+        }
+        Error(WorkerInternal(msg)) as err -> {
+          let _ =
+            persist_wait_if_changed(
+              next_state,
+              loop,
+              Some(wait_for_internal(msg, now)),
+              now,
+            )
+          #(next_state, err)
+        }
+        Error(_) as err -> #(next_state, err)
+      }
+    }
+  }
+}
+
+fn do_advance_stage(
+  state: State,
+  loop: Loop,
+  force_prompt: Bool,
+) -> #(State, Result(AdvanceOutcome, WorkerError)) {
+  case loop.stage {
+    Observing -> step_observe_prompt(state, loop, force_prompt)
+    Suggesting -> step_suggest_prompt(state, loop, force_prompt)
+    Planning -> step_approve_top_solution(state, loop)
+    Building -> step_building_check(state, loop, force_prompt)
+    AwaitingPrReview -> step_poll_pr(state, loop)
+    Reflecting -> step_reflect_prompt(state, loop, force_prompt)
+    Converged -> #(
+      state,
+      Ok(AdvanceOutcome(
+        loop:,
+        action: "already_converged",
+        suggestion: None,
+        solution: None,
+        run: None,
+        reflection: None,
+      )),
+    )
+    Exhausted -> #(
+      state,
+      Ok(AdvanceOutcome(
+        loop:,
+        action: "budget_exhausted",
+        suggestion: None,
+        solution: None,
+        run: None,
+        reflection: None,
+      )),
+    )
+    Paused -> #(
+      state,
+      Error(WorkerConflict("loop is paused; resume before advancing")),
+    )
+  }
+}
+
+fn wait_for_action(action: String, now: Int) -> Option(LoopWait) {
+  case action {
+    "awaiting_github_app_install" ->
+      Some(LoopWait(
+        code: "github_not_connected",
+        since_ms: now,
+        detail: "Connect GitHub in Workspace Settings to verify checks and merge this pull request.",
+      ))
+    "awaiting_github_integration" ->
+      Some(LoopWait(
+        code: "github_unconfigured",
+        since_ms: now,
+        detail: "Automatic GitHub merging is not enabled on this server. Merge the pull request on GitHub to continue.",
+      ))
+    "awaiting_pr_checks" ->
+      Some(LoopWait(
+        code: "awaiting_pr_checks",
+        since_ms: now,
+        detail: "Waiting for GitHub checks to finish on this pull request.",
+      ))
+    "awaiting_human_review" ->
+      Some(LoopWait(
+        code: "awaiting_human_review",
+        since_ms: now,
+        detail: "Manual review is enabled. Review and merge the pull request when ready.",
+      ))
+    "awaiting_monoid_suggestion" ->
+      Some(LoopWait(
+        code: "awaiting_agent",
+        since_ms: now,
+        detail: "Waiting for the workspace agent to analyze signals and submit a suggestion.",
+      ))
+    "awaiting_monoid_solution" ->
+      Some(LoopWait(
+        code: "awaiting_agent",
+        since_ms: now,
+        detail: "Waiting for the workspace agent to submit an implementation plan.",
+      ))
+    "awaiting_monoid_pr" ->
+      Some(LoopWait(
+        code: "awaiting_agent",
+        since_ms: now,
+        detail: "Waiting for the workspace agent to open a pull request.",
+      ))
+    "awaiting_post_merge_signal" ->
+      Some(LoopWait(
+        code: "awaiting_post_merge_signal",
+        since_ms: now,
+        detail: "Waiting for post-merge measurements before starting the next cycle.",
+      ))
+    "awaiting_monoid_reflection" ->
+      Some(LoopWait(
+        code: "awaiting_agent",
+        since_ms: now,
+        detail: "Waiting for the workspace agent to record post-merge reflection.",
+      ))
+    _ -> None
+  }
+}
+
+fn wait_for_conflict(msg: String, now: Int) -> LoopWait {
+  let lower = string.lowercase(msg)
+  case
+    string.contains(lower, "checks failed"),
+    string.contains(lower, "draft"),
+    string.contains(lower, "head sha"),
+    string.contains(lower, "no checks"),
+    string.contains(lower, "not mergeable")
+    || string.contains(lower, "conflict")
+  {
+    True, _, _, _, _ ->
+      LoopWait(
+        code: "pr_checks_failed",
+        since_ms: now,
+        detail: "One or more GitHub checks failed on this pull request.",
+      )
+    _, True, _, _, _ ->
+      LoopWait(
+        code: "pr_draft",
+        since_ms: now,
+        detail: "Pull request is still marked as draft.",
+      )
+    _, _, True, _, _ ->
+      LoopWait(
+        code: "pr_head_moved",
+        since_ms: now,
+        detail: "Pull request received new commits and is waiting for re-verification.",
+      )
+    _, _, _, True, _ ->
+      LoopWait(
+        code: "pr_no_checks",
+        since_ms: now,
+        detail: "This repository has no automated checks configured; merge on GitHub or enable manual review.",
+      )
+    _, _, _, _, True ->
+      LoopWait(
+        code: "pr_merge_conflict",
+        since_ms: now,
+        detail: "Pull request has a merge conflict and cannot be merged automatically.",
+      )
+    _, _, _, _, _ ->
+      LoopWait(
+        code: "blocked",
+        since_ms: now,
+        detail: "Loop is waiting for an issue to be resolved before continuing.",
+      )
+  }
+}
+
+fn wait_for_internal(msg: String, now: Int) -> LoopWait {
+  let lower = string.lowercase(msg)
+  case
+    string.contains(lower, "no monoid station connected"),
+    string.contains(lower, "no longer active on station"),
+    string.contains(lower, "github is not connected")
+    || string.contains(lower, "installation is no longer active")
+  {
+    True, _, _ ->
+      LoopWait(
+        code: "station_offline",
+        since_ms: now,
+        detail: "No online station is connected to this workspace. Connect a station in Workspace Settings.",
+      )
+    _, True, _ ->
+      LoopWait(
+        code: "chat_missing",
+        since_ms: now,
+        detail: "The linked workspace session is no longer active on the station.",
+      )
+    _, _, True ->
+      LoopWait(
+        code: "github_not_connected",
+        since_ms: now,
+        detail: "GitHub authorization for this workspace is missing or inactive. Reconnect in Workspace Settings.",
+      )
+    _, _, _ ->
+      LoopWait(
+        code: "external_error",
+        since_ms: now,
+        detail: "Temporary issue reaching an external service; retrying automatically.",
+      )
+  }
+}
+
+fn wait_equal(a: Option(LoopWait), b: Option(LoopWait)) -> Bool {
+  case a, b {
+    None, None -> True
+    Some(x), Some(y) -> x.code == y.code && x.detail == y.detail
+    _, _ -> False
+  }
+}
+
+fn persist_wait_if_changed(
+  state: State,
+  loop: Loop,
+  next_wait: Option(LoopWait),
+  now: Int,
+) -> Loop {
+  case wait_equal(loop.wait, next_wait) {
+    True -> loop
+    False -> {
+      case next_wait {
+        Some(w) ->
+          logging.log(
+            logging.Warning,
+            "loop "
+              <> loop.id
+              <> " wait state -> "
+              <> w.code
+              <> ": "
+              <> w.detail,
+          )
+        None -> Nil
+      }
+      let updated = Loop(..loop, wait: next_wait, updated_at_ms: now)
+      case save_loop(state, updated) {
+        Ok(saved) -> {
+          publish_loop(state, "loop.updated", saved, now)
+          saved
+        }
+        Error(_) -> loop
       }
     }
   }

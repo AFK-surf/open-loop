@@ -1,8 +1,11 @@
 //// Serialized OTP-actor atomic file-backed durable store (zero external database required).
+//// Includes startup schema migration (v1 -> v2), quarantine of unrecoverable records,
+//// single-file IO fault isolation, non-crashing timeouts, and live readiness probing.
 
 import gleam/bit_array
 import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Subject}
+import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -13,11 +16,20 @@ import gleam/string
 import logging
 import open_loop/model.{
   type BuildRun, type Loop, type Reflection, type Signal, type Solution,
-  type Suggestion,
+  type Suggestion, Loop,
 }
 
 pub opaque type Store {
   Store(subject: Subject(Message))
+}
+
+pub type StoreHealth {
+  StoreHealth(
+    writable: Bool,
+    skipped_records: Int,
+    migrated_records: Int,
+    quarantined_files: List(String),
+  )
 }
 
 pub type StoreError {
@@ -31,6 +43,15 @@ pub type StoreError {
 type ReadError {
   ReadNotFound
   ReadIoError(String)
+}
+
+type StoreState {
+  StoreState(
+    data_dir: String,
+    skipped_records: Int,
+    migrated_records: Int,
+    quarantined_files: List(String),
+  )
 }
 
 pub opaque type Message {
@@ -62,6 +83,7 @@ pub opaque type Message {
     loop_id: String,
     reply: Subject(Result(List(Reflection), StoreError)),
   )
+  CheckHealth(reply: Subject(StoreHealth))
 }
 
 pub fn prepare_dirs(data_dir: String) -> Result(Nil, StoreError) {
@@ -72,8 +94,141 @@ pub fn prepare_dirs(data_dir: String) -> Result(Nil, StoreError) {
     data_dir <> "/solutions",
     data_dir <> "/runs",
     data_dir <> "/reflections",
+    data_dir <> "/quarantine/loops",
   ]
-  list.try_each(dirs, fn(d) { ensure_dir(d) |> result.map_error(IoError) })
+  use _ <- result.try(
+    list.try_each(dirs, fn(d) { ensure_dir(d) |> result.map_error(IoError) }),
+  )
+  list.each(dirs, cleanup_tmp_files)
+  Ok(Nil)
+}
+
+fn migrate_loops_on_boot(data_dir: String) -> StoreState {
+  let loops_dir = data_dir <> "/loops"
+  let quarantine_dir = data_dir <> "/quarantine/loops"
+  case list_json_files(loops_dir) {
+    Error(reason) -> {
+      logging.log(
+        logging.Warning,
+        "store startup scan failed for " <> loops_dir <> ": " <> reason,
+      )
+      StoreState(
+        data_dir:,
+        skipped_records: 1,
+        migrated_records: 0,
+        quarantined_files: [],
+      )
+    }
+    Ok(files) -> {
+      let #(migrated, quarantined) =
+        list.fold(files, #(0, []), fn(acc, file) {
+          let #(mig_count, q_files) = acc
+          let path = loops_dir <> "/" <> file
+          case read_text(path) {
+            Error(NotFound) -> acc
+            Error(_) -> {
+              let dst = quarantine_dir <> "/" <> file
+              let _ = rename_file(path, dst)
+              logging.log(
+                logging.Warning,
+                "quarantined unreadable store file " <> path <> " -> " <> dst,
+              )
+              #(mig_count, [file, ..q_files])
+            }
+            Ok(raw) ->
+              case json.parse(raw, model.loop_decoder()) {
+                Ok(loop)
+                  if loop.schema_version >= model.current_schema_version
+                -> acc
+                Ok(loop) -> {
+                  let upgraded =
+                    Loop(..loop, schema_version: model.current_schema_version)
+                  let payload = json.to_string(model.loop_to_json(upgraded))
+                  case write_atomic(path, <<payload:utf8>>) {
+                    Ok(_) -> {
+                      logging.log(
+                        logging.Info,
+                        "migrated loop "
+                          <> loop.id
+                          <> " to schema v"
+                          <> int.to_string(model.current_schema_version),
+                      )
+                      #(mig_count + 1, q_files)
+                    }
+                    Error(reason) -> {
+                      logging.log(
+                        logging.Warning,
+                        "failed to write migrated loop "
+                          <> path
+                          <> ": "
+                          <> reason,
+                      )
+                      acc
+                    }
+                  }
+                }
+                Error(_) ->
+                  case json.parse(raw, model.legacy_loop_decoder("ws_local")) {
+                    Ok(legacy) -> {
+                      let upgraded =
+                        Loop(
+                          ..legacy,
+                          schema_version: model.current_schema_version,
+                        )
+                      let payload = json.to_string(model.loop_to_json(upgraded))
+                      case write_atomic(path, <<payload:utf8>>) {
+                        Ok(_) -> {
+                          logging.log(
+                            logging.Info,
+                            "migrated legacy loop "
+                              <> legacy.id
+                              <> " into workspace "
+                              <> legacy.workspace_id
+                              <> " (schema v"
+                              <> int.to_string(model.current_schema_version)
+                              <> ")",
+                          )
+                          #(mig_count + 1, q_files)
+                        }
+                        Error(reason) -> {
+                          logging.log(
+                            logging.Warning,
+                            "failed to persist legacy loop migration "
+                              <> path
+                              <> ": "
+                              <> reason,
+                          )
+                          #(mig_count, [file, ..q_files])
+                        }
+                      }
+                    }
+                    Error(e) -> {
+                      let dst = quarantine_dir <> "/" <> file
+                      let _ = rename_file(path, dst)
+                      logging.log(
+                        logging.Warning,
+                        "quarantined corrupt store file "
+                          <> path
+                          <> " -> "
+                          <> dst
+                          <> ": "
+                          <> string.inspect(e),
+                      )
+                      #(mig_count, [file, ..q_files])
+                    }
+                  }
+              }
+          }
+        })
+      let q_sorted = list.reverse(quarantined)
+      StoreState(
+        data_dir:,
+        skipped_records: list.length(q_sorted),
+        migrated_records: migrated,
+        quarantined_files: q_sorted,
+      )
+    }
+  }
 }
 
 pub fn from_name(name: process.Name(Message)) -> Store {
@@ -85,12 +240,13 @@ fn start_with_name(
   name: Option(process.Name(Message)),
 ) -> Result(actor.Started(Store), actor.StartError) {
   let builder =
-    actor.new_with_initialiser(1000, fn(self) {
+    actor.new_with_initialiser(5000, fn(self) {
       let handle = case name {
         Some(n) -> from_name(n)
         None -> Store(subject: self)
       }
-      actor.initialised(data_dir)
+      let init_state = migrate_loops_on_boot(data_dir)
+      actor.initialised(init_state)
       |> actor.returning(handle)
       |> Ok
     })
@@ -143,104 +299,152 @@ fn check_id(id: String) -> Result(String, StoreError) {
   }
 }
 
+fn store_call(
+  store: Store,
+  build: fn(Subject(Result(a, StoreError))) -> Message,
+) -> Result(a, StoreError) {
+  let reply = process.new_subject()
+  process.send(store.subject, build(reply))
+  case process.receive(reply, 10_000) {
+    Ok(res) -> res
+    Error(_) -> Error(IoError("storage request timed out"))
+  }
+}
+
+pub fn health(store: Store) -> StoreHealth {
+  let reply = process.new_subject()
+  process.send(store.subject, CheckHealth(reply:))
+  case process.receive(reply, 5000) {
+    Ok(h) -> h
+    Error(_) ->
+      StoreHealth(
+        writable: False,
+        skipped_records: 0,
+        migrated_records: 0,
+        quarantined_files: [],
+      )
+  }
+}
+
 pub fn put_loop(store: Store, loop: Loop) -> Result(Loop, StoreError) {
-  process.call(store.subject, 5000, PutLoop(loop:, reply: _))
+  store_call(store, PutLoop(loop:, reply: _))
 }
 
 pub fn get_loop(store: Store, id: String) -> Result(Loop, StoreError) {
-  process.call(store.subject, 5000, GetLoop(id:, reply: _))
+  store_call(store, GetLoop(id:, reply: _))
 }
 
 pub fn list_loops(store: Store) -> Result(List(Loop), StoreError) {
-  process.call(store.subject, 5000, ListLoops(reply: _))
+  store_call(store, ListLoops(reply: _))
 }
 
 pub fn put_signal(store: Store, signal: Signal) -> Result(Signal, StoreError) {
-  process.call(store.subject, 5000, PutSignal(signal:, reply: _))
+  store_call(store, PutSignal(signal:, reply: _))
 }
 
 pub fn list_signals(
   store: Store,
   loop_id: String,
 ) -> Result(List(Signal), StoreError) {
-  process.call(store.subject, 5000, ListSignals(loop_id:, reply: _))
+  store_call(store, ListSignals(loop_id:, reply: _))
 }
 
 pub fn put_suggestion(
   store: Store,
   suggestion: Suggestion,
 ) -> Result(Suggestion, StoreError) {
-  process.call(store.subject, 5000, PutSuggestion(suggestion:, reply: _))
+  store_call(store, PutSuggestion(suggestion:, reply: _))
 }
 
 pub fn list_suggestions(
   store: Store,
   loop_id: String,
 ) -> Result(List(Suggestion), StoreError) {
-  process.call(store.subject, 5000, ListSuggestions(loop_id:, reply: _))
+  store_call(store, ListSuggestions(loop_id:, reply: _))
 }
 
 pub fn put_solution(
   store: Store,
   solution: Solution,
 ) -> Result(Solution, StoreError) {
-  process.call(store.subject, 5000, PutSolution(solution:, reply: _))
+  store_call(store, PutSolution(solution:, reply: _))
 }
 
 pub fn list_solutions(
   store: Store,
   loop_id: String,
 ) -> Result(List(Solution), StoreError) {
-  process.call(store.subject, 5000, ListSolutions(loop_id:, reply: _))
+  store_call(store, ListSolutions(loop_id:, reply: _))
 }
 
 pub fn put_run(store: Store, run: BuildRun) -> Result(BuildRun, StoreError) {
-  process.call(store.subject, 5000, PutRun(run:, reply: _))
+  store_call(store, PutRun(run:, reply: _))
 }
 
 pub fn list_runs(
   store: Store,
   loop_id: String,
 ) -> Result(List(BuildRun), StoreError) {
-  process.call(store.subject, 5000, ListRuns(loop_id:, reply: _))
+  store_call(store, ListRuns(loop_id:, reply: _))
 }
 
 pub fn put_reflection(
   store: Store,
   reflection: Reflection,
 ) -> Result(Reflection, StoreError) {
-  process.call(store.subject, 5000, PutReflection(reflection:, reply: _))
+  store_call(store, PutReflection(reflection:, reply: _))
 }
 
 pub fn list_reflections(
   store: Store,
   loop_id: String,
 ) -> Result(List(Reflection), StoreError) {
-  process.call(store.subject, 5000, ListReflections(loop_id:, reply: _))
+  store_call(store, ListReflections(loop_id:, reply: _))
 }
 
-fn handle(data_dir: String, msg: Message) -> actor.Next(String, Message) {
+fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
+  let data_dir = state.data_dir
   case msg {
+    CheckHealth(reply) -> {
+      let probe = data_dir <> "/.health_probe"
+      let writable = case write_atomic(probe, <<"ok":utf8>>) {
+        Ok(_) -> {
+          let _ = delete_file(probe)
+          True
+        }
+        Error(_) -> False
+      }
+      process.send(
+        reply,
+        StoreHealth(
+          writable:,
+          skipped_records: state.skipped_records,
+          migrated_records: state.migrated_records,
+          quarantined_files: state.quarantined_files,
+        ),
+      )
+      actor.continue(state)
+    }
     PutLoop(loop, reply) -> {
       process.send(
         reply,
         write_entity(data_dir <> "/loops", loop.id, loop, model.loop_to_json),
       )
-      actor.continue(data_dir)
+      actor.continue(state)
     }
     GetLoop(id, reply) -> {
       process.send(
         reply,
         read_entity(data_dir <> "/loops", id, model.loop_decoder()),
       )
-      actor.continue(data_dir)
+      actor.continue(state)
     }
     ListLoops(reply) -> {
-      process.send(
-        reply,
-        list_entities(data_dir <> "/loops", model.loop_decoder()),
-      )
-      actor.continue(data_dir)
+      let #(res, skipped) =
+        list_entities(data_dir <> "/loops", model.loop_decoder())
+      process.send(reply, res)
+      let next_skipped = int.max(state.skipped_records, skipped)
+      actor.continue(StoreState(..state, skipped_records: next_skipped))
     }
     PutSignal(s, reply) -> {
       process.send(
@@ -253,14 +457,13 @@ fn handle(data_dir: String, msg: Message) -> actor.Next(String, Message) {
           model.signal_to_json,
         ),
       )
-      actor.continue(data_dir)
+      actor.continue(state)
     }
     ListSignals(loop_id, reply) -> {
-      process.send(
-        reply,
-        list_children(data_dir <> "/signals", loop_id, model.signal_decoder()),
-      )
-      actor.continue(data_dir)
+      let #(res, _) =
+        list_children(data_dir <> "/signals", loop_id, model.signal_decoder())
+      process.send(reply, res)
+      actor.continue(state)
     }
     PutSuggestion(s, reply) -> {
       process.send(
@@ -273,18 +476,17 @@ fn handle(data_dir: String, msg: Message) -> actor.Next(String, Message) {
           model.suggestion_to_json,
         ),
       )
-      actor.continue(data_dir)
+      actor.continue(state)
     }
     ListSuggestions(loop_id, reply) -> {
-      process.send(
-        reply,
+      let #(res, _) =
         list_children(
           data_dir <> "/suggestions",
           loop_id,
           model.suggestion_decoder(),
-        ),
-      )
-      actor.continue(data_dir)
+        )
+      process.send(reply, res)
+      actor.continue(state)
     }
     PutSolution(s, reply) -> {
       process.send(
@@ -297,18 +499,17 @@ fn handle(data_dir: String, msg: Message) -> actor.Next(String, Message) {
           model.solution_to_json,
         ),
       )
-      actor.continue(data_dir)
+      actor.continue(state)
     }
     ListSolutions(loop_id, reply) -> {
-      process.send(
-        reply,
+      let #(res, _) =
         list_children(
           data_dir <> "/solutions",
           loop_id,
           model.solution_decoder(),
-        ),
-      )
-      actor.continue(data_dir)
+        )
+      process.send(reply, res)
+      actor.continue(state)
     }
     PutRun(r, reply) -> {
       process.send(
@@ -321,14 +522,13 @@ fn handle(data_dir: String, msg: Message) -> actor.Next(String, Message) {
           model.build_run_to_json,
         ),
       )
-      actor.continue(data_dir)
+      actor.continue(state)
     }
     ListRuns(loop_id, reply) -> {
-      process.send(
-        reply,
-        list_children(data_dir <> "/runs", loop_id, model.build_run_decoder()),
-      )
-      actor.continue(data_dir)
+      let #(res, _) =
+        list_children(data_dir <> "/runs", loop_id, model.build_run_decoder())
+      process.send(reply, res)
+      actor.continue(state)
     }
     PutReflection(r, reply) -> {
       process.send(
@@ -341,18 +541,17 @@ fn handle(data_dir: String, msg: Message) -> actor.Next(String, Message) {
           model.reflection_to_json,
         ),
       )
-      actor.continue(data_dir)
+      actor.continue(state)
     }
     ListReflections(loop_id, reply) -> {
-      process.send(
-        reply,
+      let #(res, _) =
         list_children(
           data_dir <> "/reflections",
           loop_id,
           model.reflection_decoder(),
-        ),
-      )
-      actor.continue(data_dir)
+        )
+      process.send(reply, res)
+      actor.continue(state)
     }
   }
 }
@@ -397,48 +596,61 @@ fn read_entity(
 fn list_entities(
   dir: String,
   decoder: Decoder(a),
-) -> Result(List(a), StoreError) {
-  use files <- result.try(list_json_files(dir) |> result.map_error(IoError))
-  files
-  |> list.try_fold([], fn(acc, file) {
-    let path = dir <> "/" <> file
-    case read_text(path) {
-      Error(IoError(msg)) -> Error(IoError(msg))
-      Error(NotFound) -> Ok(acc)
-      Error(DecodeError(msg)) -> {
-        logging.log(
-          logging.Warning,
-          "skipping unreadable store file " <> path <> ": " <> msg,
-        )
-        Ok(acc)
-      }
-      Error(_) -> Ok(acc)
-      Ok(raw) ->
-        case json.parse(raw, decoder) {
-          Ok(item) -> Ok([item, ..acc])
-          Error(e) -> {
-            logging.log(
-              logging.Warning,
-              "skipping incompatible store file "
-                <> path
-                <> ": "
-                <> string.inspect(e),
-            )
-            Ok(acc)
+) -> #(Result(List(a), StoreError), Int) {
+  case list_json_files(dir) |> result.map_error(IoError) {
+    Error(e) -> #(Error(e), 0)
+    Ok(files) -> {
+      let #(items, skipped) =
+        list.fold(files, #([], 0), fn(acc, file) {
+          let #(ok_items, skip_count) = acc
+          let path = dir <> "/" <> file
+          case read_text(path) {
+            Error(NotFound) -> acc
+            Error(IoError(msg)) -> {
+              logging.log(
+                logging.Warning,
+                "skipping unreadable store file " <> path <> ": " <> msg,
+              )
+              #(ok_items, skip_count + 1)
+            }
+            Error(DecodeError(msg)) -> {
+              logging.log(
+                logging.Warning,
+                "skipping unreadable store file " <> path <> ": " <> msg,
+              )
+              #(ok_items, skip_count + 1)
+            }
+            Error(_) -> #(ok_items, skip_count + 1)
+            Ok(raw) ->
+              case json.parse(raw, decoder) {
+                Ok(item) -> #([item, ..ok_items], skip_count)
+                Error(e) -> {
+                  logging.log(
+                    logging.Warning,
+                    "skipping incompatible store file "
+                      <> path
+                      <> ": "
+                      <> string.inspect(e),
+                  )
+                  #(ok_items, skip_count + 1)
+                }
+              }
           }
-        }
+        })
+      #(Ok(list.reverse(items)), skipped)
     }
-  })
-  |> result.map(list.reverse)
+  }
 }
 
 fn list_children(
   root: String,
   loop_id: String,
   decoder: Decoder(a),
-) -> Result(List(a), StoreError) {
-  use safe_loop <- result.try(check_id(loop_id))
-  list_entities(root <> "/" <> safe_loop, decoder)
+) -> #(Result(List(a), StoreError), Int) {
+  case check_id(loop_id) {
+    Error(e) -> #(Error(e), 0)
+    Ok(safe_loop) -> list_entities(root <> "/" <> safe_loop, decoder)
+  }
 }
 
 fn read_text(path: String) -> Result(String, StoreError) {
@@ -462,3 +674,12 @@ fn write_atomic(path: String, content: BitArray) -> Result(Nil, String)
 
 @external(erlang, "open_loop_ffi", "list_json_files")
 fn list_json_files(dir: String) -> Result(List(String), String)
+
+@external(erlang, "open_loop_ffi", "delete_file")
+fn delete_file(path: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_ffi", "rename_file")
+fn rename_file(src: String, dst: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_ffi", "cleanup_tmp_files")
+fn cleanup_tmp_files(dir: String) -> Nil

@@ -6,6 +6,7 @@ import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/string
 import gleam/uri
 
@@ -77,6 +78,12 @@ pub type LoopMetric {
   )
 }
 
+pub const current_schema_version = 2
+
+pub type LoopWait {
+  LoopWait(code: String, since_ms: Int, detail: String)
+}
+
 pub type MonoidChatConfig {
   MonoidChatConfig(
     station: Option(String),
@@ -88,6 +95,7 @@ pub type MonoidChatConfig {
 
 pub type Loop {
   Loop(
+    schema_version: Int,
     id: String,
     workspace_id: String,
     name: String,
@@ -114,6 +122,7 @@ pub type Loop {
     monoid: MonoidChatConfig,
     monoid_chat: Option(String),
     monoid_chat_url: Option(String),
+    wait: Option(LoopWait),
     created_at_ms: Int,
     updated_at_ms: Int,
   )
@@ -852,6 +861,15 @@ pub fn transition(
   event: LoopEvent,
   now_ms: Int,
 ) -> Result(Loop, String) {
+  transition_raw(loop, event, now_ms)
+  |> result.map(fn(next) { Loop(..next, wait: None) })
+}
+
+fn transition_raw(
+  loop: Loop,
+  event: LoopEvent,
+  now_ms: Int,
+) -> Result(Loop, String) {
   case loop.stage, event {
     _, PauseRequested ->
       case loop.stage {
@@ -1127,8 +1145,24 @@ fn placeholder_metric() -> LoopMetric {
   )
 }
 
+pub fn loop_wait_to_json(w: LoopWait) -> Json {
+  json.object([
+    #("code", json.string(w.code)),
+    #("since_ms", json.int(w.since_ms)),
+    #("detail", json.string(w.detail)),
+  ])
+}
+
+pub fn loop_wait_decoder() -> Decoder(LoopWait) {
+  use code <- decode.field("code", decode.string)
+  use since_ms <- decode.optional_field("since_ms", 0, decode.int)
+  use detail <- decode.optional_field("detail", "", decode.string)
+  decode.success(LoopWait(code:, since_ms:, detail:))
+}
+
 pub fn loop_to_json(l: Loop) -> Json {
   json.object([
+    #("schema_version", json.int(current_schema_version)),
     #("id", json.string(l.id)),
     #("workspace_id", json.string(l.workspace_id)),
     #("name", json.string(l.name)),
@@ -1161,14 +1195,35 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("monoid", monoid_config_to_json(l.monoid)),
     #("monoid_chat", json.nullable(l.monoid_chat, json.string)),
     #("monoid_chat_url", json.nullable(l.monoid_chat_url, json.string)),
+    #("wait", json.nullable(l.wait, loop_wait_to_json)),
     #("created_at_ms", json.int(l.created_at_ms)),
     #("updated_at_ms", json.int(l.updated_at_ms)),
   ])
 }
 
 pub fn loop_decoder() -> Decoder(Loop) {
+  loop_decoder_with_default_workspace(None)
+}
+
+/// Migration-only decoder for startup schema upgrades (defaults missing `workspace_id`
+/// on pre-multi-tenant v1 records so legacy loops are migrated cleanly instead of dropped).
+pub fn legacy_loop_decoder(default_workspace_id: String) -> Decoder(Loop) {
+  loop_decoder_with_default_workspace(Some(default_workspace_id))
+}
+
+fn loop_decoder_with_default_workspace(
+  default_workspace: Option(String),
+) -> Decoder(Loop) {
+  use schema_version <- decode.optional_field("schema_version", 1, decode.int)
   use id <- decode.field("id", decode.string)
-  use workspace_id <- decode.field("workspace_id", decode.string)
+  use workspace_id <-
+    fn(next) {
+      case default_workspace {
+        None -> decode.field("workspace_id", decode.string, next)
+        Some(def_ws) ->
+          decode.optional_field("workspace_id", def_ws, decode.string, next)
+      }
+    }
   use name <- decode.field("name", decode.string)
   use repo <- decode.field("repo", decode.string)
   use base_branch <- decode.optional_field("base_branch", "main", decode.string)
@@ -1191,8 +1246,9 @@ pub fn loop_decoder() -> Decoder(Loop) {
   )
   use cycle <- decode.field("cycle", decode.int)
   use max_cycles <- decode.field("max_cycles", decode.int)
-  use active_pr_url <- decode.field(
+  use active_pr_url <- decode.optional_field(
     "active_pr_url",
+    None,
     decode.optional(decode.string),
   )
   use active_pr_number <- decode.optional_field(
@@ -1235,6 +1291,11 @@ pub fn loop_decoder() -> Decoder(Loop) {
     "monoid_chat_url",
     None,
     decode.optional(decode.string),
+  )
+  use wait <- decode.optional_field(
+    "wait",
+    None,
+    decode.optional(loop_wait_decoder()),
   )
   use created_at_ms <- decode.field("created_at_ms", decode.int)
   use updated_at_ms <- decode.field("updated_at_ms", decode.int)
@@ -1280,6 +1341,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
           sanitize_http_url(monoid_chat),
         )
       decode.success(Loop(
+        schema_version:,
         id:,
         workspace_id:,
         name:,
@@ -1306,6 +1368,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
         monoid:,
         monoid_chat:,
         monoid_chat_url:,
+        wait:,
         created_at_ms:,
         updated_at_ms:,
       ))
@@ -1319,6 +1382,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
 
 fn placeholder_loop() -> Loop {
   Loop(
+    schema_version: current_schema_version,
     id: "",
     workspace_id: "",
     name: "",
@@ -1345,6 +1409,7 @@ fn placeholder_loop() -> Loop {
     monoid: default_monoid_config(),
     monoid_chat: None,
     monoid_chat_url: None,
+    wait: None,
     created_at_ms: 0,
     updated_at_ms: 0,
   )

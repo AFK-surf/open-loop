@@ -19,6 +19,7 @@ pub fn run(version: String) -> Bool {
 
   let base =
     Loop(
+      schema_version: model.current_schema_version,
       id: "smoke_1",
       workspace_id: "ws_local",
       name: "Smoke Loop",
@@ -55,6 +56,7 @@ pub fn run(version: String) -> Bool {
       monoid: model.default_monoid_config(),
       monoid_chat: None,
       monoid_chat_url: None,
+      wait: None,
       created_at_ms: 1000,
       updated_at_ms: 1000,
     )

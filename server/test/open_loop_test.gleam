@@ -43,6 +43,7 @@ pub fn main() -> Nil {
 
 fn sample_loop() -> Loop {
   Loop(
+    schema_version: model.current_schema_version,
     id: "loop_test_1",
     workspace_id: workspace.local_workspace_id,
     name: "Checkout Conversion",
@@ -79,6 +80,7 @@ fn sample_loop() -> Loop {
     monoid: model.default_monoid_config(),
     monoid_chat: None,
     monoid_chat_url: None,
+    wait: None,
     created_at_ms: 1000,
     updated_at_ms: 1000,
   )
@@ -3540,4 +3542,96 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
   let assert Ok(req_cb_loc) = response.get_header(req_cb_resp, "location")
   assert req_cb_loc
     == "/w/" <> ws_a.id <> "/settings/github?github_notice=install_requested"
+}
+
+pub fn storage_migration_quarantine_readyz_and_persistent_wait_test() {
+  // 1. P0-2: Startup schema migration recovers legacy v1 loop missing workspace_id and quarantines corrupt JSON
+  let tmp_dir = "/tmp/open_loop_mig_test_" <> int.to_string(auth.now_ms())
+  let assert Ok(_) = store.prepare_dirs(tmp_dir)
+  let legacy_json =
+    "{\"id\":\"loop_legacy_v1\",\"name\":\"Legacy Loop\",\"repo\":\"acme/web\",\"template\":\"custom\",\"stage\":\"observing\",\"metric_name\":\"ms\",\"target_value\":50,\"baseline_value\":100,\"current_value\":100,\"cycle\":1,\"max_cycles\":5,\"active_pr_url\":null,\"created_at_ms\":1000,\"updated_at_ms\":1000}"
+  let assert Ok(_) =
+    write_atomic_erl(tmp_dir <> "/loops/loop_legacy_v1.json", legacy_json)
+  let assert Ok(_) =
+    write_atomic_erl(tmp_dir <> "/loops/loop_corrupt.json", "{not-valid-json")
+
+  let assert Ok(st) = store.open(tmp_dir)
+  let h = store.health(st)
+  assert h.writable == True
+  assert h.migrated_records == 1
+  assert h.skipped_records == 1
+  assert h.quarantined_files == ["loop_corrupt.json"]
+
+  let assert Ok(migrated) = store.get_loop(st, "loop_legacy_v1")
+  assert migrated.workspace_id == "ws_local"
+  assert migrated.schema_version == model.current_schema_version
+  let assert Ok(loops) = store.list_loops(st)
+  assert list.length(loops) == 1
+  let _ = remove_dir_erl(tmp_dir)
+
+  // 2. P1-8 + P2-13: /readyz returns 200 on healthy store with security headers, and /api/v1/health exposes storage summary
+  let #(ctx, _) =
+    start_test_ctx_custom(
+      None,
+      monoid.local_client(),
+      vcs.unconfigured_vcs_provider(),
+    )
+  let ready_resp = http_req(ctx, ghttp.Get, "/readyz", "", [])
+  assert ready_resp.status == 200
+  assert response.get_header(ready_resp, "x-content-type-options")
+    == Ok("nosniff")
+  assert response.get_header(ready_resp, "x-frame-options") == Ok("DENY")
+  assert string.contains(simulate.read_body(ready_resp), "\"ready\":true")
+
+  let health_resp = http_req(ctx, ghttp.Get, "/api/v1/health", "", [])
+  assert health_resp.status == 200
+  assert string.contains(
+    simulate.read_body(health_resp),
+    "\"skipped_records\":0",
+  )
+
+  // 3. P1-1: Persistent Loop.wait saved on advance and automatically cleared on forward transition
+  let create_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Wait Test\",\"repo\":\"acme/web\",\"metric_name\":\"ms\",\"baseline_value\":100,\"target_value\":50}",
+      json_headers(),
+    )
+  assert create_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(create_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let adv_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/advance",
+      "{}",
+      json_headers(),
+    )
+  assert adv_resp.status == 200
+  let get1 = http_req(ctx, ghttp.Get, "/api/v1/loops/" <> loop_id, "", [])
+  assert get1.status == 200
+  assert json.parse(
+      simulate.read_body(get1),
+      decode.at(["loop", "wait", "code"], decode.string),
+    )
+    == Ok("awaiting_agent")
+
+  // Transitioning forward via suggestion_create clears persisted wait automatically
+  let sug_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Optimize query\",\"rationale\":\"Slow scan\",\"expected_impact\":\"-50ms\",\"confidence_pct\":90}",
+      json_headers(),
+    )
+  assert sug_resp.status == 201
+  let assert Ok(after_loop) = store.get_loop(ctx.store, loop_id)
+  assert after_loop.wait == None
 }
