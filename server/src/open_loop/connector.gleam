@@ -34,10 +34,7 @@ const stale_timeout_ms = 45_000
 
 const rpc_timeout_ms = 25_000
 
-type ReadError {
-  ReadNotFound
-  ReadIoError(String)
-}
+type ReadError
 
 pub type StationInfo {
   StationInfo(
@@ -215,10 +212,11 @@ pub fn verify_connector_auth(
   case expected_token {
     None ->
       case auth_required {
-        True ->
-          Error(
-            "connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)",
-          )
+        True -> {
+          let msg =
+            "connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)"
+          Error(msg)
+        }
         False -> Ok(Nil)
       }
     Some(expected) ->
@@ -343,14 +341,7 @@ pub fn handle_ws(
         ),
       )
       #(
-        WsState(
-          conn_id:,
-          station_name:,
-          hub:,
-          events:,
-          self:,
-          last_rx_ms: now,
-        ),
+        WsState(conn_id:, station_name:, hub:, events:, self:, last_rx_ms: now),
         Some(selector),
       )
     },
@@ -392,12 +383,8 @@ pub fn handle_ws(
               mist.stop()
             }
             False -> {
-              let _ =
-                process.send_after(
-                  st.self,
-                  heartbeat_interval_ms,
-                  HeartbeatTick,
-                )
+              let delay = heartbeat_interval_ms
+              let _ = process.send_after(st.self, delay, HeartbeatTick)
               case mist.send_text_frame(conn, "{\"type\":\"heartbeat\"}") {
                 Ok(_) -> mist.continue(st)
                 Error(_) -> mist.stop()
@@ -530,12 +517,8 @@ fn handle_station_request(
               let text =
                 json.parse(raw, decode.at(["params", "text"], decode.string))
                 |> result.unwrap("")
-              let declared =
-                json.parse(
-                  raw,
-                  decode.at(["params", "declared"], decode.string),
-                )
-                |> option.from_result
+              let dec = decode.at(["params", "declared"], decode.string)
+              let declared = json.parse(raw, dec) |> option.from_result
               let loop_id = string.drop_start(task_id, 10)
               events.publish(
                 st.events,
@@ -551,11 +534,8 @@ fn handle_station_request(
                   at_ms: now_ms(),
                 ),
               )
-              send_rpc_response(
-                conn,
-                id,
-                json.object([#("seq", json.int(seq))]),
-              )
+              let resp_json = json.object([#("seq", json.int(seq))])
+              send_rpc_response(conn, id, resp_json)
             }
           }
       }
@@ -694,7 +674,6 @@ pub fn monoid_client(
           #("requester", json.string("open-loop")),
           #("title", json.string(monoid.chat_title(loop.name))),
         ]
-        |> append_opt_str("station", loop.monoid.station)
         |> append_opt_str("runtime", loop.monoid.runtime)
         |> append_opt_str("model", loop.monoid.model)
       let invite_fields = [
@@ -768,7 +747,8 @@ fn check_put_accepted(task_id: String, raw: String) -> Result(Nil, String) {
     json.parse(raw, decode.at(["result", "unknown"], decode.bool))
     |> result.unwrap(False)
   case is_gone || is_unknown {
-    True -> Error("Monoid task " <> task_id <> " is no longer active on station")
+    True ->
+      Error("Monoid task " <> task_id <> " is no longer active on station")
     False -> Ok(Nil)
   }
 }
@@ -917,7 +897,7 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
       }
     SyncTaskSeqs(conn_id, pairs) -> {
       let filtered =
-        list.filter(pairs, fn(pair) { string.starts_with(pair.0, "open-loop-") })
+        list.filter(pairs, fn(p) { string.starts_with(p.0, "open-loop-") })
       let next_seqs =
         list.fold(filtered, state.task_seqs, fn(acc, pair) {
           let #(task_id, seq) = pair

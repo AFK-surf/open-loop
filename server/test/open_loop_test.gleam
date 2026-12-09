@@ -1777,9 +1777,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   // 0. Fail-closed: OAuth-only deployment with no connector_token rejects /v1/connect
   let oauth_only_req = simulate.request(ghttp.Get, "/v1/connect?name=attacker")
   assert connector.verify_connector_auth(oauth_only_req, None, True)
-    == Error(
-      "connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)",
-    )
+    == Error("connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)")
 
   let port = free_port()
   let assert Ok(_) =
@@ -1945,7 +1943,10 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   let turn2_sub = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
-      process.send(turn2_sub, restarted_client.send_turn(chat_ref, "after restart"))
+      process.send(
+        turn2_sub,
+        restarted_client.send_turn(chat_ref, "after restart"),
+      )
     })
   let assert Ok(put_after_restart) = ws_recv_text_erl(sock2, 3000)
   assert string.contains(put_after_restart, "\"seq\":8")

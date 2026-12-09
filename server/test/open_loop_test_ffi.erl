@@ -77,7 +77,7 @@ ws_recv_text(Sock, TimeoutMs) ->
 
 ws_close(Sock) ->
     erase({ws_buf, Sock}),
-    catch gen_tcp:close(Sock),
+    try gen_tcp:close(Sock) catch _:_ -> ok end,
     nil.
 
 recv_http_headers(Sock, Acc, TimeoutMs) ->
