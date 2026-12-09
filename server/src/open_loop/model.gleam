@@ -55,6 +55,28 @@ pub type MetricVerdict {
   Regressed
 }
 
+pub type MetricRole {
+  Goal
+  Guardrail
+}
+
+pub type MetricDirection {
+  LowerIsBetter
+  HigherIsBetter
+}
+
+pub type LoopMetric {
+  LoopMetric(
+    name: String,
+    unit: String,
+    baseline_value: Int,
+    target_value: Int,
+    current_value: Int,
+    direction: MetricDirection,
+    role: MetricRole,
+  )
+}
+
 pub type MonoidChatConfig {
   MonoidChatConfig(
     station: Option(String),
@@ -79,12 +101,14 @@ pub type Loop {
     target_value: Int,
     baseline_value: Int,
     current_value: Int,
+    metrics: List(LoopMetric),
     cycle: Int,
     max_cycles: Int,
     active_pr_url: Option(String),
     active_pr_number: Option(Int),
     pending_merge_sha: Option(String),
     post_merge_metric: Option(Int),
+    post_merge_metrics: Dict(String, Int),
     cadence_ms: Int,
     merge_policy: MergePolicy,
     monoid: MonoidChatConfig,
@@ -151,6 +175,7 @@ pub type BuildRun {
     pr_url: Option(String),
     pr_number: Option(Int),
     metric_before: Int,
+    metrics_before: Dict(String, Int),
     test_summary: String,
     status: String,
     started_at_ms: Int,
@@ -169,6 +194,8 @@ pub type Reflection {
     metric_before: Int,
     metric_after: Int,
     target_value: Int,
+    metrics_before: Dict(String, Int),
+    metrics_after: Dict(String, Int),
     verdict: MetricVerdict,
     learning: String,
     next_action: String,
@@ -246,6 +273,291 @@ pub fn goal_reached(baseline: Int, current: Int, target: Int) -> Bool {
   case baseline >= target {
     True -> current <= target
     False -> current >= target
+  }
+}
+
+pub fn metric_role_to_string(r: MetricRole) -> String {
+  case r {
+    Goal -> "goal"
+    Guardrail -> "guardrail"
+  }
+}
+
+pub fn metric_role_from_string(s: String) -> Result(MetricRole, String) {
+  case string.lowercase(string.trim(s)) {
+    "goal" | "" -> Ok(Goal)
+    "guardrail" -> Ok(Guardrail)
+    other -> Error("metric role must be 'goal' or 'guardrail', got: " <> other)
+  }
+}
+
+pub fn metric_direction_to_string(d: MetricDirection) -> String {
+  case d {
+    LowerIsBetter -> "lower"
+    HigherIsBetter -> "higher"
+  }
+}
+
+pub fn metric_direction_from_string(
+  s: String,
+) -> Result(MetricDirection, String) {
+  case string.lowercase(string.trim(s)) {
+    "lower" | "lower_is_better" -> Ok(LowerIsBetter)
+    "higher" | "higher_is_better" -> Ok(HigherIsBetter)
+    other ->
+      Error("metric direction must be 'lower' or 'higher', got: " <> other)
+  }
+}
+
+/// Infer direction from baseline vs target (tie-breaking on template when equal).
+pub fn infer_direction(
+  baseline: Int,
+  target: Int,
+  template: LoopTemplate,
+) -> MetricDirection {
+  case baseline > target, baseline < target {
+    True, _ -> LowerIsBetter
+    False, True -> HigherIsBetter
+    False, False ->
+      case template {
+        Custom -> HigherIsBetter
+        _ -> LowerIsBetter
+      }
+  }
+}
+
+/// Validate 1..20 metric dimensions: non-empty unique names (<= 120 chars), units <= 24 chars,
+/// and at least one `Goal` dimension.
+pub fn validate_metrics(
+  metrics: List(LoopMetric),
+) -> Result(List(LoopMetric), String) {
+  let count = list.length(metrics)
+  case count < 1 || count > 20 {
+    True -> Error("metrics must contain between 1 and 20 dimensions")
+    False -> validate_metrics_loop(metrics, [], False, [])
+  }
+}
+
+fn validate_metrics_loop(
+  rest: List(LoopMetric),
+  seen_names: List(String),
+  has_goal: Bool,
+  acc: List(LoopMetric),
+) -> Result(List(LoopMetric), String) {
+  case rest {
+    [] ->
+      case has_goal {
+        True -> Ok(list.reverse(acc))
+        False -> Error("metrics must include at least one 'goal' dimension")
+      }
+    [m, ..tail] -> {
+      let clean_name = string.trim(m.name)
+      let clean_unit = string.slice(string.trim(m.unit), 0, 24)
+      case clean_name == "", string.length(clean_name) > 120 {
+        True, _ -> Error("metric name must not be empty")
+        _, True -> Error("metric name exceeds max length (120): " <> clean_name)
+        False, False ->
+          case list.contains(seen_names, clean_name) {
+            True -> Error("duplicate metric name: " <> clean_name)
+            False -> {
+              let next_goal = has_goal || m.role == Goal
+              let normalized =
+                LoopMetric(..m, name: clean_name, unit: clean_unit)
+              validate_metrics_loop(
+                tail,
+                [clean_name, ..seen_names],
+                next_goal,
+                [normalized, ..acc],
+              )
+            }
+          }
+      }
+    }
+  }
+}
+
+/// Primary metric for backward-compatible top-level summary fields: first Goal, else first metric.
+pub fn primary_metric(loop: Loop) -> LoopMetric {
+  case list.find(loop.metrics, fn(m) { m.role == Goal }) {
+    Ok(m) -> m
+    Error(_) ->
+      case loop.metrics {
+        [first, ..] -> first
+        [] ->
+          LoopMetric(
+            name: loop.metric_name,
+            unit: loop.metric_unit,
+            baseline_value: loop.baseline_value,
+            target_value: loop.target_value,
+            current_value: loop.current_value,
+            direction: infer_direction(
+              loop.baseline_value,
+              loop.target_value,
+              loop.template,
+            ),
+            role: Goal,
+          )
+      }
+  }
+}
+
+/// Synchronize legacy top-level primary metric fields from `loop.metrics` and `loop.post_merge_metrics`.
+pub fn sync_primary_fields(loop: Loop) -> Loop {
+  let primary = primary_metric(loop)
+  let pm =
+    dict.get(loop.post_merge_metrics, primary.name)
+    |> option.from_result
+    |> option.or(loop.post_merge_metric)
+  Loop(
+    ..loop,
+    metric_name: primary.name,
+    metric_unit: primary.unit,
+    baseline_value: primary.baseline_value,
+    target_value: primary.target_value,
+    current_value: primary.current_value,
+    post_merge_metric: pm,
+  )
+}
+
+/// Apply observed dimension values onto `metrics`.
+pub fn apply_metric_updates(
+  metrics: List(LoopMetric),
+  updates: Dict(String, Int),
+) -> List(LoopMetric) {
+  list.map(metrics, fn(m) {
+    case dict.get(updates, m.name) {
+      Ok(v) -> LoopMetric(..m, current_value: v)
+      Error(_) -> m
+    }
+  })
+}
+
+/// Snapshot current value for every dimension in `metrics`.
+pub fn metrics_snapshot(metrics: List(LoopMetric)) -> Dict(String, Int) {
+  list.fold(metrics, dict.new(), fn(acc, m) {
+    dict.insert(acc, m.name, m.current_value)
+  })
+}
+
+/// Filter an incoming map to only keys defined in `metrics`.
+pub fn filter_defined_metrics(
+  metrics: List(LoopMetric),
+  values: Dict(String, Int),
+) -> Dict(String, Int) {
+  list.fold(metrics, dict.new(), fn(acc, m) {
+    case dict.get(values, m.name) {
+      Ok(v) -> dict.insert(acc, m.name, v)
+      Error(_) -> acc
+    }
+  })
+}
+
+/// Check whether `value` satisfies metric `m`'s threshold according to `m.direction`.
+pub fn metric_satisfied(m: LoopMetric, value: Int) -> Bool {
+  case m.direction {
+    LowerIsBetter -> value <= m.target_value
+    HigherIsBetter -> value >= m.target_value
+  }
+}
+
+/// A multi-metric loop has converged iff there is at least one Goal, EVERY Goal meets its
+/// target, AND ZERO Guardrails are breached.
+pub fn all_goals_converged(metrics: List(LoopMetric)) -> Bool {
+  let has_goal = list.any(metrics, fn(m) { m.role == Goal })
+  has_goal && list.all(metrics, fn(m) { metric_satisfied(m, m.current_value) })
+}
+
+/// Directional single-metric delta verdict (before -> after).
+pub fn evaluate_metric_delta(
+  before: Int,
+  after: Int,
+  direction: MetricDirection,
+) -> MetricVerdict {
+  case direction {
+    LowerIsBetter ->
+      case after < before, after > before {
+        True, _ -> Improved
+        False, True -> Regressed
+        False, False -> Neutral
+      }
+    HigherIsBetter ->
+      case after > before, after < before {
+        True, _ -> Improved
+        False, True -> Regressed
+        False, False -> Neutral
+      }
+  }
+}
+
+/// Multi-dimensional reflection verdict:
+/// 1. Any Guardrail breached after -> `Regressed`
+/// 2. Any Goal regressed AND unsatisfied after -> `Regressed`
+/// 3. Any Goal improved OR any previously breached Guardrail recovered -> `Improved`
+/// 4. Otherwise -> `Neutral`
+pub fn evaluate_multi_verdict(
+  metrics: List(LoopMetric),
+  before: Dict(String, Int),
+  after: Dict(String, Int),
+) -> MetricVerdict {
+  let guardrail_breached =
+    list.any(metrics, fn(m) {
+      case m.role {
+        Guardrail -> {
+          let a = case dict.get(after, m.name) {
+            Ok(v) -> v
+            Error(_) -> m.current_value
+          }
+          !metric_satisfied(m, a)
+        }
+        Goal -> False
+      }
+    })
+  case guardrail_breached {
+    True -> Regressed
+    False -> {
+      let goal_regressed =
+        list.any(metrics, fn(m) {
+          case m.role {
+            Goal -> {
+              let b = case dict.get(before, m.name) {
+                Ok(v) -> v
+                Error(_) -> m.baseline_value
+              }
+              let a = case dict.get(after, m.name) {
+                Ok(v) -> v
+                Error(_) -> m.current_value
+              }
+              evaluate_metric_delta(b, a, m.direction) == Regressed
+              && !metric_satisfied(m, a)
+            }
+            Guardrail -> False
+          }
+        })
+      case goal_regressed {
+        True -> Regressed
+        False -> {
+          let any_improved =
+            list.any(metrics, fn(m) {
+              let b = case dict.get(before, m.name) {
+                Ok(v) -> v
+                Error(_) -> m.baseline_value
+              }
+              let a = case dict.get(after, m.name) {
+                Ok(v) -> v
+                Error(_) -> m.current_value
+              }
+              case m.role {
+                Goal -> evaluate_metric_delta(b, a, m.direction) == Improved
+                Guardrail -> !metric_satisfied(m, b) && metric_satisfied(m, a)
+              }
+            })
+          case any_improved {
+            True -> Improved
+            False -> Neutral
+          }
+        }
+      }
+    }
   }
 }
 
@@ -578,6 +890,7 @@ pub fn transition(
                   paused_from: None,
                   pending_merge_sha: Some(trimmed),
                   post_merge_metric: None,
+                  post_merge_metrics: dict.new(),
                   updated_at_ms: now_ms,
                 ),
               )
@@ -651,6 +964,7 @@ pub fn transition(
               stage: Reflecting,
               pending_merge_sha: Some(trimmed),
               post_merge_metric: None,
+              post_merge_metrics: dict.new(),
               updated_at_ms: now_ms,
             ),
           )
@@ -675,6 +989,7 @@ pub fn transition(
           active_pr_number: None,
           pending_merge_sha: None,
           post_merge_metric: None,
+          post_merge_metrics: dict.new(),
           updated_at_ms: now_ms,
         ),
       )
@@ -688,6 +1003,7 @@ pub fn transition(
           active_pr_number: None,
           pending_merge_sha: None,
           post_merge_metric: None,
+          post_merge_metrics: dict.new(),
           updated_at_ms: now_ms,
         ),
       )
@@ -709,6 +1025,7 @@ pub fn transition(
               active_pr_number: None,
               pending_merge_sha: None,
               post_merge_metric: None,
+              post_merge_metrics: dict.new(),
               updated_at_ms: now_ms,
             ),
           )
@@ -753,6 +1070,62 @@ pub fn monoid_config_decoder() -> Decoder(MonoidChatConfig) {
   decode.success(MonoidChatConfig(station:, runtime:, model:, preset:))
 }
 
+pub fn loop_metric_to_json(m: LoopMetric) -> Json {
+  json.object([
+    #("name", json.string(m.name)),
+    #("unit", json.string(m.unit)),
+    #("baseline_value", json.int(m.baseline_value)),
+    #("target_value", json.int(m.target_value)),
+    #("current_value", json.int(m.current_value)),
+    #("direction", json.string(metric_direction_to_string(m.direction))),
+    #("role", json.string(metric_role_to_string(m.role))),
+  ])
+}
+
+pub fn loop_metric_decoder() -> Decoder(LoopMetric) {
+  use name <- decode.field("name", decode.string)
+  use unit <- decode.optional_field("unit", "", decode.string)
+  use baseline_value <- decode.field("baseline_value", decode.int)
+  use target_value <- decode.field("target_value", decode.int)
+  use current_value <- decode.optional_field(
+    "current_value",
+    baseline_value,
+    decode.int,
+  )
+  use direction_raw <- decode.optional_field("direction", "", decode.string)
+  use role_raw <- decode.optional_field("role", "goal", decode.string)
+  let direction_res = case string.trim(direction_raw) {
+    "" -> Ok(infer_direction(baseline_value, target_value, Custom))
+    raw -> metric_direction_from_string(raw)
+  }
+  case direction_res, metric_role_from_string(role_raw) {
+    Ok(direction), Ok(role) ->
+      decode.success(LoopMetric(
+        name:,
+        unit:,
+        baseline_value:,
+        target_value:,
+        current_value:,
+        direction:,
+        role:,
+      ))
+    Error(e), _ -> decode.failure(placeholder_metric(), e)
+    _, Error(e) -> decode.failure(placeholder_metric(), e)
+  }
+}
+
+fn placeholder_metric() -> LoopMetric {
+  LoopMetric(
+    name: "",
+    unit: "",
+    baseline_value: 0,
+    target_value: 0,
+    current_value: 0,
+    direction: LowerIsBetter,
+    role: Goal,
+  )
+}
+
 pub fn loop_to_json(l: Loop) -> Json {
   json.object([
     #("id", json.string(l.id)),
@@ -771,12 +1144,17 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("target_value", json.int(l.target_value)),
     #("baseline_value", json.int(l.baseline_value)),
     #("current_value", json.int(l.current_value)),
+    #("metrics", json.array(l.metrics, loop_metric_to_json)),
     #("cycle", json.int(l.cycle)),
     #("max_cycles", json.int(l.max_cycles)),
     #("active_pr_url", json.nullable(l.active_pr_url, json.string)),
     #("active_pr_number", json.nullable(l.active_pr_number, json.int)),
     #("pending_merge_sha", json.nullable(l.pending_merge_sha, json.string)),
     #("post_merge_metric", json.nullable(l.post_merge_metric, json.int)),
+    #(
+      "post_merge_metrics",
+      json.dict(l.post_merge_metrics, fn(k) { k }, json.int),
+    ),
     #("cadence_ms", json.int(l.cadence_ms)),
     #("merge_policy", json.string(merge_policy_to_string(l.merge_policy))),
     #("monoid", monoid_config_to_json(l.monoid)),
@@ -804,6 +1182,11 @@ pub fn loop_decoder() -> Decoder(Loop) {
   use target_value <- decode.field("target_value", decode.int)
   use baseline_value <- decode.field("baseline_value", decode.int)
   use current_value <- decode.field("current_value", decode.int)
+  use metrics_raw <- decode.optional_field(
+    "metrics",
+    [],
+    decode.list(loop_metric_decoder()),
+  )
   use cycle <- decode.field("cycle", decode.int)
   use max_cycles <- decode.field("max_cycles", decode.int)
   use active_pr_url <- decode.field(
@@ -824,6 +1207,11 @@ pub fn loop_decoder() -> Decoder(Loop) {
     "post_merge_metric",
     None,
     decode.optional(decode.int),
+  )
+  use post_merge_metrics_raw <- decode.optional_field(
+    "post_merge_metrics",
+    dict.new(),
+    decode.dict(decode.string, decode.int),
   )
   use cadence_ms <- decode.optional_field("cadence_ms", 0, decode.int)
   use merge_policy_raw <- decode.optional_field(
@@ -857,7 +1245,28 @@ pub fn loop_decoder() -> Decoder(Loop) {
     paused_from_res,
     merge_policy_from_string(merge_policy_raw)
   {
-    Ok(template), Ok(stage), Ok(paused_from), Ok(merge_policy) ->
+    Ok(template), Ok(stage), Ok(paused_from), Ok(merge_policy) -> {
+      let metrics = case metrics_raw {
+        [] -> [
+          LoopMetric(
+            name: metric_name,
+            unit: metric_unit,
+            baseline_value:,
+            target_value:,
+            current_value:,
+            direction: infer_direction(baseline_value, target_value, template),
+            role: Goal,
+          ),
+        ]
+        ms -> ms
+      }
+      let post_merge_metrics = case
+        dict.size(post_merge_metrics_raw) == 0,
+        post_merge_metric
+      {
+        True, Some(v) -> dict.from_list([#(metric_name, v)])
+        _, _ -> post_merge_metrics_raw
+      }
       decode.success(Loop(
         id:,
         workspace_id:,
@@ -872,12 +1281,14 @@ pub fn loop_decoder() -> Decoder(Loop) {
         target_value:,
         baseline_value:,
         current_value:,
+        metrics:,
         cycle:,
         max_cycles:,
         active_pr_url:,
         active_pr_number:,
         pending_merge_sha:,
         post_merge_metric:,
+        post_merge_metrics:,
         cadence_ms:,
         merge_policy:,
         monoid:,
@@ -885,6 +1296,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
         created_at_ms:,
         updated_at_ms:,
       ))
+    }
     Error(e), _, _, _ -> decode.failure(placeholder_loop(), e)
     _, Error(e), _, _ -> decode.failure(placeholder_loop(), e)
     _, _, Error(e), _ -> decode.failure(placeholder_loop(), e)
@@ -907,12 +1319,14 @@ fn placeholder_loop() -> Loop {
     target_value: 0,
     baseline_value: 0,
     current_value: 0,
+    metrics: [],
     cycle: 1,
     max_cycles: 10,
     active_pr_url: None,
     active_pr_number: None,
     pending_merge_sha: None,
     post_merge_metric: None,
+    post_merge_metrics: dict.new(),
     cadence_ms: 0,
     merge_policy: AutoMerge,
     monoid: default_monoid_config(),
@@ -1056,6 +1470,7 @@ pub fn build_run_to_json(r: BuildRun) -> Json {
     #("pr_url", json.nullable(r.pr_url, json.string)),
     #("pr_number", json.nullable(r.pr_number, json.int)),
     #("metric_before", json.int(r.metric_before)),
+    #("metrics_before", json.dict(r.metrics_before, fn(k) { k }, json.int)),
     #("test_summary", json.string(r.test_summary)),
     #("status", json.string(r.status)),
     #("started_at_ms", json.int(r.started_at_ms)),
@@ -1088,6 +1503,11 @@ pub fn build_run_decoder() -> Decoder(BuildRun) {
   use pr_url <- decode.field("pr_url", decode.optional(decode.string))
   use pr_number <- decode.field("pr_number", decode.optional(decode.int))
   use metric_before <- decode.optional_field("metric_before", 0, decode.int)
+  use metrics_before <- decode.optional_field(
+    "metrics_before",
+    dict.new(),
+    decode.dict(decode.string, decode.int),
+  )
   use test_summary <- decode.field("test_summary", decode.string)
   use status <- decode.field("status", decode.string)
   use started_at_ms <- decode.field("started_at_ms", decode.int)
@@ -1108,6 +1528,7 @@ pub fn build_run_decoder() -> Decoder(BuildRun) {
     pr_url:,
     pr_number:,
     metric_before:,
+    metrics_before:,
     test_summary:,
     status:,
     started_at_ms:,
@@ -1126,6 +1547,8 @@ pub fn reflection_to_json(r: Reflection) -> Json {
     #("metric_before", json.int(r.metric_before)),
     #("metric_after", json.int(r.metric_after)),
     #("target_value", json.int(r.target_value)),
+    #("metrics_before", json.dict(r.metrics_before, fn(k) { k }, json.int)),
+    #("metrics_after", json.dict(r.metrics_after, fn(k) { k }, json.int)),
     #("verdict", json.string(verdict_to_string(r.verdict))),
     #("learning", json.string(r.learning)),
     #("next_action", json.string(r.next_action)),
@@ -1142,6 +1565,16 @@ pub fn reflection_decoder() -> Decoder(Reflection) {
   use metric_before <- decode.field("metric_before", decode.int)
   use metric_after <- decode.field("metric_after", decode.int)
   use target_value <- decode.field("target_value", decode.int)
+  use metrics_before <- decode.optional_field(
+    "metrics_before",
+    dict.new(),
+    decode.dict(decode.string, decode.int),
+  )
+  use metrics_after <- decode.optional_field(
+    "metrics_after",
+    dict.new(),
+    decode.dict(decode.string, decode.int),
+  )
   use verdict_raw <- decode.field("verdict", decode.string)
   use learning <- decode.field("learning", decode.string)
   use next_action <- decode.field("next_action", decode.string)
@@ -1157,6 +1590,8 @@ pub fn reflection_decoder() -> Decoder(Reflection) {
         metric_before:,
         metric_after:,
         target_value:,
+        metrics_before:,
+        metrics_after:,
         verdict:,
         learning:,
         next_action:,
@@ -1173,6 +1608,8 @@ pub fn reflection_decoder() -> Decoder(Reflection) {
           metric_before: 0,
           metric_after: 0,
           target_value: 0,
+          metrics_before: dict.new(),
+          metrics_after: dict.new(),
           verdict: Neutral,
           learning: "",
           next_action: "",

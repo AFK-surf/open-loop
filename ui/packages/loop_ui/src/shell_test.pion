@@ -229,3 +229,22 @@ test "sign-in gate renders cleanly on desktop and mobile in light and dark modes
   lg::assert_apple_ui(ft, label="open_loop_auth_status_failed")
   ft.dispose()
 }
+
+test "multi-dimensional metrics switcher and create dialog extra dimensions pass Apple UI craft audit" {
+  let (t, app) = tester(1280.0, 820.0)
+  debug_assert(has_text(t, "checkout_p95_ms"), "expected secondary goal dimension rendered")
+  debug_assert(has_text(t, "payment_error_bps"), "expected guardrail dimension rendered")
+  app.selected_metric_idx.set(2)
+  t.frames(8)
+  debug_assert(has_text(t, "Within guardrail"), "switching to guardrail updates KPI readout")
+  lg::assert_apple_ui(t, label="open_loop_multi_metric_guardrail")
+
+  app.open_create()
+  app.add_extra_metric()
+  t.frames(10)
+  debug_assert(has_text(t, "Role: Guardrail"), "expected default guardrail role on extra dimension")
+  debug_assert(has_text(t, "Remove"), "expected remove control on extra dimension")
+  lg::assert_apple_ui(t, label="open_loop_create_multi_metric")
+  app.close_create()
+  t.dispose()
+}

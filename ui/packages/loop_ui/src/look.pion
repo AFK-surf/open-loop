@@ -892,10 +892,15 @@ pub fn DsChart(
   parent : view::View,
   app~ : App,
   detail~ : loop_core::LoopDetail,
+  metric~ : Option[loop_core::LoopMetric] = None,
   height~ : Double = 64.0,
 ) -> Unit {
-  let series = loop_core::metric_series(detail)
-  let target = detail.loop_item.target_value
+  let active = match metric {
+    Some(m) => m
+    None => loop_core::active_metric(detail.loop_item, 0)
+  }
+  let series = loop_core::metric_series_for(detail, active)
+  let target = active.target_value
   let _ = parent.by_room(fn(v : view::View, room : view::Room) -> Unit {
     let _ = v
     .height(view::Live::Is(Some(height)))

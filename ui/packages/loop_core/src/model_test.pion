@@ -127,3 +127,23 @@ test "decode_workspace_detail, invite, and token responses parse cleanly" {
     Err(e) => debug_assert(false, e)
   }
 }
+
+test "multi-dimensional metrics decode, evaluate goals/guardrails, and build per-dimension series" {
+  let raw = "{\"loop\":{\"id\":\"loop_m\",\"name\":\"API\",\"repo\":\"acme/api\",\"template\":\"custom\",\"stage\":\"observing\",\"metric_name\":\"p95_ms\",\"metric_unit\":\"ms\",\"target_value\":200,\"baseline_value\":400,\"current_value\":260,\"metrics\":[{\"name\":\"p95_ms\",\"unit\":\"ms\",\"baseline_value\":400,\"target_value\":200,\"current_value\":260,\"direction\":\"lower\",\"role\":\"goal\"},{\"name\":\"err_bps\",\"unit\":\"bps\",\"baseline_value\":5,\"target_value\":10,\"current_value\":14,\"direction\":\"lower\",\"role\":\"guardrail\"}],\"cycle\":1,\"max_cycles\":5,\"cadence_ms\":0,\"merge_policy\":\"auto\",\"updated_at_ms\":1},\"signals\":[{\"id\":\"s1\",\"source\":\"agent\",\"summary\":\"t1\",\"metric_value\":310,\"metrics\":{\"p95_ms\":310,\"err_bps\":6},\"severity\":\"info\",\"created_at_ms\":1},{\"id\":\"s2\",\"source\":\"agent\",\"summary\":\"t2\",\"metric_value\":260,\"metrics\":{\"p95_ms\":260,\"err_bps\":14},\"severity\":\"warn\",\"created_at_ms\":2}],\"suggestions\":[],\"solutions\":[],\"runs\":[],\"reflections\":[]}"
+  match decode_loop_detail(raw) {
+    Ok(detail) => {
+      debug_assert(detail.loop_item.metrics.length() == 2, "expected 2 metric dimensions")
+      let m0 = detail.loop_item.metrics[0]
+      let m1 = detail.loop_item.metrics[1]
+      debug_assert(metric_progress_percent(m0) == 70, "p95_ms progress 70%")
+      debug_assert(metric_verdict(m0) == MetricVerdict::Improved, "p95_ms improved")
+      debug_assert(!metric_satisfied(m1), "err_bps guardrail 14 > 10 breached")
+      debug_assert(metric_verdict(m1) == MetricVerdict::Regressed, "breached guardrail is Regressed")
+      let s0 = metric_series_for(detail, m0)
+      let s1 = metric_series_for(detail, m1)
+      debug_assert(s0.length() == 3 && s0[2] == 260L, "p95_ms series decoded")
+      debug_assert(s1.length() == 3 && s1[2] == 14L, "err_bps series decoded")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}

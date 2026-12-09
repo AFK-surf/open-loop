@@ -23,6 +23,16 @@ pub enum MetricVerdict {
   Regressed
 }
 
+pub struct LoopMetric {
+  pub name : String
+  pub unit : String
+  pub baseline_value : Int64
+  pub target_value : Int64
+  pub current_value : Int64
+  pub direction : String
+  pub role : String
+}
+
 pub struct LoopItem {
   pub id : String
   pub name : String
@@ -35,6 +45,7 @@ pub struct LoopItem {
   pub target_value : Int64
   pub baseline_value : Int64
   pub current_value : Int64
+  pub metrics : Array[LoopMetric]
   pub cycle : Int64
   pub max_cycles : Int64
   pub cadence_ms : Int64
@@ -51,6 +62,7 @@ pub struct SignalItem {
   pub source : String
   pub summary : String
   pub metric_value : Option[Int64]
+  pub metrics : Array[(String, Int64)]
   pub severity : String
   pub created_at_ms : Int64
 }
@@ -95,6 +107,8 @@ pub struct ReflectionItem {
   pub metric_before : Int64
   pub metric_after : Int64
   pub target_value : Int64
+  pub metrics_before : Array[(String, Int64)]
+  pub metrics_after : Array[(String, Int64)]
   pub verdict : MetricVerdict
   pub learning : String
   pub next_action : String
@@ -347,17 +361,124 @@ pub fn metric_delta_text(baseline : Int64, current : Int64) -> String {
   }
 }
 
-pub fn metric_series(detail : LoopDetail) -> Array[Int64] {
+pub fn metric_satisfied(m : LoopMetric) -> Bool {
+  if m.direction == "lower" {
+    m.current_value <= m.target_value
+  } else {
+    m.current_value >= m.target_value
+  }
+}
+
+pub fn metric_progress_percent(m : LoopMetric) -> Int {
+  if m.role == "guardrail" {
+    return if metric_satisfied(m) { 100 } else { 0 }
+  }
+  if m.direction == "lower" {
+    if m.current_value <= m.target_value {
+      return 100
+    }
+    let span = m.baseline_value - m.target_value
+    if span <= 0L {
+      return 0
+    }
+    let moved = m.baseline_value - m.current_value
+    if moved <= 0L {
+      return 0
+    }
+    ((moved * 100L) / span).to_int()
+  } else {
+    if m.current_value >= m.target_value {
+      return 100
+    }
+    let span = m.target_value - m.baseline_value
+    if span <= 0L {
+      return 0
+    }
+    let moved = m.current_value - m.baseline_value
+    if moved <= 0L {
+      return 0
+    }
+    ((moved * 100L) / span).to_int()
+  }
+}
+
+pub fn metric_verdict(m : LoopMetric) -> MetricVerdict {
+  if m.role == "guardrail" {
+    return if metric_satisfied(m) { MetricVerdict::Improved } else { MetricVerdict::Regressed }
+  }
+  if m.direction == "lower" {
+    if m.current_value < m.baseline_value {
+      MetricVerdict::Improved
+    } else if m.current_value > m.baseline_value {
+      MetricVerdict::Regressed
+    } else {
+      MetricVerdict::Neutral
+    }
+  } else {
+    if m.current_value > m.baseline_value {
+      MetricVerdict::Improved
+    } else if m.current_value < m.baseline_value {
+      MetricVerdict::Regressed
+    } else {
+      MetricVerdict::Neutral
+    }
+  }
+}
+
+pub fn metric_threshold_label(m : LoopMetric) -> String {
+  let op = if m.direction == "lower" { "≤" } else { "≥" }
+  let txt = format_metric(m.target_value, m.unit)
+  if m.role == "guardrail" {
+    "Guardrail \{op} \{txt}"
+  } else {
+    "Target \{op} \{txt}"
+  }
+}
+
+pub fn active_metric(item : LoopItem, idx : Int) -> LoopMetric {
+  if item.metrics.length() > 0 {
+    let safe_idx = if idx >= 0 && idx < item.metrics.length() { idx } else { 0 }
+    item.metrics[safe_idx]
+  } else {
+    let dir = if item.baseline_value >= item.target_value { "lower" } else { "higher" }
+    {
+      name: item.metric_name,
+      unit: item.metric_unit,
+      baseline_value: item.baseline_value,
+      target_value: item.target_value,
+      current_value: item.current_value,
+      direction: dir,
+      role: "goal",
+    }
+  }
+}
+
+fn find_metric_reading(pairs : Array[(String, Int64)], name : String) -> Option[Int64] {
+  for kv in pairs {
+    if kv.0 == name {
+      return Some(kv.1)
+    }
+  }
+  None
+}
+
+pub fn metric_series_for(detail : LoopDetail, m : LoopMetric) -> Array[Int64] {
   let vals : Array[Int64] = []
-  vals.push(detail.loop_item.baseline_value)
+  vals.push(m.baseline_value)
   for s in detail.signals {
-    match s.metric_value {
+    match find_metric_reading(s.metrics, m.name) {
       Some(v) => vals.push(v)
-      None => ()
+      None =>
+      if m.name == detail.loop_item.metric_name {
+        match s.metric_value {
+          Some(v) => vals.push(v)
+          None => ()
+        }
+      }
     }
   }
   if vals.length() == 1 {
-    vals.push(detail.loop_item.current_value)
+    vals.push(m.current_value)
   }
   let start = if vals.length() > 16 { vals.length() - 16 } else { 0 }
   let out : Array[Int64] = []
@@ -367,6 +488,10 @@ pub fn metric_series(detail : LoopDetail) -> Array[Int64] {
     i = i + 1
   }
   out
+}
+
+pub fn metric_series(detail : LoopDetail) -> Array[Int64] {
+  metric_series_for(detail, active_metric(detail.loop_item, 0))
 }
 
 pub fn is_http_url(url : String) -> Bool {
@@ -430,6 +555,35 @@ pub fn showcase_loops() -> Array[LoopItem] {
       target_value: 450L,
       baseline_value: 320L,
       current_value: 418L,
+      metrics: [
+        {
+          name: "checkout_conversion_bps",
+          unit: "bps",
+          baseline_value: 320L,
+          target_value: 450L,
+          current_value: 418L,
+          direction: "higher",
+          role: "goal",
+        },
+        {
+          name: "checkout_p95_ms",
+          unit: "ms",
+          baseline_value: 420L,
+          target_value: 220L,
+          current_value: 265L,
+          direction: "lower",
+          role: "goal",
+        },
+        {
+          name: "payment_error_bps",
+          unit: "bps",
+          baseline_value: 6L,
+          target_value: 10L,
+          current_value: 4L,
+          direction: "lower",
+          role: "guardrail",
+        },
+      ],
       cycle: 2L,
       max_cycles: 10L,
       cadence_ms: 300000L,
@@ -452,6 +606,17 @@ pub fn showcase_loops() -> Array[LoopItem] {
       target_value: 0L,
       baseline_value: 6L,
       current_value: 1L,
+      metrics: [
+        {
+          name: "open_vulns_count",
+          unit: "",
+          baseline_value: 6L,
+          target_value: 0L,
+          current_value: 1L,
+          direction: "lower",
+          role: "goal",
+        },
+      ],
       cycle: 3L,
       max_cycles: 10L,
       cadence_ms: 900000L,
@@ -474,6 +639,17 @@ pub fn showcase_loops() -> Array[LoopItem] {
       target_value: 200L,
       baseline_value: 480L,
       current_value: 290L,
+      metrics: [
+        {
+          name: "search_p95_ms",
+          unit: "ms",
+          baseline_value: 480L,
+          target_value: 200L,
+          current_value: 290L,
+          direction: "lower",
+          role: "goal",
+        },
+      ],
       cycle: 1L,
       max_cycles: 8L,
       cadence_ms: 60000L,
@@ -504,6 +680,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "github",
           summary: "Dependabot flagged 6 high-severity header policy gaps",
           metric_value: Some(6L),
+          metrics: [("open_vulns_count", 6L)],
           severity: "warn",
           created_at_ms: 1796728000000L,
         },
@@ -512,6 +689,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Monoid agent security scan reported 3 remaining findings",
           metric_value: Some(3L),
+          metrics: [("open_vulns_count", 3L)],
           severity: "info",
           created_at_ms: 1796728600000L,
         },
@@ -520,6 +698,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Post-merge CSP strict-dynamic verification reduced open findings to 1",
           metric_value: Some(1L),
+          metrics: [("open_vulns_count", 1L)],
           severity: "info",
           created_at_ms: 1796729400000L,
         },
@@ -568,6 +747,8 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           metric_before: 3L,
           metric_after: 1L,
           target_value: 0L,
+          metrics_before: [("open_vulns_count", 3L)],
+          metrics_after: [("open_vulns_count", 1L)],
           verdict: MetricVerdict::Improved,
           learning: "Middleware enforcement eliminated 2 legacy header gaps without regression.",
           next_action: "Schedule cycle 3 to close final wildcard route exception.",
@@ -583,6 +764,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Monoid agent benchmark measured 480ms p95 under 200 RPS",
           metric_value: Some(480L),
+          metrics: [("search_p95_ms", 480L)],
           severity: "warn",
           created_at_ms: 1796728200000L,
         },
@@ -591,6 +773,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Warm cache benchmark lowered p95 to 290ms; shard fanout remains dominant",
           metric_value: Some(290L),
+          metrics: [("search_p95_ms", 290L)],
           severity: "info",
           created_at_ms: 1796728800000L,
         },
@@ -619,6 +802,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Baseline mobile checkout conversion measured at 320 bps across 10k sessions",
           metric_value: Some(320L),
+          metrics: [("checkout_conversion_bps", 320L), ("checkout_p95_ms", 420L), ("payment_error_bps", 6L)],
           severity: "warn",
           created_at_ms: 1796726400000L,
         },
@@ -627,6 +811,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Removed redundant coupon modal; conversion lifted to 356 bps",
           metric_value: Some(356L),
+          metrics: [("checkout_conversion_bps", 356L), ("checkout_p95_ms", 360L), ("payment_error_bps", 5L)],
           severity: "info",
           created_at_ms: 1796727600000L,
         },
@@ -635,6 +820,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Post-merge steady traffic held at 378 bps with 0 payment errors",
           metric_value: Some(378L),
+          metrics: [("checkout_conversion_bps", 378L), ("checkout_p95_ms", 330L), ("payment_error_bps", 4L)],
           severity: "info",
           created_at_ms: 1796728200000L,
         },
@@ -643,6 +829,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Apple Pay express button added; conversion reached 402 bps",
           metric_value: Some(402L),
+          metrics: [("checkout_conversion_bps", 402L), ("checkout_p95_ms", 295L), ("payment_error_bps", 5L)],
           severity: "info",
           created_at_ms: 1796728800000L,
         },
@@ -651,6 +838,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           source: "agent",
           summary: "Pre-PR telemetry steady at 418 bps across 14k checkout sessions",
           metric_value: Some(418L),
+          metrics: [("checkout_conversion_bps", 418L), ("checkout_p95_ms", 265L), ("payment_error_bps", 4L)],
           severity: "info",
           created_at_ms: 1796730000000L,
         },
@@ -699,6 +887,8 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           metric_before: 320L,
           metric_after: 402L,
           target_value: 450L,
+          metrics_before: [("checkout_conversion_bps", 320L), ("checkout_p95_ms", 420L), ("payment_error_bps", 6L)],
+          metrics_after: [("checkout_conversion_bps", 402L), ("checkout_p95_ms", 295L), ("payment_error_bps", 5L)],
           verdict: MetricVerdict::Improved,
           learning: "Removing friction modals lifted conversion +82 bps; multi-step transition now dominates drop-off.",
           next_action: "Proceed to cycle 2 collapsing shipping and payment into one sheet.",
@@ -729,6 +919,22 @@ fn i64_or(v : json::Json, key : String, fallback : Int64) -> Int64 {
   }
 }
 
+fn decode_metric_map(v : json::Json, key : String, dims : Array[LoopMetric]) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  match v.get(key) {
+    Some(obj) => {
+      for m in dims {
+        match obj.get_i64(m.name) {
+          Some(n) => out.push((m.name, n))
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
 fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
   let stage_wire = str_or(item, "stage", "")
   let stage = match stage_from_wire(stage_wire) {
@@ -739,6 +945,43 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     Some(p) => stage_from_wire(p)
     None => None
   }
+  let metric_name = str_or(item, "metric_name", "metric")
+  let metric_unit = str_or(item, "metric_unit", "")
+  let target_value = i64_or(item, "target_value", 0L)
+  let baseline_value = i64_or(item, "baseline_value", 0L)
+  let current_value = i64_or(item, "current_value", 0L)
+  let metrics : Array[LoopMetric] = []
+  match item.get_array("metrics") {
+    Some(arr) => {
+      for m in arr {
+        let m_base = i64_or(m, "baseline_value", 0L)
+        let m_target = i64_or(m, "target_value", 0L)
+        let def_dir = if m_base >= m_target { "lower" } else { "higher" }
+        metrics.push({
+          name: str_or(m, "name", metric_name),
+          unit: str_or(m, "unit", ""),
+          baseline_value: m_base,
+          target_value: m_target,
+          current_value: i64_or(m, "current_value", m_base),
+          direction: str_or(m, "direction", def_dir),
+          role: str_or(m, "role", "goal"),
+        })
+      }
+    }
+    None => ()
+  }
+  if metrics.length() == 0 {
+    let def_dir = if baseline_value >= target_value { "lower" } else { "higher" }
+    metrics.push({
+      name: metric_name,
+      unit: metric_unit,
+      baseline_value: baseline_value,
+      target_value: target_value,
+      current_value: current_value,
+      direction: def_dir,
+      role: "goal",
+    })
+  }
   Ok({
     id: str_or(item, "id", ""),
     name: str_or(item, "name", "Untitled Loop"),
@@ -746,11 +989,12 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     template: str_or(item, "template", "custom"),
     stage: stage,
     paused_from: paused_from,
-    metric_name: str_or(item, "metric_name", "metric"),
-    metric_unit: str_or(item, "metric_unit", ""),
-    target_value: i64_or(item, "target_value", 0L),
-    baseline_value: i64_or(item, "baseline_value", 0L),
-    current_value: i64_or(item, "current_value", 0L),
+    metric_name: metric_name,
+    metric_unit: metric_unit,
+    target_value: target_value,
+    baseline_value: baseline_value,
+    current_value: current_value,
+    metrics: metrics,
     cycle: i64_or(item, "cycle", 1L),
     max_cycles: i64_or(item, "max_cycles", 10L),
     cadence_ms: i64_or(item, "cadence_ms", 0L),
@@ -804,6 +1048,7 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
               source: str_or(s, "source", "agent"),
               summary: str_or(s, "summary", ""),
               metric_value: s.get_i64("metric_value"),
+              metrics: decode_metric_map(s, "metrics", loop_item.metrics),
               severity: str_or(s, "severity", "info"),
               created_at_ms: i64_or(s, "created_at_ms", 0L),
             })
@@ -876,6 +1121,8 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
               metric_before: i64_or(r, "metric_before", 0L),
               metric_after: i64_or(r, "metric_after", 0L),
               target_value: i64_or(r, "target_value", 0L),
+              metrics_before: decode_metric_map(r, "metrics_before", loop_item.metrics),
+              metrics_after: decode_metric_map(r, "metrics_after", loop_item.metrics),
               verdict: verdict_from_wire(str_or(r, "verdict", "neutral")),
               learning: str_or(r, "learning", ""),
               next_action: str_or(r, "next_action", ""),

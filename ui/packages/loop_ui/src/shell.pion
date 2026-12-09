@@ -4,6 +4,7 @@
 // - Mobile (< 820px): Mobile-native iOS HIG shell (lg::PageShell floating Liquid Glass top bar,
 //   lg::BackButton, lg::BarPillGroup, InsetGrouped 60pt touch rows with stage rings & ChevronRight).
 
+import "headless"
 import "lg"
 import "loop_core"
 import "signals"
@@ -655,47 +656,176 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
   />
 }
 
+fn build_metric_dimension_selector(
+  parent : view::View,
+  app : App,
+  metrics : Array[loop_core::LoopMetric],
+  active_idx : Int,
+  mobile : Bool,
+) -> Unit {
+  if metrics.length() <= 1 {
+    return
+  }
+  let sub_sz = if mobile { tm_sm } else { t_sm }
+  let row_h = if mobile { 36.0 } else { 28.0 }
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box
+    .radius(view::Live::Is(r_sm))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+    .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+    let mut i = 0
+    while i < metrics.length() {
+      let idx = i
+      let m = metrics[idx]
+      let is_sel = idx == active_idx
+      let ok = loop_core::metric_satisfied(m)
+      let is_guard = m.role == "guardrail"
+      let role_txt = if is_guard { "Guardrail" } else { "Goal" }
+      let cur_txt = loop_core::format_metric(m.current_value, m.unit)
+      let tgt_op = if m.direction == "lower" { "≤" } else { "≥" }
+      let tgt_txt = "\{tgt_op}\{m.target_value}"
+      if idx > 0 {
+        HLine(box, app)
+      }
+      let _ = headless::button(
+        box,
+        fn() { "\{m.name} \{cur_txt}" },
+        fn(_v : view::View) -> Unit { app.selected_metric_idx.set(idx) },
+        fn(v : view::View, _b : headless::Button) -> Unit {
+          let _ = v
+          .row(view::Live::Is(true))
+          .height(view::Live::Is(Some(row_h)))
+          .padding(view::Live::Is((s10, s0, s10, s0)))
+          .gap(view::Live::Is(s8))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .ground(view::Live::By(fn() {
+            let p = pal(app)
+            if is_sel {
+              p.bg_primary
+            } else if v.pressed() || v.pointed() {
+              p.bg_hover
+            } else {
+              0L
+            }
+          }))
+          let _ = Words(
+            v,
+            text=fn() { role_txt },
+            size=sub_sz,
+            weight=500,
+            ink=fn() {
+              let p = pal(app)
+              if is_guard {
+                if ok { p.success } else { p.error }
+              } else if is_sel {
+                p.text_primary
+              } else {
+                p.text_quaternary
+              }
+            },
+          )
+          let _ = Words(
+            v,
+            text=fn() { m.name },
+            size=sub_sz,
+            weight=if is_sel { 500 } else { 400 },
+            ink=fn() {
+              let p = pal(app)
+              if is_sel { p.text_primary } else { p.text_secondary }
+            },
+            shrinks=true,
+          )
+          <ui::Spacer in={v} />
+          let _ = Words(
+            v,
+            text=fn() { cur_txt },
+            size=sub_sz,
+            weight=500,
+            ink=fn() {
+              let p = pal(app)
+              if is_guard && !ok { p.error } else if ok { p.success } else { p.text_primary }
+            },
+            tabular=true,
+          )
+          let _ = Words(
+            v,
+            text=fn() { tgt_txt },
+            size=sub_sz,
+            ink=fn() { pal(app).text_quaternary },
+            tabular=true,
+          )
+        },
+      )
+      i = i + 1
+    }
+  })
+}
+
 fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
   let item = detail.loop_item
-  let pct = loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)
-  let delta_str = loop_core::metric_delta_text(item.baseline_value, item.current_value)
-  let verdict = loop_core::evaluate_verdict(item.baseline_value, item.current_value, item.target_value)
-  let delta_ink = fn() -> Int64 {
-    let p = pal(app)
-    match verdict {
-      loop_core::MetricVerdict::Improved => p.success
-      loop_core::MetricVerdict::Regressed => p.error
-      loop_core::MetricVerdict::Neutral => p.text_tertiary
-    }
-  }
 
-  // 1. Clean Editorial Title + Linear Insights Polyline Trajectory
+  // 1. Clean Editorial Title + Multi-Dimensional Linear Insights Polyline Trajectory
   <ui::Col
     in={parent}
     gap={s12}
     children={fn(hdr : view::View) -> Unit {
       let _ = hdr.says(view::Live::Is(Some(view::said(view::Role::Group, label="Metric Progress"))))
       <Words in={hdr} text=>{item.name} size={t_title} weight={500} ink=>{pal(app).text_primary} wrap />
-      <ui::Row in={hdr} gap={s10} align={.Middle} rigid>
-        <Words text=>{loop_core::format_metric(item.current_value, item.metric_unit)} size={t_base} weight={500} ink=>{pal(app).text_primary} tabular />
-        <Words text=>{delta_str} size={t_sm} weight={500} ink={delta_ink} tabular />
-        <ui::Spacer />
-        <Words text=>{"\{item.metric_name}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
-        <Words text=>{"\{pct}% toward \{item.target_value}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
-      </ui::Row>
-      <ui::Col
-        in={hdr}
-        gap={s4}
-        children={fn(ch : view::View) -> Unit {
-          <DsChart in={ch} app={app} detail={detail} height={64.0} />
-          <ui::Row in={ch} gap={s12} align={.Middle} rigid>
-            <Words text=>{"Baseline \{item.baseline_value}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
-            <ui::Spacer />
-            <Words text=>{"Target \{item.target_value}"} size={t_sm} ink=>{pal(app).success} tabular />
-            <Words text=>{"Current \{item.current_value}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
-          </ui::Row>
-        }}
-      />
+      let _ = hdr.box(fn(slot : view::View) -> Unit {
+        slot.pick(
+          fn() { app.selected_metric_idx.get() },
+          fn(mv : view::View, raw_idx : Int) -> Unit {
+            let active = loop_core::active_metric(item, raw_idx)
+            let safe_idx = if raw_idx >= 0 && raw_idx < item.metrics.length() { raw_idx } else { 0 }
+            let pct = loop_core::metric_progress_percent(active)
+            let delta_str = loop_core::metric_delta_text(active.baseline_value, active.current_value)
+            let verdict = loop_core::metric_verdict(active)
+            let delta_ink = fn() -> Int64 {
+              let p = pal(app)
+              match verdict {
+                loop_core::MetricVerdict::Improved => p.success
+                loop_core::MetricVerdict::Regressed => p.error
+                loop_core::MetricVerdict::Neutral => p.text_tertiary
+              }
+            }
+            let right_status = if active.role == "guardrail" {
+              if loop_core::metric_satisfied(active) { "Within guardrail" } else { "Guardrail breached" }
+            } else {
+              "\{pct}% toward \{active.target_value}"
+            }
+            <ui::Col
+              in={mv}
+              gap={s10}
+              children={fn(mc : view::View) -> Unit {
+                let _ = mc.says(view::Live::Is(Some(view::said(view::Role::Group, label="\{active.name}: \{right_status}"))))
+                <ui::Row in={mc} gap={s10} align={.Middle} rigid>
+                  <Words text=>{loop_core::format_metric(active.current_value, active.unit)} size={t_base} weight={500} ink=>{pal(app).text_primary} tabular />
+                  <Words text=>{delta_str} size={t_sm} weight={500} ink={delta_ink} tabular />
+                  <ui::Spacer />
+                  <Words text=>{"\{active.name}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
+                  <Words text=>{right_status} size={t_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
+                </ui::Row>
+                <ui::Col
+                  in={mc}
+                  gap={s4}
+                  children={fn(ch : view::View) -> Unit {
+                    <DsChart in={ch} app={app} detail={detail} metric={Some(active)} height={64.0} />
+                    <ui::Row in={ch} gap={s12} align={.Middle} rigid>
+                      <Words text=>{"Baseline \{active.baseline_value}"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
+                      <ui::Spacer />
+                      <Words text=>{loop_core::metric_threshold_label(active)} size={t_sm} ink=>{pal(app).success} tabular />
+                      <Words text=>{"Current \{active.current_value}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
+                    </ui::Row>
+                  }}
+                />
+                build_metric_dimension_selector(mc, app, item.metrics, safe_idx, false)
+              }}
+            />
+          },
+          at_once=true,
+        )
+      })
     }}
   />
 
@@ -788,9 +918,23 @@ fn build_inspector_rail(
             <SectionLabel app={app} text="Properties" />
           </ui::Box>
           DsPropRow(pr, app, "Stage", loop_core::stage_label(item.stage))
-          DsPropRow(pr, app, "Metric", item.metric_name)
-          DsPropRow(pr, app, "Target", loop_core::format_metric(item.target_value, item.metric_unit))
-          DsPropRow(pr, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit))
+          if item.metrics.length() > 1 {
+            DsPropRow(pr, app, "Metrics", "\{item.metrics.length()} dimensions")
+            for m in item.metrics {
+              let op = if m.direction == "lower" { "≤" } else { "≥" }
+              DsPropRow(
+                pr,
+                app,
+                m.name,
+                "\{m.current_value} (\{op}\{m.target_value})",
+                positive=loop_core::metric_satisfied(m),
+              )
+            }
+          } else {
+            DsPropRow(pr, app, "Metric", item.metric_name)
+            DsPropRow(pr, app, "Target", loop_core::format_metric(item.target_value, item.metric_unit))
+            DsPropRow(pr, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit))
+          }
           DsPropRow(pr, app, "Cadence", loop_core::cadence_label(item.cadence_ms))
           DsPropRow(pr, app, "Monoid chat", chat_lbl)
           DsPropRow(pr, app, "Cycle", "\{item.cycle} / \{item.max_cycles}")
@@ -1027,17 +1171,6 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
 
 fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
   let item = detail.loop_item
-  let pct = loop_core::progress_percent(item.baseline_value, item.current_value, item.target_value)
-  let delta_str = loop_core::metric_delta_text(item.baseline_value, item.current_value)
-  let verdict = loop_core::evaluate_verdict(item.baseline_value, item.current_value, item.target_value)
-  let delta_ink = fn() -> Int64 {
-    let p = pal(app)
-    match verdict {
-      loop_core::MetricVerdict::Improved => p.success
-      loop_core::MetricVerdict::Regressed => p.error
-      loop_core::MetricVerdict::Neutral => p.text_tertiary
-    }
-  }
   let chat_lbl = loop_core::monoid_chat_label(item.monoid_chat)
   let policy_lbl = loop_core::merge_policy_label(item.merge_policy)
 
@@ -1055,7 +1188,7 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
         </ui::Row>
       </ui::Col>
 
-      // 2. Compact Grouped Telemetry Card with Linear Smooth Polyline
+      // 2. Compact Grouped Telemetry Card with Linear Smooth Polyline + Multi-Metric Switcher
       let _ = col.box(fn(card : view::View) -> Unit {
         let _ = card
         .padding(view::Live::Is((s16, s12, s16, s12)))
@@ -1064,19 +1197,50 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
         .ground(view::Live::By(fn() { pal(app).bg_primary }))
         .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
         .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
-        <ui::Row in={card} gap={s8} align={.Middle} rigid>
-          <Words text=>{loop_core::format_metric(item.current_value, item.metric_unit)} size={tm_title} weight={500} ink=>{pal(app).text_primary} tabular />
-          <Words text=>{delta_str} size={tm_sm} weight={500} ink={delta_ink} tabular />
-          <ui::Spacer />
-          <Words text=>{"\{pct}% toward \{item.target_value}"} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
-        </ui::Row>
-        <DsChart in={card} app={app} detail={detail} height={56.0} />
-        <ui::Row in={card} gap={s8} align={.Middle} rigid>
-          <Words text=>{"Baseline \{item.baseline_value}"} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
-          <ui::Spacer />
-          <Words text=>{"Target \{item.target_value}"} size={tm_sm} ink=>{pal(app).success} tabular />
-          <Words text=>{"Current \{item.current_value}"} size={tm_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
-        </ui::Row>
+        card.pick(
+          fn() { app.selected_metric_idx.get() },
+          fn(mv : view::View, raw_idx : Int) -> Unit {
+            let active = loop_core::active_metric(item, raw_idx)
+            let safe_idx = if raw_idx >= 0 && raw_idx < item.metrics.length() { raw_idx } else { 0 }
+            let pct = loop_core::metric_progress_percent(active)
+            let delta_str = loop_core::metric_delta_text(active.baseline_value, active.current_value)
+            let verdict = loop_core::metric_verdict(active)
+            let delta_ink = fn() -> Int64 {
+              let p = pal(app)
+              match verdict {
+                loop_core::MetricVerdict::Improved => p.success
+                loop_core::MetricVerdict::Regressed => p.error
+                loop_core::MetricVerdict::Neutral => p.text_tertiary
+              }
+            }
+            let right_status = if active.role == "guardrail" {
+              if loop_core::metric_satisfied(active) { "Guardrail OK" } else { "Breached" }
+            } else {
+              "\{pct}% toward \{active.target_value}"
+            }
+            <ui::Col
+              in={mv}
+              gap={s10}
+              children={fn(mc : view::View) -> Unit {
+                <ui::Row in={mc} gap={s8} align={.Middle} rigid>
+                  <Words text=>{loop_core::format_metric(active.current_value, active.unit)} size={tm_title} weight={500} ink=>{pal(app).text_primary} tabular />
+                  <Words text=>{delta_str} size={tm_sm} weight={500} ink={delta_ink} tabular />
+                  <ui::Spacer />
+                  <Words text=>{right_status} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
+                </ui::Row>
+                <DsChart in={mc} app={app} detail={detail} metric={Some(active)} height={56.0} />
+                <ui::Row in={mc} gap={s8} align={.Middle} rigid>
+                  <Words text=>{"Baseline \{active.baseline_value}"} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
+                  <ui::Spacer />
+                  <Words text=>{loop_core::metric_threshold_label(active)} size={tm_sm} ink=>{pal(app).success} tabular />
+                  <Words text=>{"Current \{active.current_value}"} size={tm_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
+                </ui::Row>
+                build_metric_dimension_selector(mc, app, item.metrics, safe_idx, true)
+              }}
+            />
+          },
+          at_once=true,
+        )
       })
 
       // 3. Active PR Card ABOVE THE FOLD (Auto-merge status + one-click Merge Now)
@@ -1121,11 +1285,27 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
             .ground(view::Live::By(fn() { pal(app).bg_primary }))
             .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
             .shadow(view::Live::By(fn() { pal(app).shadow_xs }))
-            DsPropRow(card, app, "Metric", item.metric_name, mobile=true)
-            HLine(card, app)
-            DsPropRow(card, app, "Target", loop_core::format_metric(item.target_value, item.metric_unit), mobile=true)
-            HLine(card, app)
-            DsPropRow(card, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit), mobile=true)
+            if item.metrics.length() > 1 {
+              DsPropRow(card, app, "Metrics", "\{item.metrics.length()} dimensions", mobile=true)
+              for m in item.metrics {
+                HLine(card, app)
+                let op = if m.direction == "lower" { "≤" } else { "≥" }
+                DsPropRow(
+                  card,
+                  app,
+                  m.name,
+                  "\{m.current_value} (\{op}\{m.target_value})",
+                  positive=loop_core::metric_satisfied(m),
+                  mobile=true,
+                )
+              }
+            } else {
+              DsPropRow(card, app, "Metric", item.metric_name, mobile=true)
+              HLine(card, app)
+              DsPropRow(card, app, "Target", loop_core::format_metric(item.target_value, item.metric_unit), mobile=true)
+              HLine(card, app)
+              DsPropRow(card, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit), mobile=true)
+            }
             HLine(card, app)
             DsPropRow(card, app, "Cadence", loop_core::cadence_label(item.cadence_ms), mobile=true)
             HLine(card, app)
@@ -1662,7 +1842,7 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     title="New optimization loop"
     subtitle="1 Loop = 1 Monoid Chat · Auto-merge by default"
     footer={fn(ft : view::View) -> Unit {
-      <ui::Row in={ft} gap={s8} align={.Middle} rigid>
+      <ui::Row in={ft} pad_x={s4} pad_y={s4} gap={s8} align={.Middle} rigid>
         <ui::Spacer />
         <DsButton app={app} label=>{"Cancel"} size={.Sm} tone={.Secondary} on_press=>{app.close_create()} />
         <DsButton app={app} label=>{"Create Loop"} size={.Sm} tone={.Primary} disabled=>{app.is_busy()} on_press=>{app.submit_create()} />
@@ -1707,6 +1887,75 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
               let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             }}
           />
+          let _ = d.box(fn(extra_slot : view::View) -> Unit {
+            extra_slot.pick(
+              fn() { app.extra_metrics_rev.get() },
+              fn(ev : view::View, _rev : Int) -> Unit {
+                <ui::Col
+                  in={ev}
+                  gap={s8}
+                  children={fn(ec : view::View) -> Unit {
+                    let mut idx = 0
+                    while idx < app.extra_metrics.v.length() {
+                      let row_idx = idx
+                      let draft = app.extra_metrics.v[row_idx]
+                      let _ = ec.box(fn(card : view::View) -> Unit {
+                        let _ = card
+                        .padding(view::Live::Is((s10, s8, s10, s8)))
+                        .gap(view::Live::Is(s8))
+                        .radius(view::Live::Is(r_sm))
+                        .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+                        .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+                        <ui::Row in={card} gap={s8} align={.Middle} rigid>
+                          <Words text=>{"Dimension \{row_idx + 2}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
+                          <ui::Spacer />
+                          <DsButton
+                            app={app}
+                            label=>{if draft.role.get() == "goal" { "Role: Goal" } else { "Role: Guardrail" }}
+                            size={.Xs}
+                            tone={.Secondary}
+                            on_press=>{app.toggle_extra_metric_role(row_idx)}
+                          />
+                          <DsButton
+                            app={app}
+                            label=>{"Remove"}
+                            size={.Xs}
+                            tone={.Tertiary}
+                            on_press=>{app.remove_extra_metric(row_idx)}
+                          />
+                        </ui::Row>
+                        <ui::Row
+                          in={card}
+                          gap={s8}
+                          children={fn(r : view::View) -> Unit {
+                            let f1 = DsField(r, app, draft.field_name, placeholder="Metric name (e.g. error_rate_bps)", label="Metric")
+                            let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                            let f2 = DsField(r, app, draft.field_unit, placeholder="Unit", label="Unit")
+                            let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          }}
+                        />
+                        <ui::Row
+                          in={card}
+                          gap={s8}
+                          children={fn(r : view::View) -> Unit {
+                            let f1 = DsField(r, app, draft.field_baseline, placeholder="Baseline", label="Baseline")
+                            let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                            let f2 = DsField(r, app, draft.field_target, placeholder="Target / Bound", label="Target / Bound")
+                            let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          }}
+                        />
+                      })
+                      idx = idx + 1
+                    }
+                    <ui::Row in={ec} rigid>
+                      <DsButton app={app} label=>{"+ Add Metric Dimension"} size={.Xs} tone={.Secondary} on_press=>{app.add_extra_metric()} />
+                    </ui::Row>
+                  }}
+                />
+              },
+              at_once=true,
+            )
+          })
           <ui::Row
             in={d}
             gap={s8}
