@@ -2121,8 +2121,7 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
   let ev_sub = process.new_subject()
   events.subscribe(ctx.hub, process.self(), fn(d) {
     case d.event.workspace_id == ws_team_id {
-      True ->
-        process.send(ev_sub, d.event.workspace_id <> ":" <> d.event.kind)
+      True -> process.send(ev_sub, d.event.workspace_id <> ":" <> d.event.kind)
       False -> Nil
     }
   })
@@ -2269,7 +2268,12 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       #("authorization", "Bearer " <> alice_mcp_tok),
     ])
   assert alice_revoked_mcp.status == 401
-  assert workspace.accept_invite(ctx.workspaces, alice_inv2_tok, "gh:1001", "alice")
+  assert workspace.accept_invite(
+      ctx.workspaces,
+      alice_inv2_tok,
+      "gh:1001",
+      "alice",
+    )
     == Error(workspace.WsNotFound(
       "invite token is invalid, expired, or already used",
     ))
