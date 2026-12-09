@@ -347,6 +347,57 @@ pub fn build_prompt(loop: Loop, sol: Solution, run: BuildRun) -> String {
   <> "`, and report `pr_url`, `pr_number`, and verified `head_sha` via Open Loop MCP tool `run_report_pr`."
 }
 
+/// Prompt instructing the loop's Monoid Chat Agent to fix a failing check, merge conflict,
+/// or head SHA drift on an open pull request and re-confirm via `run_report_pr`.
+pub fn pr_feedback_prompt(
+  loop: Loop,
+  pr_number: Int,
+  run: BuildRun,
+  issue_kind: String,
+  detail: String,
+) -> String {
+  let pr_line = case loop.active_pr_url {
+    Some(url) -> "PR #" <> int.to_string(pr_number) <> " (" <> url <> ")"
+    None -> "PR #" <> int.to_string(pr_number)
+  }
+  let action_hint = case issue_kind {
+    "merge_conflict" ->
+      "Rebase or merge `"
+      <> loop.base_branch
+      <> "` into `"
+      <> run.branch
+      <> "`, resolve all merge conflicts, re-run verification tests, push the updated branch, and call `run_report_pr` with the new verified `head_sha`."
+    "head_moved" ->
+      "Inspect the latest commits on `"
+      <> run.branch
+      <> "`, ensure verification passes on the new head commit, and re-confirm via `run_report_pr` with the updated `head_sha`."
+    _ ->
+      "Inspect the failing checks on `"
+      <> run.branch
+      <> "`, fix the root cause, push the fix, and call `run_report_pr` with the new verified `head_sha`."
+  }
+  "Open Loop stage: PR FEEDBACK (loop_id="
+  <> loop.id
+  <> ", run_id="
+  <> run.id
+  <> ", cycle="
+  <> int.to_string(loop.cycle)
+  <> ")\nRepository: "
+  <> loop.repo
+  <> " (branch="
+  <> run.branch
+  <> ", base="
+  <> loop.base_branch
+  <> ")\nPull Request: "
+  <> pr_line
+  <> "\nIssue ("
+  <> issue_kind
+  <> "): "
+  <> detail
+  <> "\n\n"
+  <> action_hint
+}
+
 /// Prompt instructing the loop's Monoid Chat Agent to measure post-merge impact and submit a reflection.
 pub fn reflect_prompt(
   loop: Loop,

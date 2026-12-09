@@ -57,6 +57,8 @@ pub fn run(version: String) -> Bool {
       monoid_chat: None,
       monoid_chat_url: None,
       wait: None,
+      last_prompt_at_ms: None,
+      prompt_retry_count: 0,
       created_at_ms: 1000,
       updated_at_ms: 1000,
     )

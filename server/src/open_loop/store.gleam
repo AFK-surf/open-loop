@@ -524,7 +524,11 @@ fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
       let #(res, skipped) =
         list_entities(data_dir <> "/loops", model.loop_decoder())
       process.send(reply, res)
-      actor.continue(StoreState(..state, active_skipped_records: skipped))
+      let next_skipped = case res {
+        Ok(_) -> skipped
+        Error(_) -> int.max(1, state.active_skipped_records)
+      }
+      actor.continue(StoreState(..state, active_skipped_records: next_skipped))
     }
     PutSignal(s, reply) -> {
       process.send(

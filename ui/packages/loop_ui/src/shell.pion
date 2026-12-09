@@ -575,8 +575,9 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App, show_rail : Bool) -
       />
       HLine(col, app)
 
-      // Pinned Error Notice directly under top bar (always visible regardless of scroll)
+      // Pinned Error & Invite Confirmation Banners directly under top bar
       DsErrorBanner(col, app, inset_x=s20, inset_y=s12)
+      build_invite_confirm_banner(col, app, inset_x=s20, inset_y=s10, mobile=false)
 
       // Split Body: Centered Reading Canvas + 0.5px Divider + 240px Properties Rail
       let _ = col.box(fn(body_wrap : view::View) -> Unit {
@@ -932,6 +933,7 @@ fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
           </ui::Col>
 
           DsErrorBanner(col, app)
+          build_invite_confirm_banner(col, app, mobile=true)
 
           // Native iOS InsetGrouped List Card
           let _ = col.box(fn(slot : view::View) -> Unit {
@@ -1055,6 +1057,7 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
         children={fn(col : view::View) -> Unit {
           // Rendered at top of mobile scroll feed
           DsErrorBanner(col, app)
+          build_invite_confirm_banner(col, app, mobile=true)
 
           let _ = col.box(fn(slot : view::View) -> Unit {
             slot.pick(
@@ -1281,6 +1284,72 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
 // ══════════════════════════════════════════════════════════════════════════════
 // SHARED CAUSAL WORKFLOW COMPONENTS (Active PR Card + Vertical Spine)
 // ══════════════════════════════════════════════════════════════════════════════
+fn build_invite_confirm_banner(
+  parent : view::View,
+  app : App,
+  inset_x~ : Double = 0.0,
+  inset_y~ : Double = 0.0,
+  mobile~ : Bool = false,
+) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    slot.pick(
+      fn() {
+        let rev = app.invite_preview_rev.get()
+        match app.invite_preview_data.v {
+          Some(p) => "\{rev}:\{p.workspace_id}:\{p.already_member}"
+          None => ""
+        }
+      },
+      fn(host : view::View, _key : String) -> Unit {
+        match app.invite_preview_data.v {
+          None => ()
+          Some(prev) => {
+            let body_sz = if mobile { tm_base } else { t_base }
+            let sub_sz = if mobile { tm_sm } else { t_sm }
+            let rad = if mobile { r_mobile_group } else { r_md }
+            let title = if prev.already_member {
+              "Already a member of \{prev.workspace_name}"
+            } else {
+              "Join workspace \{prev.workspace_name}?"
+            }
+            let members_lbl = if prev.member_count == 1L {
+              "1 member"
+            } else {
+              "\{prev.member_count} members"
+            }
+            let detail = if prev.already_member {
+              "This invite is for \{prev.workspace_name} (\{members_lbl}). Switch to this workspace?"
+            } else {
+              "\{members_lbl}. All workspace members share equal access to loops, connected stations, and GitHub installations."
+            }
+            let confirm_lbl = if prev.already_member { "Switch Workspace" } else { "Join Workspace" }
+            let _ = host.box(fn(wrap : view::View) -> Unit {
+              if inset_x > 0.0 || inset_y > 0.0 {
+                let _ = wrap.padding(view::Live::Is((inset_x, inset_y, inset_x, 0.0)))
+              }
+              let _ = wrap.box(fn(card : view::View) -> Unit {
+                let _ = card
+                .padding(view::Live::Is((s12, s10, s12, s10)))
+                .gap(view::Live::Is(s8))
+                .radius(view::Live::Is(rad))
+                .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+                .edge(view::Live::By(fn() { (border_w, pal(app).border_strong) }))
+                <ui::Row in={card} gap={s8} align={.Middle} rigid>
+                  <Words text=>{title} size={body_sz} weight={500} ink=>{pal(app).text_primary} shrinks />
+                  <ui::Spacer />
+                  <DsButton app={app} label=>{"Cancel"} size={.Xs} tone={.Secondary} on_press=>{app.dismiss_pending_invite()} />
+                  <DsButton app={app} label=>{confirm_lbl} size={.Xs} tone={.Primary} on_press=>{app.confirm_pending_invite()} />
+                </ui::Row>
+                <Words in={card} text=>{detail} size={sub_sz} ink=>{pal(app).text_secondary} wrap />
+              })
+            })
+          }
+        }
+      },
+    )
+  })
+}
+
 fn build_wait_status_card(
   parent : view::View,
   app : App,
@@ -1293,6 +1362,8 @@ fn build_wait_status_card(
   || item.wait_code == "pr_merge_conflict"
   || item.wait_code == "station_offline"
   || item.wait_code == "chat_missing"
+  || item.wait_code == "agent_unresponsive"
+  || item.wait_code == "github_rate_limited"
   || item.wait_code == "blocked"
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
@@ -1318,6 +1389,10 @@ fn build_wait_status_card(
         <DsButton app={app} label=>{"Connect GitHub"} size={.Xs} tone={.Primary} on_press=>{app.open_github_settings()} />
       } else if item.wait_code == "station_offline" {
         <DsButton app={app} label=>{"Stations"} size={.Xs} tone={.Secondary} on_press=>{app.open_monoid()} />
+      } else if item.wait_code == "chat_missing" {
+        <DsButton app={app} label=>{"Rebind Session"} size={.Xs} tone={.Primary} disabled=>{app.is_busy()} on_press=>{app.rebind_selected_chat()} />
+      } else if item.wait_code == "agent_unresponsive" {
+        <DsButton app={app} label=>{"Run Now"} size={.Xs} tone={.Primary} disabled=>{app.is_busy()} on_press=>{app.advance_selected()} />
       }
     </ui::Row>
     <Words in={card} text=>{detail_txt} size={sub_sz} ink=>{pal(app).text_secondary} wrap />

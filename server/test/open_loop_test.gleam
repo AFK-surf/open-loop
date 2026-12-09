@@ -81,6 +81,8 @@ fn sample_loop() -> Loop {
     monoid_chat: None,
     monoid_chat_url: None,
     wait: None,
+    last_prompt_at_ms: None,
+    prompt_retry_count: 0,
     created_at_ms: 1000,
     updated_at_ms: 1000,
   )
@@ -2619,8 +2621,10 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(g_tools) == 34
+  assert list.length(g_tools) == 36
   assert list.contains(g_tools, "workspace_create")
+  assert list.contains(g_tools, "workspace_invite_preview")
+  assert list.contains(g_tools, "loop_rebind_chat")
 
   let m_list_resp =
     http_req(ctx, ghttp.Post, "/mcp", list_body, [
@@ -3674,4 +3678,219 @@ pub fn storage_migration_quarantine_readyz_and_persistent_wait_test() {
   assert sug_resp.status == 201
   let assert Ok(after_loop) = store.get_loop(ctx.store, loop_id)
   assert after_loop.wait == None
+}
+
+pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
+  // 1. P1-9: Rate-limit Retry-After parsing and production cadence floor (>= 30s)
+  assert vcs.parse_rate_limit_retry_sec(
+      "GitHub rate limit exceeded; retry after 42s",
+    )
+    == Some(42)
+  assert vcs.parse_rate_limit_retry_sec("GitHub merge_pr rejected (HTTP 500)")
+    == None
+
+  let spy_sub = process.new_subject()
+  let spy_monoid =
+    monoid.MonoidClient(
+      name: "spy_mcp",
+      ensure_chat: fn(loop, _prompt) {
+        let ref_id = "monoid://spy/" <> loop.id <> "/" <> random_hex(6)
+        process.send(spy_sub, "ensure:" <> ref_id)
+        Ok(#(ref_id, None))
+      },
+      send_turn: fn(chat_ref, prompt) {
+        process.send(spy_sub, "turn:" <> chat_ref <> "|" <> prompt)
+        Ok(Nil)
+      },
+      resolve_chat_url: fn(_loop) { Ok(None) },
+      archive_chat: fn(_ref) { Ok(Nil) },
+    )
+  let conflict_vcs =
+    vcs.VcsProvider(
+      name: "github",
+      web_origin: "https://github.com",
+      can_merge_repo: fn(_ws, _repo) { True },
+      open_pr: fn(_ws, _spec) { Error("unused") },
+      get_pr_status: fn(_ws, _repo, _pr_num) {
+        Ok(vcs.PrOpen(
+          head_sha: Some("1111111111111111111111111111111111111111"),
+          head_ref: Some("open-loop/branch-1"),
+          base_ref: Some("main"),
+          head_repo: Some("acme/web"),
+          base_repo: Some("acme/web"),
+          draft: False,
+          mergeable: Some(False),
+          mergeable_state: Some("dirty"),
+        ))
+      },
+      get_checks_status: fn(_ws, _repo, _sha) { Ok(vcs.ChecksPassed) },
+      merge_pr: fn(_ws, _repo, _num, _title, _sha) {
+        Error("GitHub rate limit exceeded; retry after 90s")
+      },
+    )
+  let #(ctx, _) = start_test_ctx_custom(None, spy_monoid, conflict_vcs)
+
+  // Non-dry-run mode rejects cadence_seconds < 30 (except 0 = manual)
+  let bad_cad =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Fast Poll\",\"repo\":\"acme/web\",\"metric_name\":\"ms\",\"baseline_value\":100,\"target_value\":50,\"cadence_seconds\":5}",
+      json_headers(),
+    )
+  assert bad_cad.status == 400
+
+  let create_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Hardening Loop\",\"repo\":\"acme/web\",\"metric_name\":\"ms\",\"baseline_value\":100,\"target_value\":50,\"cadence_seconds\":30}",
+      json_headers(),
+    )
+  assert create_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(create_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+
+  // 2. P1-2: Initial advance binds chat & stamps last_prompt_at_ms; overdue SLA triggers watchdog reminder then agent_unresponsive
+  let adv0 =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv0.status == 200
+  let assert Ok(ensure_ev) = process.receive(spy_sub, 1000)
+  assert string.starts_with(ensure_ev, "ensure:")
+  let assert Ok(l0) = store.get_loop(ctx.store, loop_id)
+  assert option.is_some(l0.last_prompt_at_ms)
+
+  // Simulate SLA expiry (> 30 min ago) via real autonomous OTP Tick:
+  // (a) retry_count=0 -> sends [Reminder #1] and increments prompt_retry_count to 1
+  let stale_ts = auth.now_ms() - 2_000_000
+  let wd_loop_1 =
+    Loop(
+      ..l0,
+      id: "loop_wd_retry",
+      cadence_ms: 40,
+      monoid_chat: Some("monoid://spy/wd/1"),
+      last_prompt_at_ms: Some(stale_ts),
+      prompt_retry_count: 0,
+      wait: None,
+    )
+  let assert Ok(_) = store.put_loop(ctx.store, wd_loop_1)
+  let assert Ok(_) = registry.worker_for(ctx.registry, "loop_wd_retry")
+  let assert Ok(rem_msg) = process.receive(spy_sub, 1000)
+  assert string.contains(rem_msg, "[Reminder #1]")
+  let assert Ok(wd_after_1) = store.get_loop(ctx.store, "loop_wd_retry")
+  assert wd_after_1.prompt_retry_count == 1
+  let _ = http_req(ctx, ghttp.Post, "/api/v1/loops/loop_wd_retry/pause", "", [])
+
+  // (b) retry_count=2 (budget exhausted) -> autonomous Tick marks wait.code == "agent_unresponsive" without spamming chat
+  let wd_loop_2 =
+    Loop(
+      ..l0,
+      id: "loop_wd_unresp",
+      cadence_ms: 40,
+      monoid_chat: Some("monoid://spy/wd/2"),
+      last_prompt_at_ms: Some(stale_ts),
+      prompt_retry_count: 2,
+      wait: None,
+    )
+  let assert Ok(_) = store.put_loop(ctx.store, wd_loop_2)
+  let assert Ok(_) = registry.worker_for(ctx.registry, "loop_wd_unresp")
+  process.sleep(150)
+  let assert Ok(wd_after_2) = store.get_loop(ctx.store, "loop_wd_unresp")
+  assert case wd_after_2.wait {
+    Some(w) -> w.code == "agent_unresponsive"
+    None -> False
+  }
+  let _ =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/loop_wd_unresp/pause", "", [])
+  assert process.receive(spy_sub, 50) == Error(Nil)
+
+  // Manual rebind_chat (P1-4) attaches a brand-new chat ref and resets prompt_retry_count
+  let old_chat = l0.monoid_chat
+  let rebind_resp =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/rebind", "", [])
+  assert rebind_resp.status == 200
+  let assert Ok(rebind_ev) = process.receive(spy_sub, 1000)
+  assert string.starts_with(rebind_ev, "ensure:")
+  let assert Ok(l_rebound) = store.get_loop(ctx.store, loop_id)
+  assert l_rebound.monoid_chat != old_chat
+  assert l_rebound.prompt_retry_count == 0
+
+  // 3. P1-3: Merge conflict in AwaitingPrReview notifies Monoid chat with PR FEEDBACK prompt (deduped)
+  let sha1 = "1111111111111111111111111111111111111111"
+  let run_id = "run_conflict_test"
+  let assert Ok(_) =
+    store.put_run(
+      ctx.store,
+      model.BuildRun(
+        id: run_id,
+        loop_id:,
+        solution_id: "sol_1",
+        cycle: 1,
+        branch: "open-loop/branch-1",
+        status: "pr_opened",
+        monoid_chat: l_rebound.monoid_chat,
+        head_sha: Some(sha1),
+        pr_url: Some("https://github.com/acme/web/pull/44"),
+        pr_number: Some(44),
+        merge_commit_sha: None,
+        test_summary: "opened",
+        metric_before: 100,
+        metrics_before: dict.new(),
+        log_excerpt: "",
+        started_at_ms: 1000,
+        finished_at_ms: Some(2000),
+      ),
+    )
+  let assert Ok(_) =
+    store.put_loop(
+      ctx.store,
+      Loop(
+        ..l_rebound,
+        stage: AwaitingPrReview,
+        active_pr_url: Some("https://github.com/acme/web/pull/44"),
+        active_pr_number: Some(44),
+      ),
+    )
+  let poll1 =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert poll1.status == 409
+  assert string.contains(simulate.read_body(poll1), "merge conflict")
+  let assert Ok(fb_msg) = process.receive(spy_sub, 1000)
+  assert string.contains(fb_msg, "PR FEEDBACK")
+  assert string.contains(fb_msg, "merge_conflict")
+  let assert Ok(l_conf) = store.get_loop(ctx.store, loop_id)
+  assert case l_conf.wait {
+    Some(w) -> w.code == "pr_merge_conflict"
+    None -> False
+  }
+  // Second poll with identical conflict does NOT spam Monoid chat again
+  let poll2 =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert poll2.status == 409
+  assert process.receive(spy_sub, 150) == Error(Nil)
+
+  // 4. P1-10: Invite preview returns workspace metadata without joining, then accept joins
+  let assert Ok(ws_team) =
+    workspace.create(ctx.workspaces, "Platform Core", "gh:101", "alice")
+  let assert Ok(#(_inv, inv_tok)) =
+    workspace.create_invite(ctx.workspaces, ws_team.id, "gh:101")
+  let assert Ok(prev1) =
+    workspace.preview_invite(ctx.workspaces, inv_tok, "gh:202")
+  assert prev1.workspace_id == ws_team.id
+  assert prev1.workspace_name == "Platform Core"
+  assert prev1.member_count == 1
+  assert prev1.already_member == False
+  assert workspace.is_member(ctx.workspaces, ws_team.id, "gh:202") == False
+
+  let assert Ok(_) =
+    workspace.accept_invite(ctx.workspaces, inv_tok, "gh:202", "bob")
+  let assert Ok(prev2) =
+    workspace.preview_invite(ctx.workspaces, inv_tok, "gh:202")
+  assert prev2.already_member == True
+  assert prev2.member_count == 2
 }
