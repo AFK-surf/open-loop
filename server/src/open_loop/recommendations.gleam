@@ -82,10 +82,16 @@ pub fn supervised(
   archive_chat: fn(String) -> Result(Nil, String),
 ) -> supervision.ChildSpecification(RecommendationsStore) {
   supervision.worker(fn() {
-    actor.new_with_initialiser(1000, fn(self) {
+    actor.new_with_initialiser(1000, fn(named) {
+      // Timer and archive replies belong to this process, even after a restart
+      // registers the same name again.
+      let self = process.new_subject()
+      let selector =
+        process.new_selector() |> process.select(named) |> process.select(self)
       let _ = process.send_after(self, sweep_interval_ms, Sweep)
       Ok(
         actor.initialised(State(dict.new(), self, archive_chat))
+        |> actor.selecting(selector)
         |> actor.returning(from_name(name)),
       )
     })
