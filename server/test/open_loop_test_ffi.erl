@@ -100,7 +100,7 @@ read_ws_frame(Sock, Buf, TimeoutMs) when byte_size(Buf) < 2 ->
         {ok, Chunk} -> read_ws_frame(Sock, <<Buf/binary, Chunk/binary>>, TimeoutMs);
         {error, Reason} -> {error, Reason}
     end;
-read_ws_frame(Sock, <<_Fin:1, _Rsv:3, _Opcode:4, 0:1, Len0:7, Rest/binary>> = Buf, TimeoutMs) ->
+read_ws_frame(Sock, <<_Fin:1, _Rsv:3, Opcode:4, 0:1, Len0:7, Rest/binary>> = Buf, TimeoutMs) ->
     case decode_len(Len0, Rest) of
         need_more ->
             case gen_tcp:recv(Sock, 0, TimeoutMs) of
@@ -109,7 +109,10 @@ read_ws_frame(Sock, <<_Fin:1, _Rsv:3, _Opcode:4, 0:1, Len0:7, Rest/binary>> = Bu
             end;
         {ok, Len, AfterLen} when byte_size(AfterLen) >= Len ->
             <<Payload:Len/binary, Tail/binary>> = AfterLen,
-            {ok, Payload, Tail};
+            case Opcode of
+                8 -> {error, closed};
+                _ -> {ok, Payload, Tail}
+            end;
         {ok, _Len, _AfterLen} ->
             case gen_tcp:recv(Sock, 0, TimeoutMs) of
                 {ok, Chunk} -> read_ws_frame(Sock, <<Buf/binary, Chunk/binary>>, TimeoutMs);

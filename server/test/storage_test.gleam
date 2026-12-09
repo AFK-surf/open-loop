@@ -1,0 +1,459 @@
+import gleam/bit_array
+import gleam/dict
+import gleam/erlang/process
+import gleam/json
+import gleam/list
+import gleam/option.{None, Some}
+import gleam/result
+import gleam/string
+import open_loop/model
+import open_loop/storage/local_fs
+import open_loop/storage/port
+import open_loop/storage/s3.{Config}
+import open_loop/storage/s3_sigv4.{Credentials, Request}
+import open_loop/storage/s3_xml
+import open_loop/store
+import open_loop/workspace
+import s3_loopback
+
+pub fn s3_sigv4_aws_examples_test() {
+  // https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html
+  let credentials =
+    Credentials(
+      "AKIAIOSFODNN7EXAMPLE",
+      "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      None,
+    )
+  let empty = s3_sigv4.hash(<<>>)
+  let headers =
+    s3_sigv4.sign(
+      Request(
+        "GET",
+        "examplebucket.s3.amazonaws.com",
+        "/test.txt",
+        [],
+        [#("Range", "bytes=0-9")],
+        empty,
+      ),
+      credentials,
+      "us-east-1",
+      "20130524T000000Z",
+    )
+  assert signature(headers)
+    == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+  let headers =
+    s3_sigv4.sign(
+      Request(
+        "GET",
+        "examplebucket.s3.amazonaws.com",
+        "/",
+        [#("prefix", "J"), #("max-keys", "2")],
+        [],
+        empty,
+      ),
+      credentials,
+      "us-east-1",
+      "20130524T000000Z",
+    )
+  assert signature(headers)
+    == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+pub fn s3_sigv4_conditional_headers_and_encoding_test() {
+  assert s3_sigv4.canonical_query([#("z", "a b"), #("é", "/+%"), #("z", "&")])
+    == "%C3%A9=%2F%2B%25&z=%26&z=a%20b"
+  assert s3_sigv4.encode_path("/a/é +%") == "/a/%C3%A9%20%2B%25"
+  let request =
+    Request(
+      "PUT",
+      "example.com",
+      "/test",
+      [],
+      [#("X-Amz-Meta-Demo", "  one\t two "), #("If-Match", "\"expected\"")],
+      s3_sigv4.hash(<<"data":utf8>>),
+    )
+  let creds = Credentials("access", "secret", Some("short-lived/+"))
+  let headers = s3_sigv4.sign(request, creds, "auto", "20260102T030405Z")
+  assert list.key_find(headers, "x-amz-security-token") == Ok("short-lived/+")
+  let assert Ok(auth) = list.key_find(headers, "authorization")
+  assert string.contains(
+    auth,
+    "SignedHeaders=host;if-match;x-amz-content-sha256;x-amz-date;x-amz-meta-demo;x-amz-security-token,",
+  )
+  let changed =
+    Request(..request, headers: [
+      #("if-match", "\"other\""),
+      #("x-amz-meta-demo", "one two"),
+    ])
+  assert signature(headers)
+    != signature(s3_sigv4.sign(changed, creds, "auto", "20260102T030405Z"))
+  let reordered =
+    Request(..request, headers: [
+      #("if-match", "\"expected\""),
+      #("x-amz-meta-demo", "one two"),
+    ])
+  assert signature(headers)
+    == signature(s3_sigv4.sign(reordered, creds, "auto", "20260102T030405Z"))
+}
+
+fn signature(headers: List(#(String, String))) -> String {
+  let assert Ok(auth) = list.key_find(headers, "authorization")
+  let assert Ok(#(_, signature)) = string.split_once(auth, "Signature=")
+  signature
+}
+
+pub fn s3_xml_list_and_error_test() {
+  let data =
+    "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    <> "<IsTruncated>true</IsTruncated><NextContinuationToken>abc+/=&amp;&#x41;</NextContinuationToken>"
+    <> "<Contents><Key>some/a&amp;b&lt;&#9731;</Key><Size>24</Size>"
+    <> "<LastModified>1970-01-01T00:00:01.234Z</LastModified></Contents>"
+    <> "<CommonPrefixes><Prefix>some/&#x3b2;/</Prefix></CommonPrefixes></ListBucketResult>"
+  let assert Ok(page) = s3_xml.parse_list(data)
+  assert page.objects == [s3_xml.Object("some/a&b<☃", 24, 1234)]
+  assert page.prefixes == ["some/β/"]
+  assert page.next == Some("abc+/=&A")
+  assert !page.url_encoded
+  assert s3_xml.parse_error(
+      "<Error><Code>Denied</Code><Message>&quot;x&apos;&gt; &amp;amp;</Message></Error>",
+    )
+    == #("Denied", "\"x'> &amp;")
+  assert result.is_error(s3_xml.parse_list(
+    "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+  ))
+}
+
+pub fn s3_storage_cas_and_loopback_test() {
+  let #(server, endpoint) = s3_loopback.start(1)
+  let storage = s3_loopback.storage(endpoint, "namespace+%/β")
+  assert storage.test_connection() == Ok("s3")
+  assert storage.mkdir_p("records") == Ok(Nil)
+  assert storage.list("records") == Ok([])
+  let assert Ok(first) =
+    storage.write_atomic("records/β +%&.json", <<"one":utf8>>)
+  assert string.starts_with(first, "\"")
+  assert storage.read_object("records/β +%&.json")
+    == Ok(port.StoredObject(<<"one":utf8>>, first))
+  let assert Ok(second) =
+    storage.put_if_match("records/β +%&.json", first, <<"two":utf8>>)
+  let before = s3_loopback.requests(server)
+  assert storage.put_if_match("records/β +%&.json", first, <<"stale":utf8>>)
+    == Error(port.PreconditionFailed)
+  assert s3_loopback.requests(server) == before + 1
+  assert storage.read_object("records/β +%&.json")
+    == Ok(port.StoredObject(<<"two":utf8>>, second))
+  assert storage.put_if_none_match("records/β +%&.json", <<>>)
+    == Error(port.PreconditionFailed)
+  let assert Ok(_) = storage.put_if_none_match("records/alpha", <<"a":utf8>>)
+  let assert Ok(_) =
+    storage.write_atomic("records/nested/child", <<"sub":utf8>>)
+  let assert Ok(_) =
+    storage.write_atomic("records/draft.tmp.0123456789ab", <<>>)
+  let assert Ok(_) = storage.write_atomic("records-other/unrelated", <<>>)
+  let assert Ok(entries) = storage.list("records")
+  assert list.map(entries, fn(e) { #(e.path, e.is_dir, e.size) })
+    == [
+      #("records/alpha", False, 1),
+      #("records/nested", True, 0),
+      #("records/β +%&.json", False, 3),
+    ]
+  assert storage.delete("records/alpha") == Ok(Nil)
+  assert storage.delete("records/alpha") == Error(port.NotFound)
+  assert storage.read_object("records/alpha") == Error(port.NotFound)
+  assert_invalid_paths(storage)
+  s3_loopback.stop(server)
+}
+
+pub fn s3_signature_rejection_and_retry_test() {
+  let #(server, endpoint) = s3_loopback.start(1)
+  let storage = s3_loopback.storage(endpoint, "")
+  let assert Ok(bad_key) =
+    s3.new(Config(
+      endpoint:,
+      region: "auto",
+      bucket: "test-bucket",
+      prefix: "",
+      path_style: True,
+      credentials: Credentials(
+        s3_loopback.access_key,
+        "wrong-signing-key",
+        Some(s3_loopback.session_token),
+      ),
+    ))
+  assert bad_key.test_connection() == Error(port.PermissionDenied)
+  let before = s3_loopback.requests(server)
+  s3_loopback.fail_next(server, 3, 503)
+  assert storage.test_connection() == Ok("s3")
+  assert s3_loopback.requests(server) == before + 4
+  s3_loopback.fail_next(server, 1, 429)
+  let before = s3_loopback.requests(server)
+  assert storage.put_if_none_match("new.json", <<>>)
+    == Error(port.IoError("S3 HTTP 429"))
+  assert s3_loopback.requests(server) == before + 1
+  assert storage.read_object("new.json") == Error(port.NotFound)
+  s3_loopback.stop(server)
+}
+
+pub fn local_storage_path_etag_and_cas_test() {
+  let root = "/tmp/open-loop-storage-" <> random_hex(12)
+  let storage = local_fs.new("local://" <> root)
+  assert storage.test_connection() == Ok("local")
+  assert storage.mkdir_p("records") == Ok(Nil)
+  assert storage.put_if_match("records/a.json", "missing", <<>>)
+    == Error(port.PreconditionFailed)
+  let assert Ok(old) =
+    storage.put_if_none_match("records/a.json", <<"hello":utf8>>)
+  assert old
+    == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+  assert storage.put_if_none_match("records/a.json", <<>>)
+    == Error(port.PreconditionFailed)
+  let reply = process.new_subject()
+  let lock = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let top = local_fs.new(root)
+      process.send(
+        reply,
+        top.put_if_match("records/a.json", old, <<"replacement one":utf8>>),
+      )
+      process.send(lock, Nil)
+    })
+  process.send(
+    reply,
+    storage.put_if_match("records/a.json", old, <<"replacement two":utf8>>),
+  )
+  let assert Ok(a) = process.receive(reply, 1000)
+  let assert Ok(b) = process.receive(reply, 1000)
+  let assert Ok(_) = process.receive(lock, 1000)
+  assert exactly_one_success(a, b, port.PreconditionFailed)
+  let assert Ok(_) =
+    storage.write_atomic("records/file.json.tmp.0123456789ab", <<>>)
+  let assert Ok(entries) = storage.list("records")
+  assert list.map(entries, fn(entry) { entry.path }) == ["records/a.json"]
+  assert storage.read_object("records/file.json.tmp.0123456789ab")
+    == Error(port.NotFound)
+  assert_invalid_paths(storage)
+  assert storage.delete("records/a.json") == Ok(Nil)
+  assert storage.delete("records/a.json") == Error(port.NotFound)
+  let _ = remove_root(root)
+}
+
+fn assert_invalid_paths(storage: port.Storage) -> Nil {
+  list.each(
+    ["", "/absolute", "a//b", "a/.", "a/../b", "a\\b", "a/\u{0000}", "a/"],
+    fn(path) {
+      assert storage.list(path) == Error(port.InvalidPath(path))
+      assert storage.read_object(path) == Error(port.InvalidPath(path))
+      assert storage.write_atomic(path, <<>>) == Error(port.InvalidPath(path))
+      assert storage.put_if_match(path, "etag", <<>>)
+        == Error(port.InvalidPath(path))
+      assert storage.put_if_none_match(path, <<>>)
+        == Error(port.InvalidPath(path))
+      assert storage.delete(path) == Error(port.InvalidPath(path))
+      assert storage.mkdir_p(path) == Error(port.InvalidPath(path))
+    },
+  )
+}
+
+pub fn dual_instance_s3_ssot_test() {
+  let #(server, endpoint) = s3_loopback.start(1)
+  let a = s3_loopback.storage(endpoint, "shared")
+  let b = s3_loopback.storage(endpoint, "shared")
+  let assert Ok(sa) = store.start_with_storage(a, None)
+  let assert Ok(sb) = store.start_with_storage(b, None)
+  let assert Ok(wa) = workspace.start_with_storage(a)
+  let assert Ok(wb) = workspace.start_with_storage(b)
+  let assert Ok(team) = workspace.create(wa.data, "Shared team", "gh:1", "ada")
+  assert workspace.get(wb.data, team.id) == Ok(team)
+  let assert Ok(#(invite, plaintext_invite)) =
+    workspace.create_invite(wa.data, team.id, "gh:1")
+  let assert Ok(preview) =
+    workspace.preview_invite(wb.data, plaintext_invite, "gh:2")
+  assert preview.workspace_id == team.id
+  let assert Ok(_) =
+    workspace.accept_invite(wb.data, plaintext_invite, "gh:2", "lin")
+  assert workspace.is_member(wa.data, team.id, "gh:2")
+  let assert Ok(#(token, plaintext)) =
+    workspace.create_token(wa.data, team.id, workspace.McpToken, "api", "gh:1")
+  let assert Ok(#(member_token, member_plaintext)) =
+    workspace.create_token(
+      wa.data,
+      team.id,
+      workspace.ConnectorToken,
+      "station",
+      "gh:2",
+    )
+  assert workspace.verify_token(wb.data, plaintext, workspace.McpToken)
+    == Some(#(team.id, token.id))
+  assert workspace.verify_token(
+      wb.data,
+      member_plaintext,
+      workspace.ConnectorToken,
+    )
+    == Some(#(team.id, member_token.id))
+  let assert Ok(_) =
+    workspace.bind_github_installation(
+      wa.data,
+      team.id,
+      123,
+      "Acme",
+      "Organization",
+      "gh:1",
+    )
+  assert option_is_some(workspace.find_github_installation_for_repo(
+    wb.data,
+    team.id,
+    "acme/demo",
+  ))
+
+  let loop = sample_loop(team.id)
+  assert store.put_loop(sa.data, loop) == Ok(loop)
+  let signal =
+    model.Signal(
+      "signal_fixture",
+      loop.id,
+      "manual",
+      "Observed",
+      Some(20),
+      dict.new(),
+      "info",
+      1,
+    )
+  assert store.put_signal(sa.data, signal) == Ok(signal)
+  assert store.list_signals(sb.data, loop.id) == Ok([signal])
+  assert store.health(sb.data).storage_mode == "s3"
+  let assert Ok(#(left, old)) = store.get_loop_with_etag(sa.data, loop.id)
+  let assert Ok(#(right, same)) = store.get_loop_with_etag(sb.data, loop.id)
+  assert old == same
+  let results = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      process.send(
+        results,
+        store.put_loop_if_match(
+          sa.data,
+          model.Loop(..left, current_value: 15),
+          old,
+        ),
+      )
+    })
+  let _ =
+    process.spawn(fn() {
+      process.send(
+        results,
+        store.put_loop_if_match(
+          sb.data,
+          model.Loop(..right, current_value: 16),
+          same,
+        ),
+      )
+    })
+  let assert Ok(first) = process.receive(results, 2000)
+  let assert Ok(second) = process.receive(results, 2000)
+  assert exactly_one_success(
+    first,
+    second,
+    store.Conflict("stored record has changed"),
+  )
+  let winner = case first {
+    Ok(w) -> Ok(w)
+    Error(_) -> second
+  }
+  assert store.get_loop(sa.data, loop.id) == winner
+  let assert Ok(next) =
+    store.update_loop_cas(sb.data, loop.id, fn(w) {
+      Ok(model.Loop(..w, current_value: 10))
+    })
+  assert next.current_value == 10
+
+  assert workspace.revoke_token(wa.data, team.id, token.id)
+    == Ok(workspace.McpToken)
+  assert workspace.verify_token(wb.data, plaintext, workspace.McpToken) == None
+  assert a.read_object("workspace_tokens/" <> token.token_hash <> ".json")
+    == Error(port.NotFound)
+  let assert Ok(#(_, disconnected)) =
+    workspace.remove_member(wa.data, team.id, "gh:2")
+  assert disconnected == [member_token.id]
+  assert !workspace.is_member(wb.data, team.id, "gh:2")
+  assert !workspace.is_token_active(wb.data, team.id, member_token.id)
+  assert workspace.verify_token(
+      wb.data,
+      member_plaintext,
+      workspace.ConnectorToken,
+    )
+    == None
+  assert a.read_object("workspace_invites/" <> invite.token_hash <> ".json")
+    == Error(port.NotFound)
+  s3_loopback.stop(server)
+}
+
+pub fn s3_workspace_migration_resumes_without_overwriting_test() {
+  let #(server, endpoint) = s3_loopback.start(1)
+  let a = s3_loopback.storage(endpoint, "legacy")
+  let b = s3_loopback.storage(endpoint, "legacy")
+  let legacy = fn(id, name) {
+    json.object([
+      #("id", json.string(id)),
+      #("name", json.string(name)),
+      #("created_by", json.string("gh:1")),
+      #("created_at_ms", json.int(1)),
+      #("updated_at_ms", json.int(1)),
+    ])
+  }
+  let partial = legacy("ws_already_copied", "Retained change") |> json.to_string
+  let old =
+    json.array(
+      [
+        legacy("ws_already_copied", "Older name"),
+        legacy("ws_legacy", "Imported"),
+      ],
+      fn(v) { v },
+    )
+    |> json.to_string
+  let assert Ok(_) =
+    a.write_atomic("workspaces/ws_already_copied.json", <<partial:utf8>>)
+  let assert Ok(_) = a.write_atomic("workspaces.json", <<old:utf8>>)
+  let assert Ok(first) = workspace.start_with_storage(a)
+  let assert Ok(second) = workspace.start_with_storage(b)
+  let assert Ok(imported) = workspace.get(second.data, "ws_legacy")
+  assert imported.name == "Imported"
+  let assert Ok(existing) = workspace.get(first.data, "ws_already_copied")
+  assert existing.name == "Retained change"
+  let assert Ok(archive) = a.read_object("workspaces.json.migrated")
+  assert bit_array.to_string(archive.bytes) == Ok(old)
+  assert a.read_object("workspaces.json") == Error(port.NotFound)
+  assert workspace.delete(second.data, imported.id) == Ok(Nil)
+  let assert Ok(third) = workspace.start_with_storage(a)
+  assert result.is_error(workspace.get(third.data, imported.id))
+  s3_loopback.stop(server)
+}
+
+fn option_is_some(value) {
+  case value {
+    Some(_) -> True
+    None -> False
+  }
+}
+
+fn exactly_one_success(a: Result(_, e), b: Result(_, e), expected: e) -> Bool {
+  case a, b {
+    Ok(_), Error(e) | Error(e), Ok(_) -> e == expected
+    _, _ -> False
+  }
+}
+
+fn sample_loop(workspace_id: String) -> model.Loop {
+  let raw =
+    "{\"id\":\"loop_fixture\",\"name\":\"Fixture\",\"repo\":\"acme/demo\","
+    <> "\"template\":\"custom\",\"stage\":\"observing\",\"metric_name\":\"ms\","
+    <> "\"target_value\":10,\"baseline_value\":20,\"current_value\":20,"
+    <> "\"cycle\":1,\"max_cycles\":5,\"active_pr_url\":null,\"created_at_ms\":1,\"updated_at_ms\":1}"
+  let assert Ok(loop) = json.parse(raw, model.legacy_loop_decoder(workspace_id))
+  model.Loop(..loop, schema_version: model.current_schema_version)
+}
+
+@external(erlang, "open_loop_ffi", "random_hex")
+fn random_hex(bytes: Int) -> String
+
+@external(erlang, "open_loop_ffi", "remove_dir_recursive")
+fn remove_root(root: String) -> Result(Nil, String)

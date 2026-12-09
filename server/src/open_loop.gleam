@@ -24,6 +24,7 @@ import open_loop/ops
 import open_loop/recommendations
 import open_loop/registry
 import open_loop/smoke
+import open_loop/storage/config as storage_config
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
@@ -126,6 +127,19 @@ fn start_server() -> Nil {
   }
   let data_dir =
     envoy.get("OPEN_LOOP_DATA_DIR") |> result.unwrap(".open-loop/data")
+  let storage = case storage_config.from_env(data_dir) {
+    Ok(storage) -> storage
+    Error(error) -> fail("invalid storage configuration: " <> error)
+  }
+  case storage.mode {
+    "s3" ->
+      case storage.test_connection() {
+        Ok(_) -> Nil
+        Error(error) ->
+          fail("S3 storage startup check failed: " <> string.inspect(error))
+      }
+    _ -> Nil
+  }
 
   let store_name = process.new_name("open_loop_store")
   let ws_name = process.new_name("open_loop_workspaces")
@@ -135,7 +149,7 @@ fn start_server() -> Nil {
   let rec_name = process.new_name("open_loop_recommendations")
   let reg_name = process.new_name("open_loop_registry")
 
-  let st = store.from_name(store_name)
+  let st = store.from_name_with_mode(store_name, storage.mode)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name(connector_name)
@@ -278,12 +292,12 @@ fn start_server() -> Nil {
   //   store -> workspaces -> [github_app] -> events -> connector -> registry -> workers -> mist
   let sup0 =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised_with_legacy_workspace(
-      data_dir,
-      store_name,
+    |> supervisor.add(store.supervised_with_storage(
+      storage,
       legacy_ws_opt,
+      store_name,
     ))
-    |> supervisor.add(workspace.supervised(data_dir, ws_name))
+    |> supervisor.add(workspace.supervised_with_storage(storage, ws_name))
   let sup1 = case gh_app_cfg {
     Some(cfg) -> supervisor.add(sup0, github_app.supervised(cfg, gh_app_name))
     None -> sup0
@@ -291,7 +305,7 @@ fn start_server() -> Nil {
   case
     sup1
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(connector.supervised(data_dir, connector_name))
+    |> supervisor.add(connector.supervised_with_storage(storage, connector_name))
     |> supervisor.add(recommendations.supervised(
       rec_name,
       monoid_client.archive_chat,
@@ -315,8 +329,8 @@ fn start_server() -> Nil {
           <> bind
           <> ":"
           <> int.to_string(port)
-          <> " (data: "
-          <> data_dir
+          <> " (storage: "
+          <> storage.mode
           <> ", monoid: "
           <> monoid_client.name
           <> ", vcs: "

@@ -71,6 +71,12 @@ pub fn serve(
             ws_id,
             ws_name,
             token_id,
+            fn() {
+              case token_id {
+                None -> True
+                Some(id) -> workspace.is_token_active(ctx.workspaces, ws_id, id)
+              }
+            },
           )
         }
       }
@@ -165,6 +171,7 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
             #("vcs_mode", json.string(ctx.vcs_mode)),
             #("monoid_mode", json.string(ctx.monoid_mode)),
             #("store_writable", json.bool(st.writable)),
+            #("storage_mode", json.string(st.storage_mode)),
             #("active_skipped_records", json.int(st.active_skipped_records)),
             #("quarantined_records", json.int(st.quarantined_records)),
             #("migrated_records", json.int(st.migrated_records)),

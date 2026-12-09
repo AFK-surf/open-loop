@@ -36,6 +36,7 @@ import open_loop/store
 import open_loop/vcs
 import open_loop/worker
 import open_loop/workspace
+import s3_loopback
 import wisp/simulate
 
 pub fn main() -> Nil {
@@ -2533,6 +2534,52 @@ pub fn auth_session_cookie_and_github_oauth_test() {
   assert string.contains(authed_body, "\"user\":\"Alice\"")
 
   let _ = remove_dir_erl(data_dir)
+}
+
+pub fn cross_replica_connector_revocation_closes_active_socket_test() {
+  let #(bucket, endpoint) = s3_loopback.start(10)
+  let assert Ok(a) =
+    workspace.start_with_storage(s3_loopback.storage(endpoint, "revocation"))
+  let assert Ok(b) =
+    workspace.start_with_storage(s3_loopback.storage(endpoint, "revocation"))
+  let assert Ok(w) = workspace.create(a.data, "Shared workspace", "gh:1", "ada")
+  let assert Ok(#(token, plaintext)) =
+    workspace.create_token(
+      a.data,
+      w.id,
+      workspace.ConnectorToken,
+      "station",
+      "gh:1",
+    )
+  let #(base, data_dir) =
+    start_test_ctx_full(
+      Some("test-admin"),
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let ctx = ops.Context(..base, workspaces: b.data)
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(http.serve(_, ctx, string.repeat("s", 64)))
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let assert Ok(sock) =
+    ws_connect_erl(port, "/v1/connect", "Bearer " <> plaintext)
+  let assert Ok(connected) = ws_recv_text_erl(sock, 2000)
+  assert string.contains(connected, "\"type\":\"connected\"")
+  assert workspace.revoke_token(a.data, w.id, token.id)
+    == Ok(workspace.ConnectorToken)
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\"post-revocation\",\"type\":\"request\",\"method\":\"task.index\"}",
+    )
+  assert ws_recv_text_erl(sock, 2000) == Error("closed")
+  ws_close_erl(sock)
+  let _ = remove_dir_erl(data_dir)
+  s3_loopback.stop(bucket)
 }
 
 pub fn monoid_connector_websocket_and_rpc_test() {
