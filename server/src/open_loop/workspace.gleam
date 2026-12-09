@@ -23,8 +23,8 @@ pub const local_workspace_id = "ws_local"
 pub const invite_ttl_ms = 604_800_000
 
 type ReadError {
-  ReadNotFound
-  ReadIoError(String)
+  NotFound
+  IoError(String)
 }
 
 pub type TokenKind {
@@ -1090,8 +1090,8 @@ fn store_path(data_dir: String) -> String {
 fn load_workspaces(data_dir: String) -> Result(List(Workspace), String) {
   let path = store_path(data_dir)
   case read_file(path) {
-    Error(ReadNotFound) -> Ok([])
-    Error(ReadIoError(msg)) -> Error("cannot read " <> path <> ": " <> msg)
+    Error(NotFound) -> Ok([])
+    Error(IoError(msg)) -> Error("cannot read " <> path <> ": " <> msg)
     Ok(bits) ->
       case bit_array.to_string(bits) {
         Error(_) -> Error("non-utf8 workspaces file: " <> path)
