@@ -437,5 +437,31 @@ test "URL path reflects UI state transitions and popstate restores UI state clea
   let _ = rapp.worker.drain(fn(ev : ApiEvent) -> Unit { rapp.on_event(ev) })
   rt.frames(12)
   debug_assert(rapp.error_banner.untracked() == "GitHub connection session expired. Please try again.", "root-path github_error must survive AuthLoaded")
+
+  // P1-10: Pending invite shows confirmation banner with Join Workspace & Cancel instead of silent auto-join
+  rapp.pending_invite.set("ol_inv_demo")
+  rapp.on_event(
+    ApiEvent::AuthLoaded({
+      auth_required: true,
+      authenticated: true,
+      user: "alice",
+      user_id: "gh:1001",
+      has_github: true,
+      has_token: true,
+      workspaces: [{ id: "ws_local", name: "Local", member_count: 1L }],
+      active_workspace: "ws_local",
+      vcs_mode: "github_app",
+      github_app_configured: true,
+      github_app_slug: "open-loop",
+    }),
+  )
+  let _ = rapp.worker.drain(fn(ev : ApiEvent) -> Unit { rapp.on_event(ev) })
+  rt.frames(12)
+  debug_assert(rapp.active_workspace_id.untracked() == "ws_local", "pending invite must NOT auto-switch workspace before confirmation")
+  debug_assert(has_text(rt, "Join Workspace") && has_text(rt, "Cancel"), "invite confirmation banner must show explicit Join Workspace and Cancel actions")
+  lg::assert_apple_ui(rt, label="open_loop_invite_confirm_desktop")
+  rapp.dismiss_pending_invite()
+  rt.frames(6)
+  debug_assert(!has_text(rt, "Join Workspace"), "dismissing invite confirmation clears banner")
   rt.dispose()
 }

@@ -97,6 +97,15 @@ test "decode_loop_detail, sparkline_bars, and decode_error_message work end-to-e
     == "Awaiting manual merge review",
     "decode_advance_status maps awaiting_manual_pr_merge action",
   )
+  debug_assert(
+    wait_heading("agent_unresponsive") == "Workspace agent not responding"
+    && wait_heading("github_rate_limited") == "GitHub rate limit reached",
+    "wait_heading maps watchdog and rate-limit wait codes",
+  )
+  match decode_invite_preview("{\"workspace_id\":\"ws_team\",\"workspace_name\":\"Core Team\",\"member_count\":3,\"already_member\":false,\"expires_at_ms\":12345}") {
+    Ok(p) => debug_assert(p.workspace_id == "ws_team" && p.workspace_name == "Core Team" && p.member_count == 3L && !p.already_member, "decode_invite_preview fields match")
+    Err(e) => debug_assert(false, e)
+  }
 }
 
 test "decode_auth_status parses GitHub and token providers cleanly" {

@@ -157,6 +157,16 @@ pub fn all() -> List(Op) {
       run: run_workspace_create,
     ),
     Op(
+      id: "workspace.invite_preview",
+      mcp_name: "workspace_invite_preview",
+      method: Post,
+      path: "/api/v1/workspaces/invites/preview",
+      success_status: 200,
+      summary: "Preview a workspace invite token (workspace name and member count) without joining",
+      params: [Param("token", Body, Str, True, "Plaintext invite token")],
+      run: run_workspace_invite_preview,
+    ),
+    Op(
       id: "workspace.invite_accept",
       mcp_name: "workspace_invite_accept",
       method: Post,
@@ -473,6 +483,16 @@ pub fn all() -> List(Op) {
       summary: "Advance a loop by one pipeline step (auto-merges PR when merge_policy=auto)",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_advance,
+    ),
+    Op(
+      id: "loop.rebind_chat",
+      mcp_name: "loop_rebind_chat",
+      method: Post,
+      path: "/api/v1/loops/{id}/rebind",
+      success_status: 200,
+      summary: "Rebind a loop to a fresh Monoid agent session on an online workspace station",
+      params: [Param("id", Path, Str, True, "Loop identifier")],
+      run: run_loop_rebind_chat,
     ),
     Op(
       id: "signal.ingest",
@@ -1135,6 +1155,32 @@ fn run_workspace_invite_create(
   ))
 }
 
+fn run_workspace_invite_preview(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use token <- result.try(req_string_bounded(args, "token", 200))
+  let user_id = case ctx.actor {
+    User(uid, _) -> uid
+    _ -> ""
+  }
+  use preview <- result.try(
+    workspace.preview_invite(ctx.workspaces, token, user_id)
+    |> result.map_error(map_ws_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("workspace_id", json.string(preview.workspace_id)),
+      #("workspace_name", json.string(preview.workspace_name)),
+      #("member_count", json.int(preview.member_count)),
+      #("already_member", json.bool(preview.already_member)),
+      #("expires_at_ms", json.int(preview.expires_at_ms)),
+    ]),
+  ))
+}
+
 fn run_workspace_invite_accept(
   ctx: Context,
   args: Dict(String, Dynamic),
@@ -1351,11 +1397,24 @@ fn run_loop_create(
   })
   use cadence_opt <- result.try(opt_int(args, "cadence_seconds"))
   let cadence_seconds = cadence_opt |> option.unwrap(0)
-  use _ <- result.try(case cadence_seconds >= 0 && cadence_seconds <= 86_400 {
-    True -> Ok(Nil)
-    False ->
-      Error(InvalidArgument("cadence_seconds must be between 0 and 86400"))
-  })
+  let min_cadence = case ctx.vcs_mode == "dry_run" {
+    True -> 1
+    False -> 30
+  }
+  use _ <- result.try(
+    case
+      cadence_seconds == 0
+      || { cadence_seconds >= min_cadence && cadence_seconds <= 86_400 }
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(InvalidArgument(
+          "cadence_seconds must be 0 (manual) or between "
+          <> int.to_string(min_cadence)
+          <> " and 86400",
+        ))
+    },
+  )
   use merge_policy_opt <- result.try(opt_string(args, "merge_policy"))
   use merge_policy <- result.try(
     merge_policy_opt
@@ -1406,6 +1465,8 @@ fn run_loop_create(
       monoid_chat: None,
       monoid_chat_url: None,
       wait: None,
+      last_prompt_at_ms: None,
+      prompt_retry_count: 0,
       created_at_ms: now,
       updated_at_ms: now,
     )
@@ -1536,6 +1597,25 @@ fn run_loop_advance(
         json.nullable(outcome.reflection, model.reflection_to_json),
       ),
     ]),
+  ))
+}
+
+fn run_loop_rebind_chat(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, id))
+  use w <- result.try(
+    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
+  )
+  use saved <- result.try(
+    worker.rebind_chat(w) |> result.map_error(map_worker_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("loop", model.loop_to_json(saved))]),
   ))
 }
 
@@ -2005,11 +2085,13 @@ fn is_op_allowed_for_actor(op: Op, actor: Principal) -> Bool {
         | "workspace.delete"
         | "workspace.member_remove"
         | "workspace.invite_create"
+        | "workspace.invite_preview"
         | "workspace.invite_accept"
         | "workspace.invite_revoke"
         | "workspace.token_create"
         | "workspace.token_revoke"
-        | "workspace.github_disconnect" -> False
+        | "workspace.github_disconnect"
+        | "loop.rebind_chat" -> False
         _ -> True
       }
     _ -> True

@@ -123,6 +123,8 @@ pub type Loop {
     monoid_chat: Option(String),
     monoid_chat_url: Option(String),
     wait: Option(LoopWait),
+    last_prompt_at_ms: Option(Int),
+    prompt_retry_count: Int,
     created_at_ms: Int,
     updated_at_ms: Int,
   )
@@ -862,7 +864,9 @@ pub fn transition(
   now_ms: Int,
 ) -> Result(Loop, String) {
   transition_raw(loop, event, now_ms)
-  |> result.map(fn(next) { Loop(..next, wait: None) })
+  |> result.map(fn(next) {
+    Loop(..next, wait: None, last_prompt_at_ms: None, prompt_retry_count: 0)
+  })
 }
 
 fn transition_raw(
@@ -1196,6 +1200,8 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("monoid_chat", json.nullable(l.monoid_chat, json.string)),
     #("monoid_chat_url", json.nullable(l.monoid_chat_url, json.string)),
     #("wait", json.nullable(l.wait, loop_wait_to_json)),
+    #("last_prompt_at_ms", json.nullable(l.last_prompt_at_ms, json.int)),
+    #("prompt_retry_count", json.int(l.prompt_retry_count)),
     #("created_at_ms", json.int(l.created_at_ms)),
     #("updated_at_ms", json.int(l.updated_at_ms)),
   ])
@@ -1297,6 +1303,16 @@ fn loop_decoder_with_default_workspace(
     None,
     decode.optional(loop_wait_decoder()),
   )
+  use last_prompt_at_ms <- decode.optional_field(
+    "last_prompt_at_ms",
+    None,
+    decode.optional(decode.int),
+  )
+  use prompt_retry_count <- decode.optional_field(
+    "prompt_retry_count",
+    0,
+    decode.int,
+  )
   use created_at_ms <- decode.field("created_at_ms", decode.int)
   use updated_at_ms <- decode.field("updated_at_ms", decode.int)
   let paused_from_res = case paused_from_raw {
@@ -1369,6 +1385,8 @@ fn loop_decoder_with_default_workspace(
         monoid_chat:,
         monoid_chat_url:,
         wait:,
+        last_prompt_at_ms:,
+        prompt_retry_count:,
         created_at_ms:,
         updated_at_ms:,
       ))
@@ -1410,6 +1428,8 @@ fn placeholder_loop() -> Loop {
     monoid_chat: None,
     monoid_chat_url: None,
     wait: None,
+    last_prompt_at_ms: None,
+    prompt_retry_count: 0,
     created_at_ms: 0,
     updated_at_ms: 0,
   )

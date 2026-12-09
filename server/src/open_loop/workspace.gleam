@@ -99,6 +99,16 @@ pub opaque type WorkspaceStore {
   WorkspaceStore(subject: Subject(Message))
 }
 
+pub type InvitePreview {
+  InvitePreview(
+    workspace_id: String,
+    workspace_name: String,
+    member_count: Int,
+    already_member: Bool,
+    expires_at_ms: Int,
+  )
+}
+
 pub opaque type Message {
   ListAll(reply: Subject(List(Workspace)))
   ListForUser(user_id: String, reply: Subject(List(Workspace)))
@@ -128,6 +138,11 @@ pub opaque type Message {
     ws_id: String,
     created_by: String,
     reply: Subject(Result(#(Invite, String), WorkspaceError)),
+  )
+  PreviewInvite(
+    plaintext: String,
+    user_id: String,
+    reply: Subject(Result(InvitePreview, WorkspaceError)),
   )
   AcceptInvite(
     plaintext: String,
@@ -347,6 +362,19 @@ pub fn create_invite(
 ) -> Result(#(Invite, String), WorkspaceError) {
   let reply = process.new_subject()
   process.send(ws.subject, CreateInvite(ws_id, created_by, reply))
+  case process.receive(reply, 3000) {
+    Ok(res) -> res
+    Error(_) -> Error(WsIoError("workspace store timeout"))
+  }
+}
+
+pub fn preview_invite(
+  ws: WorkspaceStore,
+  plaintext: String,
+  user_id: String,
+) -> Result(InvitePreview, WorkspaceError) {
+  let reply = process.new_subject()
+  process.send(ws.subject, PreviewInvite(plaintext, user_id, reply))
   case process.receive(reply, 3000) {
     Ok(res) -> res
     Error(_) -> Error(WsIoError("workspace store timeout"))
@@ -932,6 +960,32 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
           }
         }
       }
+    PreviewInvite(plaintext, user_id, reply) -> {
+      let now = now_ms()
+      let wanted_hash = sha256_hex(string.trim(plaintext))
+      case find_valid_invite(state.workspaces, wanted_hash, now) {
+        None -> {
+          process.send(
+            reply,
+            Error(WsNotFound("invite token is invalid, expired, or revoked")),
+          )
+          actor.continue(state)
+        }
+        Some(#(w, inv)) -> {
+          process.send(
+            reply,
+            Ok(InvitePreview(
+              workspace_id: w.id,
+              workspace_name: w.name,
+              member_count: list.length(w.members),
+              already_member: has_member(w, user_id),
+              expires_at_ms: inv.expires_at_ms,
+            )),
+          )
+          actor.continue(state)
+        }
+      }
+    }
     AcceptInvite(plaintext, user_id, login, reply) -> {
       let now = now_ms()
       let wanted_hash = sha256_hex(string.trim(plaintext))

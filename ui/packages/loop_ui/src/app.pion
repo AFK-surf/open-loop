@@ -48,6 +48,7 @@ pub enum ApiCmd {
   DeleteWorkspace(String)
   RemoveMember(String, String)
   CreateInvite(String)
+  PreviewInvite(String)
   AcceptInvite(String)
   RevokeInvite(String, String)
   CreateToken(String, String, String)
@@ -59,6 +60,7 @@ pub enum ApiCmd {
   FetchDetail(String)
   CreateLoop(CreateLoopInput)
   AdvanceLoop(String)
+  RebindChat(String)
   PauseLoop(String)
   ResumeLoop(String)
   SelectSuggestion(String, String)
@@ -74,6 +76,8 @@ pub enum ApiEvent {
   GitHubCandidatesLoaded(Array[loop_core::GitHubInstallationItem])
   WorkspaceCreated(loop_core::WorkspaceDetail)
   WorkspaceDeleted(String)
+  InvitePreviewLoaded(loop_core::InvitePreview)
+  InvitePreviewFailed(String)
   InviteAccepted(loop_core::WorkspaceDetail)
   SecretMinted(loop_core::MintedSecret)
   WorkspaceMutationOk(String)
@@ -99,6 +103,7 @@ enum PendingKind {
   ExpectGitHubCandidates
   ExpectWorkspaceCreate
   ExpectWorkspaceDelete(String)
+  ExpectInvitePreview
   ExpectInviteAccept
   ExpectInviteCreate
   ExpectTokenCreate
@@ -236,6 +241,7 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::DeleteWorkspace(ws_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/delete", "{}", PendingKind::ExpectWorkspaceDelete(ws_id))
     ApiCmd::RemoveMember(ws_id, uid) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/members/remove", "{\"user_id\":\{json_quote(uid)}}", PendingKind::ExpectWorkspaceMutation("Member removed"))
     ApiCmd::CreateInvite(ws_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/invites", "{}", PendingKind::ExpectInviteCreate)
+    ApiCmd::PreviewInvite(tok) => ("POST", "/api/v1/workspaces/invites/preview", "{\"token\":\{json_quote(tok)}}", PendingKind::ExpectInvitePreview)
     ApiCmd::AcceptInvite(tok) => ("POST", "/api/v1/workspaces/invites/accept", "{\"token\":\{json_quote(tok)}}", PendingKind::ExpectInviteAccept)
     ApiCmd::RevokeInvite(ws_id, inv_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/invites/\{url_encode_segment(inv_id)}/revoke", "{}", PendingKind::ExpectWorkspaceMutation("Invite revoked"))
     ApiCmd::CreateToken(ws_id, kind, label) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/tokens", "{\"kind\":\{json_quote(kind)},\"label\":\{json_quote(label)}}", PendingKind::ExpectTokenCreate)
@@ -258,6 +264,8 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     }
     ApiCmd::AdvanceLoop(loop_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/advance", "{}", PendingKind::ExpectAdvance)
+    ApiCmd::RebindChat(loop_id) =>
+    ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/rebind", "{}", PendingKind::ExpectMutation("Rebound workspace session", false))
     ApiCmd::PauseLoop(loop_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/pause", "{}", PendingKind::ExpectMutation("Loop paused", false))
     ApiCmd::ResumeLoop(loop_id) =>
@@ -347,6 +355,11 @@ pub fn Transport::poll(self : Transport) -> Bool {
                               Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
                             PendingKind::ExpectWorkspaceDelete(ws_id) => (req.emit)(ApiEvent::WorkspaceDeleted(ws_id))
+                            PendingKind::ExpectInvitePreview =>
+                            match loop_core::decode_invite_preview(body) {
+                              Ok(p) => (req.emit)(ApiEvent::InvitePreviewLoaded(p))
+                              Err(msg) => (req.emit)(ApiEvent::InvitePreviewFailed(msg))
+                            }
                             PendingKind::ExpectInviteAccept =>
                             match loop_core::decode_workspace_detail(body) {
                               Ok(d) => (req.emit)(ApiEvent::InviteAccepted(d))
@@ -406,6 +419,12 @@ pub fn Transport::poll(self : Transport) -> Bool {
                             PendingKind::ExpectMonoidStatus => ()
                             PendingKind::ExpectWorkspaces => ()
                             PendingKind::ExpectGitHubCandidates => ()
+                            PendingKind::ExpectInvitePreview =>
+                            if status == 401 {
+                              (req.emit)(ApiEvent::AuthExpired)
+                            } else {
+                              (req.emit)(ApiEvent::InvitePreviewFailed(msg))
+                            }
                             PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceCreate | PendingKind::ExpectWorkspaceDelete(_) | PendingKind::ExpectInviteAccept | PendingKind::ExpectInviteCreate | PendingKind::ExpectTokenCreate | PendingKind::ExpectWorkspaceMutation(_) =>
                             if status == 401 {
                               (req.emit)(ApiEvent::AuthExpired)
@@ -488,6 +507,9 @@ pub struct App {
   pub minted_secret_rev : signals::Signal[Int]
   pub copied_hint : signals::Signal[String]
   pub pending_invite : signals::Signal[String]
+  pub invite_preview_data : signals::Ref[Option[loop_core::InvitePreview]]
+  pub invite_preview_rev : signals::Signal[Int]
+  pub invite_preview_token : signals::Ref[String]
   pub monoid_mode : signals::Signal[String]
   pub monoid_connected : signals::Signal[Bool]
   pub monoid_station : signals::Signal[String]
@@ -577,6 +599,9 @@ pub fn App::new(
     minted_secret_rev: signals::signal(1),
     copied_hint: signals::signal(""),
     pending_invite: signals::signal(""),
+    invite_preview_data: signals::ref_new(None),
+    invite_preview_rev: signals::signal(1),
+    invite_preview_token: signals::ref_new(""),
     monoid_mode: signals::signal("local"),
     monoid_connected: signals::signal(false),
     monoid_station: signals::signal(""),
@@ -1269,9 +1294,9 @@ pub fn App::submit_create(self : App) -> Unit {
     }
   }
   let cadence = match parse_i64_strict(self.field_cadence.text()) {
-    Some(v) if v >= 0L && v <= 86400L => v
+    Some(v) if v == 0L || (v >= 30L && v <= 86400L) => v
     _ => {
-      self.sheet_error.set("Check interval must be 0 (manual) or 1..86400 seconds.")
+      self.sheet_error.set("Check interval must be 0 (manual) or 30..86400 seconds.")
       return
     }
   }
@@ -1373,6 +1398,34 @@ pub fn App::merge_pr(self : App, run_id : String) -> Unit {
   }
 }
 
+pub fn App::rebind_selected_chat(self : App) -> Unit {
+  let id = self.selected_id.untracked()
+  if id != "" {
+    self.send_mutation(ApiCmd::RebindChat(id))
+  }
+}
+
+pub fn App::confirm_pending_invite(self : App) -> Unit {
+  let tok = self.invite_preview_token.v
+  let prev = self.invite_preview_data.v
+  self.invite_preview_token.v = ""
+  self.invite_preview_data.v = None
+  self.invite_preview_rev.set(self.invite_preview_rev.untracked() + 1)
+  match prev {
+    Some(p) if p.already_member => self.switch_workspace(p.workspace_id)
+    _ =>
+    if tok != "" {
+      self.worker.send(ApiCmd::AcceptInvite(tok))
+    }
+  }
+}
+
+pub fn App::dismiss_pending_invite(self : App) -> Unit {
+  self.invite_preview_token.v = ""
+  self.invite_preview_data.v = None
+  self.invite_preview_rev.set(self.invite_preview_rev.untracked() + 1)
+}
+
 pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
   match ev {
     ApiEvent::AuthLoaded(st) => {
@@ -1471,10 +1524,11 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         let inv = self.pending_invite.untracked()
         if inv != "" {
           self.pending_invite.set("")
+          self.invite_preview_token.v = inv
           if self.live_mode {
             hostapi::app_tell("open_loop.clear_invite", "1")
           }
-          self.worker.send(ApiCmd::AcceptInvite(inv))
+          self.worker.send(ApiCmd::PreviewInvite(inv))
         }
         if self.live_mode {
           hostapi::app_tell("open_loop.subscribe", "1")
@@ -1542,7 +1596,20 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
       self.worker.send(ApiCmd::FetchWorkspaces)
     }
+    ApiEvent::InvitePreviewLoaded(prev) => {
+      self.invite_preview_data.v = Some(prev)
+      self.invite_preview_rev.set(self.invite_preview_rev.untracked() + 1)
+    }
+    ApiEvent::InvitePreviewFailed(msg) => {
+      self.invite_preview_token.v = ""
+      self.invite_preview_data.v = None
+      self.invite_preview_rev.set(self.invite_preview_rev.untracked() + 1)
+      self.error_banner.set(msg)
+    }
     ApiEvent::InviteAccepted(detail) => {
+      self.invite_preview_token.v = ""
+      self.invite_preview_data.v = None
+      self.invite_preview_rev.set(self.invite_preview_rev.untracked() + 1)
       self.workspace_error.set("")
       self.workspace_detail_data.v = Some(detail)
       self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
@@ -1792,6 +1859,16 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           command_or_url: "https://loop.example.com/?invite=ol_inv_demo",
         }),
       )
+      ApiCmd::PreviewInvite(_) =>
+      emit(
+        ApiEvent::InvitePreviewLoaded({
+          workspace_id: "ws_team",
+          workspace_name: "Core Team",
+          member_count: 2L,
+          already_member: false,
+          expires_at_ms: 9_999_999L,
+        }),
+      )
       ApiCmd::AcceptInvite(_) =>
       emit(
         ApiEvent::InviteAccepted({
@@ -1824,7 +1901,8 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
       ApiCmd::FetchDetail(id) => emit(ApiEvent::DetailLoaded(loop_core::showcase_detail(id)))
       ApiCmd::CreateLoop(_) => emit(ApiEvent::CommandSucceeded("Loop created", true))
-      ApiCmd::AdvanceLoop(_) => emit(ApiEvent::CommandSucceeded("Loop advanced", false))
+      ApiCmd::AdvanceLoop(_) => emit(ApiEvent::CommandSucceeded("Checked loop status", false))
+      ApiCmd::RebindChat(_) => emit(ApiEvent::CommandSucceeded("Rebound workspace session", false))
       ApiCmd::PauseLoop(_) => emit(ApiEvent::CommandSucceeded("Loop paused", false))
       ApiCmd::ResumeLoop(_) => emit(ApiEvent::CommandSucceeded("Loop resumed", false))
       ApiCmd::SelectSuggestion(_, _) => emit(ApiEvent::CommandSucceeded("Sent plan prompt to Monoid chat", false))

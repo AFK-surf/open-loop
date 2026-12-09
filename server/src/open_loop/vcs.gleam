@@ -5,6 +5,7 @@ import gleam/crypto
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
+import gleam/http/response.{type Response}
 import gleam/httpc
 import gleam/int
 import gleam/json
@@ -39,6 +40,8 @@ pub type PrStatus {
     head_repo: Option(String),
     base_repo: Option(String),
     draft: Bool,
+    mergeable: Option(Bool),
+    mergeable_state: Option(String),
   )
   PrMerged(
     commit_sha: String,
@@ -235,7 +238,7 @@ fn github_provider_with_resolver(
           logging.Warning,
           "github " <> label <> " HTTP " <> int.to_string(resp.status),
         )
-        Error("GitHub " <> label <> " HTTP " <> int.to_string(resp.status))
+        Error(format_github_http_error(label, resp))
       }
     }
   }
@@ -312,11 +315,7 @@ fn github_provider_with_resolver(
           logging.Warning,
           "github get_pr_status HTTP " <> int.to_string(resp.status),
         )
-        Error(
-          "GitHub get_pr_status failed (HTTP "
-          <> int.to_string(resp.status)
-          <> ")",
-        )
+        Error(format_github_http_error("get_pr_status", resp))
       }
       True -> parse_github_pr_status(resp.body)
     }
@@ -457,14 +456,25 @@ fn github_provider_with_resolver(
           )
           Ok(MergeSucceeded(string.lowercase(sha)))
         }
-        405 | 409 ->
-          // Never bypass PR head/branch verification inside merge_pr: return MergePending so
-          // the unified verify_github_pr_for_merge path inspects live PR state on the next check.
-          Ok(MergePending(
-            "GitHub PR #"
-            <> int.to_string(pr_num)
-            <> " checks or mergeability still pending",
-          ))
+        405 | 409 -> {
+          let lower_body = string.lowercase(resp.body)
+          case string.contains(lower_body, "merge conflict") {
+            True ->
+              Error(
+                "GitHub PR #"
+                <> int.to_string(pr_num)
+                <> " has a merge conflict and is not mergeable",
+              )
+            False ->
+              // Never bypass PR head/branch verification inside merge_pr: return MergePending so
+              // the unified verify_github_pr_for_merge path inspects live PR state on the next check.
+              Ok(MergePending(
+                "GitHub PR #"
+                <> int.to_string(pr_num)
+                <> " checks or mergeability still pending",
+              ))
+          }
+        }
         other -> {
           case other == 401 {
             True -> on_unauthorized(ws_id, repo)
@@ -477,9 +487,7 @@ fn github_provider_with_resolver(
               <> ": "
               <> string.slice(resp.body, 0, 300),
           )
-          Error(
-            "GitHub merge_pr rejected (HTTP " <> int.to_string(other) <> ")",
-          )
+          Error(format_github_http_error("merge_pr", resp))
         }
       }
     },
@@ -531,6 +539,16 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
       None,
       opt_nested_repo_full_name(),
     )
+    use mergeable <- decode.optional_field(
+      "mergeable",
+      None,
+      decode.optional(decode.bool),
+    )
+    use mergeable_state <- decode.optional_field(
+      "mergeable_state",
+      None,
+      decode.optional(decode.string),
+    )
     decode.success(#(
       state,
       merged,
@@ -541,6 +559,8 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
       base_ref,
       head_repo,
       base_repo,
+      mergeable,
+      mergeable_state,
     ))
   }
   use
@@ -554,6 +574,8 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
       base_ref,
       head_repo,
       base_repo,
+      mergeable,
+      mergeable_state,
     )
   <- result.try(
     json.parse(body, dec)
@@ -578,6 +600,8 @@ pub fn parse_github_pr_status(body: String) -> Result(PrStatus, String) {
         head_repo:,
         base_repo:,
         draft:,
+        mergeable:,
+        mergeable_state: option.map(mergeable_state, string.lowercase),
       ))
   }
 }
@@ -747,6 +771,8 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
         head_repo: None,
         base_repo: None,
         draft: False,
+        mergeable: Some(True),
+        mergeable_state: Some("clean"),
       ))
     },
     get_checks_status: fn(_ws_id, _repo, _sha) { Ok(ChecksPassed) },
@@ -761,3 +787,71 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
     },
   )
 }
+
+fn format_github_http_error(label: String, resp: Response(String)) -> String {
+  let retry_hdr =
+    response.get_header(resp, "retry-after")
+    |> result.try(fn(v) { int.parse(string.trim(v)) })
+    |> option.from_result
+  let remaining_zero =
+    response.get_header(resp, "x-ratelimit-remaining")
+    |> result.map(fn(v) { string.trim(v) == "0" })
+    |> result.unwrap(False)
+  let reset_sec =
+    response.get_header(resp, "x-ratelimit-reset")
+    |> result.try(fn(v) { int.parse(string.trim(v)) })
+    |> option.from_result
+  let lower_body = string.lowercase(resp.body)
+  let is_rate_limited =
+    resp.status == 429
+    || {
+      resp.status == 403
+      && {
+        option.is_some(retry_hdr)
+        || remaining_zero
+        || string.contains(lower_body, "rate limit")
+      }
+    }
+  case is_rate_limited {
+    True -> {
+      let raw_wait = case retry_hdr, reset_sec {
+        Some(s), _ -> s
+        None, Some(reset_ts) -> reset_ts - { now_ms() / 1000 }
+        None, None -> 60
+      }
+      let wait_sec = int.clamp(raw_wait, min: 5, max: 3600)
+      "GitHub rate limit exceeded; retry after "
+      <> int.to_string(wait_sec)
+      <> "s"
+    }
+    False ->
+      "GitHub "
+      <> label
+      <> " rejected (HTTP "
+      <> int.to_string(resp.status)
+      <> ")"
+  }
+}
+
+/// Extract retry-after seconds from a rate-limit error message emitted by `vcs`.
+pub fn parse_rate_limit_retry_sec(msg: String) -> Option(Int) {
+  let lower = string.lowercase(msg)
+  case string.contains(lower, "github rate limit") {
+    False -> None
+    True ->
+      case string.split(lower, "retry after ") {
+        [_, tail] ->
+          case string.split(tail, "s") {
+            [digits, ..] ->
+              int.parse(string.trim(digits))
+              |> result.map(fn(v) { int.clamp(v, min: 5, max: 3600) })
+              |> option.from_result
+            _ -> None
+          }
+        _ -> None
+      }
+  }
+}
+
+@external(erlang, "open_loop_ffi", "now_ms")
+fn now_ms() -> Int

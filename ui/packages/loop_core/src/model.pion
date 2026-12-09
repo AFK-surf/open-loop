@@ -275,6 +275,8 @@ pub fn wait_heading(code : String) -> String {
     "pr_merge_conflict" => "Pull request has merge conflicts"
     "station_offline" => "Workspace station offline"
     "chat_missing" => "Workspace session unavailable"
+    "agent_unresponsive" => "Workspace agent not responding"
+    "github_rate_limited" => "GitHub rate limit reached"
     "external_error" => "Retrying external service"
     _ => "Waiting to continue"
   }
@@ -313,6 +315,7 @@ pub fn decode_advance_status(raw : String) -> String {
           "awaiting_monoid_pr" => "Waiting for workspace agent pull request"
           "awaiting_post_merge_signal" => "Waiting for post-merge measurements"
           "awaiting_monoid_reflection" => "Waiting for post-merge reflection"
+          "agent_unresponsive" => "Workspace agent did not respond; retry or open chat"
           _ => "Checked loop status"
         }
       }
@@ -1520,6 +1523,38 @@ pub fn decode_monoid_status(raw : String) -> Result[MonoidStatus, String] {
         primary_station: primary_station,
         public_url: public_url,
       })
+    }
+  }
+}
+
+pub struct InvitePreview {
+  pub workspace_id : String
+  pub workspace_name : String
+  pub member_count : Int64
+  pub already_member : Bool
+  pub expires_at_ms : Int64
+}
+
+pub fn decode_invite_preview(raw : String) -> Result[InvitePreview, String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid invite preview json")
+    Ok(doc) => {
+      let ws_id = str_or(doc, "workspace_id", "")
+      let ws_name = str_or(doc, "workspace_name", "")
+      if ws_id == "" || ws_name == "" {
+        Err("invalid invite preview response")
+      } else {
+        Ok({
+          workspace_id: ws_id,
+          workspace_name: ws_name,
+          member_count: i64_or(doc, "member_count", 0L),
+          already_member: match doc.get_bool("already_member") {
+            Some(v) => v
+            None => false
+          },
+          expires_at_ms: i64_or(doc, "expires_at_ms", 0L),
+        })
+      }
     }
   }
 }

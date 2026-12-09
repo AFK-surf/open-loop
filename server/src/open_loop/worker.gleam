@@ -121,11 +121,30 @@ type Message {
   Pause(reply: Subject(Result(Loop, WorkerError)))
   Resume(reply: Subject(Result(Loop, WorkerError)))
   Advance(reply: Subject(Result(AdvanceOutcome, WorkerError)))
-  PromptFinished(key: String, outcome: Result(Nil, String))
+  RebindChat(reply: Subject(Result(Loop, WorkerError)))
+  PromptFinished(key: String, chat_ref: String, outcome: Result(Nil, String))
   BuildDispatched(run_id: String)
   BuildDispatchFailed(run_id: String, reason: String)
   ChatUrlResolved(expected_ref: String, outcome: Result(Option(String), String))
   Tick(epoch: Int)
+}
+
+/// Per-stage SLA before the watchdog sends a follow-up reminder.
+const default_stage_sla_ms = 1_800_000
+
+const building_stage_sla_ms = 21_600_000
+
+const max_stage_prompt_retries = 2
+
+const max_pr_feedback_retries = 3
+
+const min_github_poll_ms = 30_000
+
+type WatchdogDecision {
+  WatchdogSendFresh
+  WatchdogWithinSla
+  WatchdogRetry(attempt: Int)
+  WatchdogUnresponsive
 }
 
 type State {
@@ -137,6 +156,10 @@ type State {
     prompt_in_flight: Option(String),
     chat_url_resolving: Bool,
     chat_url_backoff_until_ms: Int,
+    vcs_backoff_until_ms: Int,
+    pr_feedback_key: Option(String),
+    pr_feedback_count: Int,
+    chat_rebind_attempts: Int,
     tick_epoch: Int,
     cadence_ms: Int,
   )
@@ -151,7 +174,7 @@ pub fn start_supervised(
   actor.new_with_initialiser(2000, fn(self) {
     let cadence_ms = case store.get_loop(deps.store, loop_id) {
       Ok(loop) -> {
-        schedule_if_autonomous(self, loop, 1)
+        schedule_if_autonomous(self, deps, loop, 1, 0)
         loop.cadence_ms
       }
       Error(_) -> 0
@@ -164,6 +187,10 @@ pub fn start_supervised(
       prompt_in_flight: None,
       chat_url_resolving: False,
       chat_url_backoff_until_ms: 0,
+      vcs_backoff_until_ms: 0,
+      pr_feedback_key: None,
+      pr_feedback_count: 0,
+      chat_rebind_attempts: 0,
       tick_epoch: 1,
       cadence_ms:,
     ))
@@ -176,12 +203,27 @@ pub fn start_supervised(
 
 fn schedule_if_autonomous(
   self: Subject(Message),
+  deps: RuntimeDeps,
   loop: Loop,
   epoch: Int,
+  backoff_until_ms: Int,
 ) -> Nil {
   case model.is_autonomous_active(loop) {
     True -> {
-      let _ = process.send_after(self, loop.cadence_ms, Tick(epoch))
+      let base_delay = case
+        loop.stage == AwaitingPrReview
+        && vcs.is_github_provider(deps.vcs)
+        && loop.cadence_ms < min_github_poll_ms
+      {
+        True -> min_github_poll_ms
+        False -> loop.cadence_ms
+      }
+      let now = now_ms()
+      let delay = case backoff_until_ms > now {
+        True -> int.max(base_delay, backoff_until_ms - now)
+        False -> base_delay
+      }
+      let _ = process.send_after(self, delay, Tick(epoch))
       Nil
     }
     False -> Nil
@@ -329,6 +371,10 @@ pub fn advance(worker: Worker) -> Result(AdvanceOutcome, WorkerError) {
   process.call(worker.subject, 60_000, Advance(reply: _))
 }
 
+pub fn rebind_chat(worker: Worker) -> Result(Loop, WorkerError) {
+  process.call(worker.subject, 30_000, RebindChat(reply: _))
+}
+
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg {
     IngestSignal(source, summary, metric_value, metrics, severity, reply) -> {
@@ -366,7 +412,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -399,7 +450,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -432,7 +488,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -455,7 +516,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -471,12 +537,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(saved) -> {
           let next_epoch = state.tick_epoch + 1
-          schedule_if_autonomous(state.self, saved, next_epoch)
+          schedule_if_autonomous(state.self, state.deps, saved, next_epoch, 0)
           actor.continue(
             State(
               ..state,
               last_prompt_key: None,
               prompt_in_flight: None,
+              vcs_backoff_until_ms: 0,
+              pr_feedback_key: None,
+              pr_feedback_count: 0,
+              chat_rebind_attempts: 0,
               tick_epoch: next_epoch,
               cadence_ms: saved.cadence_ms,
             ),
@@ -490,8 +560,13 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       process.send(reply, res)
       actor.continue(next_state)
     }
-    PromptFinished(key, outcome) ->
-      actor.continue(on_prompt_finished(state, key, outcome))
+    RebindChat(reply) -> {
+      let #(next_state, res) = do_rebind_chat(state)
+      process.send(reply, res)
+      actor.continue(next_state)
+    }
+    PromptFinished(key, chat_ref, outcome) ->
+      actor.continue(on_prompt_finished(state, key, chat_ref, outcome))
     BuildDispatched(run_id) ->
       actor.continue(on_build_dispatched(state, run_id))
     BuildDispatchFailed(run_id, reason) ->
@@ -502,38 +577,247 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   }
 }
 
+fn is_chat_gone_error(err: String) -> Bool {
+  let lower = string.lowercase(err)
+  string.contains(lower, "no longer active on station")
+  || string.contains(lower, "chat not found")
+  || string.contains(lower, "session not found")
+  || string.contains(lower, "chat is archived")
+  || string.contains(lower, "task gone")
+}
+
+fn stage_sla_ms(stage: model.LoopStage) -> Int {
+  case stage {
+    Building -> building_stage_sla_ms
+    _ -> default_stage_sla_ms
+  }
+}
+
+fn evaluate_stage_watchdog(
+  loop: Loop,
+  force_prompt: Bool,
+  now: Int,
+) -> WatchdogDecision {
+  case force_prompt, loop.last_prompt_at_ms {
+    True, _ -> WatchdogSendFresh
+    False, None -> WatchdogSendFresh
+    False, Some(sent_at) ->
+      case now - sent_at >= stage_sla_ms(loop.stage) {
+        False -> WatchdogWithinSla
+        True ->
+          case loop.prompt_retry_count < max_stage_prompt_retries {
+            True -> WatchdogRetry(loop.prompt_retry_count + 1)
+            False -> WatchdogUnresponsive
+          }
+      }
+  }
+}
+
+fn mark_prompt_dispatched(
+  state: State,
+  loop: Loop,
+  next_retry_count: Int,
+  now: Int,
+) -> Loop {
+  let updated =
+    Loop(
+      ..loop,
+      last_prompt_at_ms: Some(now),
+      prompt_retry_count: next_retry_count,
+      updated_at_ms: now,
+    )
+  case save_loop(state, updated) {
+    Ok(saved) -> saved
+    Error(_) -> loop
+  }
+}
+
+fn prompt_key_matches_stage(key: String, loop: Loop) -> Bool {
+  let prefix =
+    model.stage_to_string(loop.stage) <> ":" <> int.to_string(loop.cycle)
+  string.starts_with(key, prefix)
+}
+
+fn do_rebind_chat(state: State) -> #(State, Result(Loop, WorkerError)) {
+  let now = now_ms()
+  case load_loop(state) {
+    Error(e) -> #(state, Error(e))
+    Ok(Loop(stage: Converged, ..)) | Ok(Loop(stage: Exhausted, ..)) -> #(
+      state,
+      Error(WorkerConflict("cannot rebind session on a finished loop")),
+    )
+    Ok(loop) -> {
+      // Best-effort archive of previous session so two sessions don't concurrently write to one loop.
+      case loop.monoid_chat {
+        Some(old_ref) -> {
+          let deps = state.deps
+          let _ =
+            process.spawn_unlinked(fn() {
+              let _ =
+                safe_call(fn() { deps.monoid.archive_chat(old_ref) }, fn(_) {
+                  Ok(Nil)
+                })
+              Nil
+            })
+          Nil
+        }
+        None -> Nil
+      }
+      let cleared =
+        Loop(
+          ..loop,
+          monoid_chat: None,
+          monoid_chat_url: None,
+          wait: None,
+          last_prompt_at_ms: None,
+          prompt_retry_count: 0,
+          updated_at_ms: now,
+        )
+      case save_loop(state, cleared) {
+        Error(e) -> #(state, Error(e))
+        Ok(saved_cleared) ->
+          case ensure_monoid_chat(state, saved_cleared, now) {
+            Error(e) -> #(
+              State(
+                ..state,
+                last_prompt_key: None,
+                prompt_in_flight: None,
+                chat_rebind_attempts: 0,
+              ),
+              Error(e),
+            )
+            Ok(#(bound, _ref, _)) -> {
+              let reset_state =
+                State(
+                  ..state,
+                  last_prompt_key: None,
+                  prompt_in_flight: None,
+                  chat_rebind_attempts: 0,
+                )
+              case bound.stage {
+                // ensure_monoid_chat already delivered observe_prompt synchronously for Observing.
+                Observing -> {
+                  let stamped =
+                    mark_prompt_dispatched(reset_state, bound, 0, now)
+                  #(reset_state, Ok(stamped))
+                }
+                // For non-Observing active stages, immediately dispatch the current stage task to the fresh session.
+                Suggesting | Planning | Building | Reflecting -> {
+                  let #(after_state, adv_res) = do_advance(reset_state, True)
+                  case adv_res {
+                    Ok(outcome) -> #(after_state, Ok(outcome.loop))
+                    Error(_) -> #(after_state, Ok(bound))
+                  }
+                }
+                _ -> #(reset_state, Ok(bound))
+              }
+            }
+          }
+      }
+    }
+  }
+}
+
 fn on_prompt_finished(
   state: State,
   key: String,
+  chat_ref: String,
   outcome: Result(Nil, String),
 ) -> State {
+  let now = now_ms()
   let cleared_inflight = case state.prompt_in_flight {
     Some(k) if k == key -> None
     other -> other
   }
   case outcome {
-    Ok(Nil) ->
-      State(
-        ..state,
-        prompt_in_flight: cleared_inflight,
-        last_prompt_key: Some(key),
-      )
-    Error(err) -> {
-      let now = now_ms()
+    Ok(Nil) -> {
       case load_loop(state) {
         Ok(loop) -> {
-          let _ =
-            persist_wait_if_changed(
-              state,
-              loop,
-              Some(wait_for_internal(err, now)),
-              now,
-            )
+          let _ = case
+            !string.starts_with(key, "pr_feedback:")
+            && loop.monoid_chat == Some(chat_ref)
+            && prompt_key_matches_stage(key, loop)
+          {
+            True ->
+              mark_prompt_dispatched(state, loop, loop.prompt_retry_count, now)
+            False -> loop
+          }
           Nil
         }
         Error(_) -> Nil
       }
-      State(..state, prompt_in_flight: cleared_inflight, last_prompt_key: None)
+      State(
+        ..state,
+        prompt_in_flight: cleared_inflight,
+        last_prompt_key: Some(key),
+        chat_rebind_attempts: 0,
+      )
+    }
+    Error(err) -> {
+      let matches_current_chat = case load_loop(state) {
+        Ok(loop) -> loop.monoid_chat == Some(chat_ref)
+        Error(_) -> False
+      }
+      case
+        is_chat_gone_error(err)
+        && state.chat_rebind_attempts < 1
+        && matches_current_chat
+      {
+        True -> {
+          case load_loop(state) {
+            Ok(loop) if loop.monoid_chat == Some(chat_ref) -> {
+              logging.log(
+                logging.Warning,
+                "Monoid chat gone for loop "
+                  <> loop.id
+                  <> "; clearing binding for automatic rebind ("
+                  <> err
+                  <> ")",
+              )
+              let cleared =
+                Loop(
+                  ..loop,
+                  monoid_chat: None,
+                  monoid_chat_url: None,
+                  last_prompt_at_ms: None,
+                  prompt_retry_count: 0,
+                  updated_at_ms: now,
+                )
+              case save_loop(state, cleared) {
+                Ok(saved) -> publish_loop(state, "loop.updated", saved, now)
+                Error(_) -> Nil
+              }
+            }
+            _ -> Nil
+          }
+          State(
+            ..state,
+            prompt_in_flight: cleared_inflight,
+            last_prompt_key: None,
+            chat_rebind_attempts: state.chat_rebind_attempts + 1,
+          )
+        }
+        False -> {
+          case matches_current_chat, load_loop(state) {
+            True, Ok(loop) -> {
+              let _ =
+                persist_wait_if_changed(
+                  state,
+                  loop,
+                  Some(wait_for_internal(err, now)),
+                  now,
+                )
+              Nil
+            }
+            _, _ -> Nil
+          }
+          State(
+            ..state,
+            prompt_in_flight: cleared_inflight,
+            last_prompt_key: None,
+          )
+        }
+      }
     }
   }
 }
@@ -541,8 +825,19 @@ fn on_prompt_finished(
 fn rearm(state: State) -> Nil {
   case state.cadence_ms > 0 {
     True -> {
-      let _ =
-        process.send_after(state.self, state.cadence_ms, Tick(state.tick_epoch))
+      let base_delay = case
+        vcs.is_github_provider(state.deps.vcs)
+        && state.cadence_ms < min_github_poll_ms
+      {
+        True -> min_github_poll_ms
+        False -> state.cadence_ms
+      }
+      let now = now_ms()
+      let delay = case state.vcs_backoff_until_ms > now {
+        True -> int.max(base_delay, state.vcs_backoff_until_ms - now)
+        False -> base_delay
+      }
+      let _ = process.send_after(state.self, delay, Tick(state.tick_epoch))
       Nil
     }
     False -> Nil
@@ -553,33 +848,46 @@ fn on_tick(state: State, epoch: Int) -> State {
   case epoch == state.tick_epoch {
     False -> state
     True -> {
-      let #(next_state, res) = do_advance(state, False)
-      case res {
-        Ok(outcome) -> {
-          schedule_if_autonomous(
-            next_state.self,
-            outcome.loop,
-            next_state.tick_epoch,
-          )
-          State(..next_state, cadence_ms: outcome.loop.cadence_ms)
+      let now = now_ms()
+      case state.vcs_backoff_until_ms > now {
+        True -> {
+          rearm(state)
+          state
         }
-        Error(WorkerConflict(_)) -> {
-          case load_loop(next_state) {
-            Ok(loop) ->
+        False -> {
+          let #(next_state, res) = do_advance(state, False)
+          case res {
+            Ok(outcome) -> {
               schedule_if_autonomous(
                 next_state.self,
-                loop,
+                next_state.deps,
+                outcome.loop,
                 next_state.tick_epoch,
+                next_state.vcs_backoff_until_ms,
               )
-            Error(_) -> rearm(next_state)
+              State(..next_state, cadence_ms: outcome.loop.cadence_ms)
+            }
+            Error(WorkerConflict(_)) -> {
+              case load_loop(next_state) {
+                Ok(loop) ->
+                  schedule_if_autonomous(
+                    next_state.self,
+                    next_state.deps,
+                    loop,
+                    next_state.tick_epoch,
+                    next_state.vcs_backoff_until_ms,
+                  )
+                Error(_) -> rearm(next_state)
+              }
+              next_state
+            }
+            Error(WorkerNotFound(_)) -> next_state
+            Error(_) -> {
+              // Wait state & state-change warning are persisted centrally in do_advance.
+              rearm(next_state)
+              next_state
+            }
           }
-          next_state
-        }
-        Error(WorkerNotFound(_)) -> next_state
-        Error(_) -> {
-          // Wait state & state-change warning are persisted centrally in do_advance.
-          rearm(next_state)
-          next_state
         }
       }
     }
@@ -734,7 +1042,7 @@ fn dispatch_monoid_prompt(
             safe_call(fn() { deps.monoid.send_turn(chat_ref, prompt) }, fn(err) {
               Error("Monoid send_turn crashed: " <> err)
             })
-          process.send(reply_to, PromptFinished(prompt_key, outcome))
+          process.send(reply_to, PromptFinished(prompt_key, chat_ref, outcome))
         })
       State(..state, prompt_in_flight: Some(prompt_key))
     }
@@ -859,12 +1167,18 @@ fn do_ingest_signal(
     )
     _, cur -> #(cur, False)
   }
+  let #(next_prompt_at, next_retry_count) = case all_post_present {
+    True -> #(None, 0)
+    False -> #(loop.last_prompt_at_ms, loop.prompt_retry_count)
+  }
   let updated =
     Loop(
       ..loop,
       metrics: next_metrics,
       post_merge_metrics: next_post_merge,
       wait: next_wait,
+      last_prompt_at_ms: next_prompt_at,
+      prompt_retry_count: next_retry_count,
       updated_at_ms: now,
     )
     |> model.sync_primary_fields
@@ -1159,6 +1473,10 @@ fn do_advance(
           #(next_state, err)
         }
         Error(WorkerInternal(msg)) as err -> {
+          let backoff_until = case vcs.parse_rate_limit_retry_sec(msg) {
+            Some(sec) -> now + sec * 1000
+            None -> next_state.vcs_backoff_until_ms
+          }
           let _ =
             persist_wait_if_changed(
               next_state,
@@ -1166,7 +1484,7 @@ fn do_advance(
               Some(wait_for_internal(msg, now)),
               now,
             )
-          #(next_state, err)
+          #(State(..next_state, vcs_backoff_until_ms: backoff_until), err)
         }
         Error(_) as err -> #(next_state, err)
       }
@@ -1271,6 +1589,12 @@ fn wait_for_action(action: String, now: Int) -> Option(LoopWait) {
         since_ms: now,
         detail: "Waiting for the workspace agent to record post-merge reflection.",
       ))
+    "agent_unresponsive" ->
+      Some(LoopWait(
+        code: "agent_unresponsive",
+        since_ms: now,
+        detail: "Workspace agent did not respond after follow-up reminders. Open the Monoid chat or click Run Now to retry.",
+      ))
     _ -> None
   }
 }
@@ -1327,30 +1651,39 @@ fn wait_for_conflict(msg: String, now: Int) -> LoopWait {
 fn wait_for_internal(msg: String, now: Int) -> LoopWait {
   let lower = string.lowercase(msg)
   case
+    vcs.parse_rate_limit_retry_sec(msg),
     string.contains(lower, "no monoid station connected"),
-    string.contains(lower, "no longer active on station"),
+    is_chat_gone_error(msg),
     string.contains(lower, "github is not connected")
     || string.contains(lower, "installation is no longer active")
   {
-    True, _, _ ->
+    Some(sec), _, _, _ ->
+      LoopWait(
+        code: "github_rate_limited",
+        since_ms: now,
+        detail: "GitHub API rate limit reached; retrying automatically in "
+          <> int.to_string(sec)
+          <> "s.",
+      )
+    None, True, _, _ ->
       LoopWait(
         code: "station_offline",
         since_ms: now,
         detail: "No online station is connected to this workspace. Connect a station in Workspace Settings.",
       )
-    _, True, _ ->
+    None, _, True, _ ->
       LoopWait(
         code: "chat_missing",
         since_ms: now,
-        detail: "The linked workspace session is no longer active on the station.",
+        detail: "The linked workspace session is no longer active. Click Rebind Session to attach a new one.",
       )
-    _, _, True ->
+    None, _, _, True ->
       LoopWait(
         code: "github_not_connected",
         since_ms: now,
         detail: "GitHub authorization for this workspace is missing or inactive. Reconnect in Workspace Settings.",
       )
-    _, _, _ ->
+    None, _, _, _ ->
       LoopWait(
         code: "external_error",
         since_ms: now,
@@ -1411,29 +1744,106 @@ fn step_observe_prompt(
     Error(e) -> #(state, Error(e))
     Ok(#(loop1, chat_ref, just_created)) -> {
       let prompt_key = "observing:" <> int.to_string(loop1.cycle)
-      let next_state = case just_created {
+      case just_created {
         // chat_create already delivered the initial observe_prompt synchronously and succeeded.
-        True -> State(..state, last_prompt_key: Some(prompt_key))
-        False ->
-          dispatch_monoid_prompt(
-            state,
-            chat_ref,
-            prompt_key,
-            monoid.observe_prompt(loop1),
-            force_prompt,
+        True -> {
+          let stamped = mark_prompt_dispatched(state, loop1, 0, now)
+          #(
+            State(..state, last_prompt_key: Some(prompt_key)),
+            Ok(AdvanceOutcome(
+              loop: stamped,
+              action: "awaiting_monoid_suggestion",
+              suggestion: None,
+              solution: None,
+              run: None,
+              reflection: None,
+            )),
           )
+        }
+        False ->
+          case evaluate_stage_watchdog(loop1, force_prompt, now) {
+            WatchdogUnresponsive -> #(
+              state,
+              Ok(AdvanceOutcome(
+                loop: loop1,
+                action: "agent_unresponsive",
+                suggestion: None,
+                solution: None,
+                run: None,
+                reflection: None,
+              )),
+            )
+            WatchdogWithinSla -> #(
+              State(..state, last_prompt_key: Some(prompt_key)),
+              Ok(AdvanceOutcome(
+                loop: loop1,
+                action: "awaiting_monoid_suggestion",
+                suggestion: None,
+                solution: None,
+                run: None,
+                reflection: None,
+              )),
+            )
+            WatchdogRetry(attempt) -> {
+              logging.log(
+                logging.Warning,
+                "stage watchdog re-prompting observing for "
+                  <> loop1.id
+                  <> " (attempt "
+                  <> int.to_string(attempt)
+                  <> ")",
+              )
+              let stamped = mark_prompt_dispatched(state, loop1, attempt, now)
+              let next_state =
+                dispatch_monoid_prompt(
+                  state,
+                  chat_ref,
+                  prompt_key <> ":r" <> int.to_string(attempt),
+                  "[Reminder #"
+                    <> int.to_string(attempt)
+                    <> "] "
+                    <> monoid.observe_prompt(stamped),
+                  True,
+                )
+              #(
+                next_state,
+                Ok(AdvanceOutcome(
+                  loop: stamped,
+                  action: "awaiting_monoid_suggestion",
+                  suggestion: None,
+                  solution: None,
+                  run: None,
+                  reflection: None,
+                )),
+              )
+            }
+            WatchdogSendFresh -> {
+              let stamped = case force_prompt {
+                True -> mark_prompt_dispatched(state, loop1, 0, now)
+                False -> loop1
+              }
+              let next_state =
+                dispatch_monoid_prompt(
+                  state,
+                  chat_ref,
+                  prompt_key,
+                  monoid.observe_prompt(stamped),
+                  force_prompt,
+                )
+              #(
+                next_state,
+                Ok(AdvanceOutcome(
+                  loop: stamped,
+                  action: "awaiting_monoid_suggestion",
+                  suggestion: None,
+                  solution: None,
+                  run: None,
+                  reflection: None,
+                )),
+              )
+            }
+          }
       }
-      #(
-        next_state,
-        Ok(AdvanceOutcome(
-          loop: loop1,
-          action: "awaiting_monoid_suggestion",
-          suggestion: None,
-          solution: None,
-          run: None,
-          reflection: None,
-        )),
-      )
     }
   }
 }
@@ -1462,25 +1872,88 @@ fn step_suggest_prompt(
         Ok(sug) -> {
           let prompt_key =
             "suggesting:" <> int.to_string(loop1.cycle) <> ":" <> sug.id
-          let next_state =
-            dispatch_monoid_prompt(
+          case evaluate_stage_watchdog(loop1, force_prompt, now) {
+            WatchdogUnresponsive -> #(
               state,
-              chat_ref,
-              prompt_key,
-              monoid.plan_prompt(loop1, sug),
-              force_prompt,
+              Ok(AdvanceOutcome(
+                loop: loop1,
+                action: "agent_unresponsive",
+                suggestion: Some(sug),
+                solution: None,
+                run: None,
+                reflection: None,
+              )),
             )
-          #(
-            next_state,
-            Ok(AdvanceOutcome(
-              loop: loop1,
-              action: "awaiting_monoid_solution",
-              suggestion: Some(sug),
-              solution: None,
-              run: None,
-              reflection: None,
-            )),
-          )
+            WatchdogWithinSla -> #(
+              State(..state, last_prompt_key: Some(prompt_key)),
+              Ok(AdvanceOutcome(
+                loop: loop1,
+                action: "awaiting_monoid_solution",
+                suggestion: Some(sug),
+                solution: None,
+                run: None,
+                reflection: None,
+              )),
+            )
+            WatchdogRetry(attempt) -> {
+              logging.log(
+                logging.Warning,
+                "stage watchdog re-prompting suggesting for "
+                  <> loop1.id
+                  <> " (attempt "
+                  <> int.to_string(attempt)
+                  <> ")",
+              )
+              let stamped = mark_prompt_dispatched(state, loop1, attempt, now)
+              let next_state =
+                dispatch_monoid_prompt(
+                  state,
+                  chat_ref,
+                  prompt_key <> ":r" <> int.to_string(attempt),
+                  "[Reminder #"
+                    <> int.to_string(attempt)
+                    <> "] "
+                    <> monoid.plan_prompt(stamped, sug),
+                  True,
+                )
+              #(
+                next_state,
+                Ok(AdvanceOutcome(
+                  loop: stamped,
+                  action: "awaiting_monoid_solution",
+                  suggestion: Some(sug),
+                  solution: None,
+                  run: None,
+                  reflection: None,
+                )),
+              )
+            }
+            WatchdogSendFresh -> {
+              let stamped = case force_prompt {
+                True -> mark_prompt_dispatched(state, loop1, 0, now)
+                False -> loop1
+              }
+              let next_state =
+                dispatch_monoid_prompt(
+                  state,
+                  chat_ref,
+                  prompt_key,
+                  monoid.plan_prompt(stamped, sug),
+                  force_prompt,
+                )
+              #(
+                next_state,
+                Ok(AdvanceOutcome(
+                  loop: stamped,
+                  action: "awaiting_monoid_solution",
+                  suggestion: Some(sug),
+                  solution: None,
+                  run: None,
+                  reflection: None,
+                )),
+              )
+            }
+          }
         }
       }
     }
@@ -1610,18 +2083,53 @@ fn step_building_check(
               case upgraded {
                 Error(e) -> #(state, Error(e))
                 Ok(#(loop1, chat_ref, run, was_upgraded)) -> {
-                  // If the server restarted after persisting Building but before `send_turn` completed,
-                  // `log_excerpt` is still `"dispatching"`: re-dispatch build_prompt idempotently.
-                  let should_dispatch =
-                    was_upgraded
-                    || run.log_excerpt == "dispatching"
-                    || force_prompt
+                  let wd = evaluate_stage_watchdog(loop1, force_prompt, now)
+                  let #(should_dispatch, stamped_loop, outcome_action) = case
+                    was_upgraded || run.log_excerpt == "dispatching",
+                    wd
+                  {
+                    True, _ -> #(True, loop1, "awaiting_monoid_pr")
+                    False, WatchdogUnresponsive -> #(
+                      False,
+                      loop1,
+                      "agent_unresponsive",
+                    )
+                    False, WatchdogRetry(attempt) -> {
+                      logging.log(
+                        logging.Warning,
+                        "stage watchdog re-prompting building for "
+                          <> loop1.id
+                          <> " (attempt "
+                          <> int.to_string(attempt)
+                          <> ")",
+                      )
+                      #(
+                        True,
+                        mark_prompt_dispatched(state, loop1, attempt, now),
+                        "awaiting_monoid_pr",
+                      )
+                    }
+                    False, WatchdogSendFresh ->
+                      case force_prompt {
+                        True -> #(
+                          True,
+                          mark_prompt_dispatched(state, loop1, 0, now),
+                          "awaiting_monoid_pr",
+                        )
+                        False -> #(False, loop1, "awaiting_monoid_pr")
+                      }
+                    False, WatchdogWithinSla -> #(
+                      False,
+                      loop1,
+                      "awaiting_monoid_pr",
+                    )
+                  }
                   case should_dispatch {
                     False -> #(
                       state,
                       Ok(AdvanceOutcome(
-                        loop: loop1,
-                        action: "awaiting_monoid_pr",
+                        loop: stamped_loop,
+                        action: outcome_action,
                         suggestion: None,
                         solution: None,
                         run: Some(run),
@@ -1643,7 +2151,7 @@ fn step_building_check(
                             Ok(sol) ->
                               dispatch_build_async(
                                 state,
-                                loop1,
+                                stamped_loop,
                                 sol,
                                 run,
                                 chat_ref,
@@ -1653,7 +2161,7 @@ fn step_building_check(
                           #(
                             next_state,
                             Ok(AdvanceOutcome(
-                              loop: loop1,
+                              loop: stamped_loop,
                               action: "awaiting_monoid_pr",
                               suggestion: None,
                               solution: None,
@@ -1886,6 +2394,7 @@ fn do_approve_solution(
 }
 
 fn on_build_dispatched(state: State, run_id: String) -> State {
+  let now = now_ms()
   let key = "building:" <> run_id
   let next_state =
     State(
@@ -1895,7 +2404,16 @@ fn on_build_dispatched(state: State, run_id: String) -> State {
         other -> other
       },
       last_prompt_key: Some(key),
+      chat_rebind_attempts: 0,
     )
+  case load_loop(next_state) {
+    Ok(loop) -> {
+      let _ =
+        mark_prompt_dispatched(next_state, loop, loop.prompt_retry_count, now)
+      Nil
+    }
+    Error(_) -> Nil
+  }
   case store.list_runs(state.deps.store, state.loop_id) {
     Ok(runs) ->
       case list.find(runs, fn(r) { r.id == run_id && r.status == "running" }) {
@@ -2221,7 +2739,16 @@ fn do_report_pr(
     store.put_run(state.deps.store, done_run) |> result.map_error(map_store_err),
   )
   use saved_loop <- result.try(case is_reconfirm {
-    True -> Ok(loop)
+    True ->
+      case loop.wait {
+        None -> Ok(loop)
+        Some(_) -> {
+          let cleared = Loop(..loop, wait: None, updated_at_ms: finished)
+          use s <- result.try(save_loop(state, cleared))
+          publish_loop(state, "loop.updated", s, finished)
+          Ok(s)
+        }
+      }
     False -> {
       use awaiting_loop <- result.try(
         model.transition(loop, PrOpened(canonical_url), finished)
@@ -2293,20 +2820,41 @@ fn on_build_dispatch_failed(
           }
           case model.transition(fresh_loop, BuildFailed(reason), finished) {
             Ok(recovered) -> {
-              let with_wait =
-                Loop(
-                  ..recovered,
-                  wait: Some(wait_for_internal(reason, finished)),
-                )
+              let clear_binding =
+                is_chat_gone_error(reason) && state.chat_rebind_attempts < 1
+              let with_wait = case clear_binding {
+                True ->
+                  Loop(
+                    ..recovered,
+                    monoid_chat: None,
+                    monoid_chat_url: None,
+                    wait: None,
+                  )
+                False ->
+                  Loop(
+                    ..recovered,
+                    wait: Some(wait_for_internal(reason, finished)),
+                  )
+              }
               case save_loop(state, with_wait) {
                 Ok(saved) ->
                   publish_loop(state, "loop.updated", saved, finished)
                 Error(_) -> Nil
               }
+              let next_rebinds = case clear_binding {
+                True -> state.chat_rebind_attempts + 1
+                False -> state.chat_rebind_attempts
+              }
+              State(
+                ..state,
+                last_prompt_key: None,
+                prompt_in_flight: None,
+                chat_rebind_attempts: next_rebinds,
+              )
             }
-            Error(_) -> Nil
+            Error(_) ->
+              State(..state, last_prompt_key: None, prompt_in_flight: None)
           }
-          State(..state, last_prompt_key: None, prompt_in_flight: None)
         }
         Error(_) -> State(..state, prompt_in_flight: cleared_in_flight)
       }
@@ -2359,11 +2907,12 @@ fn notify_monoid_reflect(
   sha: String,
   now: Int,
 ) -> #(State, Loop) {
-  case ensure_monoid_chat(state, saved, now) {
+  let base_state = State(..state, pr_feedback_key: None, pr_feedback_count: 0)
+  case ensure_monoid_chat(base_state, saved, now) {
     Ok(#(bound_loop, chat_ref, _)) -> {
       let next_state =
         dispatch_monoid_prompt(
-          state,
+          base_state,
           chat_ref,
           "reflecting:" <> int.to_string(bound_loop.cycle) <> ":wait",
           monoid.reflect_prompt(bound_loop, sha, bound_loop.post_merge_metrics),
@@ -2532,6 +3081,8 @@ fn verify_github_pr_for_merge(
       head_repo:,
       base_repo:,
       draft:,
+      mergeable:,
+      mergeable_state:,
     ) ->
       case draft {
         True ->
@@ -2578,6 +3129,17 @@ fn verify_github_pr_for_merge(
               Error(WorkerConflict(
                 "PR #" <> int.to_string(pr_num) <> " is missing head.ref",
               ))
+          })
+          use _ <- result.try(case mergeable, mergeable_state {
+            Some(False), _ | _, Some("dirty") ->
+              Error(WorkerConflict(
+                "PR #"
+                <> int.to_string(pr_num)
+                <> " has a merge conflict against '"
+                <> loop.base_branch
+                <> "'",
+              ))
+            _, _ -> Ok(Nil)
           })
           use _ <- result.try(case live_sha {
             Some(s) if s == verified_sha -> Ok(Nil)
@@ -2734,7 +3296,99 @@ fn complete_pr_close(
       reflection: None,
     ))
   }
-  #(state, res)
+  let next_state = case res {
+    Ok(_) ->
+      State(
+        ..state,
+        pr_feedback_key: None,
+        pr_feedback_count: 0,
+        last_prompt_key: None,
+      )
+    Error(_) -> state
+  }
+  #(next_state, res)
+}
+
+fn classify_pr_feedback(msg: String) -> Option(String) {
+  let lower = string.lowercase(msg)
+  case
+    string.contains(lower, "checks failed"),
+    string.contains(lower, "merge conflict")
+    || string.contains(lower, "not mergeable"),
+    string.contains(lower, "head sha changed")
+  {
+    True, _, _ -> Some("checks_failed")
+    _, True, _ -> Some("merge_conflict")
+    _, _, True -> Some("head_moved")
+    _, _, _ -> None
+  }
+}
+
+fn maybe_notify_pr_feedback(
+  state: State,
+  loop: Loop,
+  pr_num: Int,
+  run: BuildRun,
+  msg: String,
+) -> State {
+  case classify_pr_feedback(msg), loop.monoid_chat {
+    Some(kind), Some(chat_ref) -> {
+      let cycle_prefix = "pr_feedback:" <> int.to_string(loop.cycle) <> ":"
+      // If we already notified the agent to fix checks/conflicts in this cycle and they pushed a fix
+      // before calling `run_report_pr`, do NOT burn budget on a redundant `head_moved` alert.
+      let skip_head_moved = case kind == "head_moved", state.pr_feedback_key {
+        True, Some(prev) ->
+          string.starts_with(prev, cycle_prefix)
+          && {
+            string.contains(prev, ":checks_failed:")
+            || string.contains(prev, ":merge_conflict:")
+          }
+        _, _ -> False
+      }
+      let head_sha = option.unwrap(run.head_sha, "none")
+      let fb_key =
+        cycle_prefix
+        <> head_sha
+        <> ":"
+        <> kind
+        <> ":"
+        <> string.slice(msg, 0, 120)
+      case
+        !skip_head_moved
+        && state.pr_feedback_key != Some(fb_key)
+        && state.pr_feedback_count < max_pr_feedback_retries
+      {
+        True -> {
+          logging.log(
+            logging.Info,
+            "notifying Monoid chat for loop "
+              <> loop.id
+              <> " PR #"
+              <> int.to_string(pr_num)
+              <> " ("
+              <> kind
+              <> ", sha="
+              <> string.slice(head_sha, 0, 8)
+              <> ", attempt "
+              <> int.to_string(state.pr_feedback_count + 1)
+              <> "/"
+              <> int.to_string(max_pr_feedback_retries)
+              <> ")",
+          )
+          let prompt = monoid.pr_feedback_prompt(loop, pr_num, run, kind, msg)
+          let dispatched =
+            dispatch_monoid_prompt(state, chat_ref, fb_key, prompt, True)
+          State(
+            ..dispatched,
+            pr_feedback_key: Some(fb_key),
+            pr_feedback_count: state.pr_feedback_count + 1,
+          )
+        }
+        False -> state
+      }
+    }
+    _, _ -> state
+  }
 }
 
 fn step_poll_pr(
@@ -2748,7 +3402,10 @@ fn step_poll_pr(
     <> " (cycle "
     <> int.to_string(loop.cycle)
     <> ")"
-  let try_merge_with_sha = fn(expected_head_sha: Option(String)) {
+  let try_merge_with_sha = fn(
+    expected_head_sha: Option(String),
+    pr_run_opt: Option(#(Int, BuildRun)),
+  ) {
     case loop.merge_policy {
       ManualReview -> #(
         state,
@@ -2799,7 +3456,15 @@ fn step_poll_pr(
               reflection: None,
             )),
           )
-          Error(reason) -> #(state, Error(WorkerInternal(reason)))
+          Error(reason) ->
+            case classify_pr_feedback(reason), pr_run_opt {
+              Some(_), Some(#(pr_num, run)) -> #(
+                maybe_notify_pr_feedback(state, loop, pr_num, run, reason),
+                Error(WorkerConflict(reason)),
+              )
+              Some(_), None -> #(state, Error(WorkerConflict(reason)))
+              None, _ -> #(state, Error(WorkerInternal(reason)))
+            }
         }
     }
   }
@@ -2818,7 +3483,7 @@ fn step_poll_pr(
         Ok(run) ->
           case verify_github_pr_for_merge(state, loop, run, pr_num) {
             Ok(GhReadyToMerge(verified_sha)) ->
-              try_merge_with_sha(Some(verified_sha))
+              try_merge_with_sha(Some(verified_sha), Some(#(pr_num, run)))
             Ok(GhPending(_)) -> #(
               state,
               Ok(AdvanceOutcome(
@@ -2855,6 +3520,11 @@ fn step_poll_pr(
                 now,
                 "pr_closed_without_merge",
               )
+            Error(WorkerConflict(msg) as e) -> {
+              let next_state =
+                maybe_notify_pr_feedback(state, loop, pr_num, run, msg)
+              #(next_state, Error(e))
+            }
             Error(e) -> #(state, Error(e))
           }
       }
@@ -2896,7 +3566,7 @@ fn step_poll_pr(
             }
             None ->
               case state.deps.vcs.name == "dry_run" && is_dry_run_pr(loop) {
-                True -> try_merge_with_sha(None)
+                True -> try_merge_with_sha(None, None)
                 False -> #(
                   state,
                   Ok(AdvanceOutcome(
@@ -2912,7 +3582,7 @@ fn step_poll_pr(
           }
         Error(_) ->
           case state.deps.vcs.name == "dry_run" && is_dry_run_pr(loop) {
-            True -> try_merge_with_sha(None)
+            True -> try_merge_with_sha(None, None)
             False -> #(
               state,
               Ok(AdvanceOutcome(
@@ -3201,25 +3871,92 @@ fn step_reflect_prompt(
           "awaiting_post_merge_signal",
         )
       }
-      let next_state =
-        dispatch_monoid_prompt(
+      case evaluate_stage_watchdog(loop1, force_prompt, now) {
+        WatchdogUnresponsive -> #(
           state,
-          chat_ref,
-          prompt_key,
-          monoid.reflect_prompt(loop1, sha, loop1.post_merge_metrics),
-          force_prompt,
+          Ok(AdvanceOutcome(
+            loop: loop1,
+            action: "agent_unresponsive",
+            suggestion: None,
+            solution: None,
+            run: None,
+            reflection: None,
+          )),
         )
-      #(
-        next_state,
-        Ok(AdvanceOutcome(
-          loop: loop1,
-          action:,
-          suggestion: None,
-          solution: None,
-          run: None,
-          reflection: None,
-        )),
-      )
+        WatchdogWithinSla -> #(
+          State(..state, last_prompt_key: Some(prompt_key)),
+          Ok(AdvanceOutcome(
+            loop: loop1,
+            action:,
+            suggestion: None,
+            solution: None,
+            run: None,
+            reflection: None,
+          )),
+        )
+        WatchdogRetry(attempt) -> {
+          logging.log(
+            logging.Warning,
+            "stage watchdog re-prompting reflecting for "
+              <> loop1.id
+              <> " (attempt "
+              <> int.to_string(attempt)
+              <> ")",
+          )
+          let stamped = mark_prompt_dispatched(state, loop1, attempt, now)
+          let next_state =
+            dispatch_monoid_prompt(
+              state,
+              chat_ref,
+              prompt_key <> ":r" <> int.to_string(attempt),
+              "[Reminder #"
+                <> int.to_string(attempt)
+                <> "] "
+                <> monoid.reflect_prompt(
+                stamped,
+                sha,
+                stamped.post_merge_metrics,
+              ),
+              True,
+            )
+          #(
+            next_state,
+            Ok(AdvanceOutcome(
+              loop: stamped,
+              action:,
+              suggestion: None,
+              solution: None,
+              run: None,
+              reflection: None,
+            )),
+          )
+        }
+        WatchdogSendFresh -> {
+          let stamped = case force_prompt {
+            True -> mark_prompt_dispatched(state, loop1, 0, now)
+            False -> loop1
+          }
+          let next_state =
+            dispatch_monoid_prompt(
+              state,
+              chat_ref,
+              prompt_key,
+              monoid.reflect_prompt(stamped, sha, stamped.post_merge_metrics),
+              force_prompt,
+            )
+          #(
+            next_state,
+            Ok(AdvanceOutcome(
+              loop: stamped,
+              action:,
+              suggestion: None,
+              solution: None,
+              run: None,
+              reflection: None,
+            )),
+          )
+        }
+      }
     }
   }
 }
