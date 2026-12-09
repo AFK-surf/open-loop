@@ -1,4 +1,5 @@
 import "lg"
+import "signals"
 import "loop_core"
 import "ui"
 import "view"
@@ -546,4 +547,127 @@ test "activity timeline renders newest-first with timestamps across all tabs on 
   mt.frames(8)
   lg::assert_apple_ui(mt, label="open_loop_activity_mobile_dark")
   mt.dispose()
+}
+
+test "create loop recommends workspace metrics and passes desktop and mobile Apple UI audits" {
+  let sizes = [(1280.0, 820.0), (390.0, 844.0)]
+  for size in sizes {
+    let epoch = ui::ref_new(0)
+    let lookups = ui::ref_new(0)
+    let submitted : signals::Ref[Option[CreateLoopInput]] = ui::ref_new(None)
+    let worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+      match cmd {
+        ApiCmd::FetchWorkspaceRepos(ws_id) => {
+          debug_assert(ws_id == "ws_demo", "prefetch is workspace-scoped")
+          emit(ApiEvent::WorkspaceReposLoaded(ws_id, [
+            { full_name: "acme/editor", default_branch: "trunk", is_private: true },
+            { full_name: "acme/docs", default_branch: "main", is_private: false },
+          ]))
+        }
+        ApiCmd::RecommendMetrics(request, ws, repo, goal, branch) => {
+          debug_assert(ws == "ws_demo" && repo == "acme/editor" && goal == "Reduce frame latency" && branch == "trunk", "selected repository and optimization goal sent")
+          epoch.v = request
+          emit(ApiEvent::RecommendationLoaded(request, true, {
+            id: "rec_demo", repo: repo, base_branch: branch, goal: goal, status: "pending",
+            suggested_name: "", metrics: [], cadence_seconds: None, merge_method: "",
+            rationale: "", error: "", monoid_chat_url: "https://monoid.example.com/chats/demo",
+          }))
+        }
+        ApiCmd::FetchRecommendation(request, id) => {
+          debug_assert(request == epoch.v && id == "rec_demo", "only active recommendation fetched")
+          lookups.v = lookups.v + 1
+          if lookups.v >= 2 {
+            emit(ApiEvent::RecommendationLoaded(request, false, {
+              id: id, repo: "acme/editor", base_branch: "trunk", goal: "Reduce frame latency", status: "ready",
+              suggested_name: "Editor frame latency",
+              metrics: [
+                { name: "build failures", unit: "count", baseline_value: 0L, target_value: 0L, current_value: 0L, direction: "lower", role: "guardrail" },
+                { name: "frame p95", unit: "us", baseline_value: 12000L, target_value: 9000L, current_value: 12000L, direction: "lower", role: "goal" },
+                { name: "throughput", unit: "fps", baseline_value: 50L, target_value: 60L, current_value: 50L, direction: "higher", role: "goal" },
+              ],
+              cadence_seconds: Some(300L), merge_method: "rebase", rationale: "Use the 200-block frame benchmark.",
+              error: "", monoid_chat_url: "https://monoid.example.com/chats/demo",
+            }))
+          }
+        }
+        ApiCmd::CreateLoop(input) => { submitted.v = Some(input) }
+        _ => ()
+      }
+    })
+    let app = App::new(worker, live_mode=true)
+    app.auth_checked.set(true)
+    app.active_workspace_id.set("ws_demo")
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=size.0, h=size.1, theme=lg::ui_theme)
+    app.open_create()
+    t.frames(24)
+    debug_assert(has_drawn_text(t, "New optimization loop"), "create sheet title is visible")
+    debug_assert(has_drawn_text(t, "Repository") && has_drawn_text(t, "Optimization goal"), "visible labels are painted")
+    debug_assert(has_drawn_text(t, "acme/editor") && has_drawn_text(t, "acme/docs"), "authorized repository chips appear")
+    let height = if size.0 < 820.0 { 44.0 } else { 32.0 }
+    let field = t.get(.TextField, label="Repository").rect
+    let mut field_height = 0.0
+    for rect in t.drawn_rects() {
+      // Match the input's painted frame around its inset text editor.
+      if (rect.0 + s12 - field.0).abs() < 0.5 &&
+      (rect.2 - 2.0 * s12 - field.2).abs() < 0.5 &&
+      (rect.1 + rect.3 * 0.5 - field.1 - field.3 * 0.5).abs() < 0.5 {
+        field_height = rect.3
+      }
+    }
+    debug_assert(field_height == height, "repository field should be \{height}pt, measured \{field_height}pt")
+    debug_assert(t.get(.Button, label="Create Loop").rect.3 == height, "create button follows the viewport")
+    if size.0 >= 820.0 {
+      debug_assert(has_drawn_text(t, "Baseline") && has_drawn_text(t, "Target"), "desktop shows primary metric values above the fold")
+    }
+    // The modal is an lg overlay. Use lg's overlay exception for coverage while
+    // retaining overlap, scrolling and craft checks at each state.
+    lg::assert_apple_ui(t, label="create_loop_open_light", allow_large_overlay=true)
+
+    app.field_repo.set("eDiT")
+    t.frames(4)
+    debug_assert(has_drawn_text(t, "acme/editor") && !has_drawn_text(t, "acme/docs"), "repo suggestions filter case-insensitively")
+    t.click(.Button, label="acme/editor")
+    app.field_goal.set("Reduce frame latency")
+    t.frames(4)
+    debug_assert(app.field_repo.text() == "acme/editor", "repo chip fills the field")
+    debug_assert(t.query(.Button, label="acme/editor").is_none(), "exact repository match hides the chip")
+    t.click(.Button, label="Analyze & Recommend")
+    t.frames(12)
+    debug_assert(has_drawn_text(t, "Analyzing in Monoid…"), "analysis status is visible")
+    debug_assert(has_text(t, "Check Status") && has_text(t, "View session ↗"), "status and session actions")
+    lg::assert_apple_ui(t, label="create_loop_pending_light", allow_large_overlay=true)
+    app.toggle_dark()
+    t.frames(16)
+    lg::assert_apple_ui(t, label="create_loop_pending_dark", allow_large_overlay=true)
+
+    app.on_event(ApiEvent::RecommendationReady("rec_other"))
+    t.frames(4)
+    debug_assert(lookups.v == 1, "unrelated readiness is ignored")
+    app.on_event(ApiEvent::RecommendationReady("rec_demo"))
+    t.frames(12)
+    debug_assert(app.field_name.text() == "Editor frame latency" && app.field_metric.text() == "frame p95", "primary goal chosen even when a guardrail is first")
+    debug_assert(app.field_unit.text() == "us" && app.field_baseline.text() == "12000" && app.field_target.text() == "9000", "primary metric fields filled")
+    debug_assert(app.create_primary_direction() == "lower" && app.field_cadence.text() == "300", "metric direction and cadence filled")
+    debug_assert(app.extra_metrics.v.length() == 2 && app.extra_metrics.v[0].role.get() == "guardrail" && app.extra_metrics.v[1].role.get() == "goal", "extra metric roles retained")
+    debug_assert(app.create_merge_method.get() == "rebase" && has_drawn_text(t, "Use the 200-block frame benchmark."), "merge method and rationale filled")
+    lg::assert_apple_ui(t, label="create_loop_ready_dark", allow_large_overlay=true)
+    app.toggle_dark()
+    t.frames(16)
+    lg::assert_apple_ui(t, label="create_loop_ready_light", allow_large_overlay=true)
+
+    let _ = t.scroll_all_to_end()
+    t.frames(12)
+    debug_assert(has_drawn_text(t, "Merge method") && has_drawn_text(t, "Rebase"), "merge method remains visible when scrolled")
+    lg::assert_apple_ui(t, label="create_loop_strategy_light", allow_large_overlay=true)
+    t.click(.Button, label="Create Loop")
+    t.frames(8)
+    match submitted.v {
+      Some(input) => {
+        debug_assert(input.merge_method == "rebase" && input.base_branch == "trunk", "create sends chosen merge method and analyzed branch")
+        debug_assert(input.metrics.length() == 3 && input.metrics[0].direction == "lower", "create sends all recommended metrics")
+      }
+      None => panic("create command not submitted")
+    }
+    t.dispose()
+  }
 }

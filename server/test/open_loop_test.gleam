@@ -30,6 +30,7 @@ import open_loop/model.{
 }
 import open_loop/monoid
 import open_loop/ops
+import open_loop/recommendations
 import open_loop/registry
 import open_loop/store
 import open_loop/vcs
@@ -102,6 +103,7 @@ fn start_test_ctx_full(
   let conn_name = process.new_name("ol_test_conn_" <> random_hex(4))
   let sup_name = process.new_name("ol_test_sup_" <> random_hex(4))
   let reg_name = process.new_name("ol_test_reg_" <> random_hex(4))
+  let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
   let st = store.from_name(store_name)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
@@ -120,6 +122,10 @@ fn start_test_ctx_full(
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(recommendations.supervised(
+      rec_name,
+      monoid_client.archive_chat,
+    ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -134,6 +140,8 @@ fn start_test_ctx_full(
       auth: auth.token_only(auth_token),
       allowed_hosts:,
       monoid_mode: monoid_client.name,
+      monoid: monoid_client,
+      recommendations: recommendations.from_name(rec_name),
       vcs_mode: vcs_provider.name,
       github_app: None,
       can_merge_repo: vcs_provider.can_merge_repo,
@@ -547,6 +555,7 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
         let u = "https://monoid.example.com/c/" <> loop.id
         Ok(#(u, Some(u)))
       },
+      create_chat: fn(_, _, _, _) { Error("offline") },
       resolve_chat_url: fn(loop) {
         Ok(model.sanitize_http_url(loop.monoid_chat))
       },
@@ -1438,6 +1447,7 @@ pub fn local_placeholder_chat_upgrades_to_remote_monoid_test() {
         let u = "https://monoid.example.com/c/upgraded-" <> loop.id
         Ok(#(u, Some(u)))
       },
+      create_chat: fn(_, _, _, _) { Error("offline") },
       resolve_chat_url: fn(loop) {
         Ok(model.sanitize_http_url(loop.monoid_chat))
       },
@@ -2814,7 +2824,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
       "gh:1",
     )
 
-  // GlobalToken tools/list returns all 33 tools; ScopedMcp (ol_mcp_* and ol_conn_*) returns 24 filtered tools
+  // Check the complete tool list and the restricted lists for both scoped token types.
   let list_body =
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
   let g_list_resp =
@@ -2831,10 +2841,11 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(g_tools) == 36
+  assert list.length(g_tools) == 40
   assert list.contains(g_tools, "workspace_create")
   assert list.contains(g_tools, "workspace_invite_preview")
   assert list.contains(g_tools, "loop_rebind_chat")
+  assert list.contains(g_tools, "loop_recommend_metrics")
 
   let m_list_resp =
     http_req(ctx, ghttp.Post, "/mcp", list_body, [
@@ -2850,7 +2861,10 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(m_tools) == 24
+  assert list.length(m_tools) == 27
+  assert !list.contains(m_tools, "loop_recommend_metrics")
+  assert list.contains(m_tools, "loop_recommendation_get")
+  assert list.contains(m_tools, "loop_recommendation_submit")
   assert !list.contains(m_tools, "workspace_create")
   assert !list.contains(m_tools, "workspace_token_create")
   assert list.contains(m_tools, "workspace_list")
@@ -2872,7 +2886,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(c_tools) == 24
+  assert c_tools == m_tools
   let c_rest_denied =
     http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
       #("authorization", "Bearer " <> conn_tok),
@@ -3234,6 +3248,7 @@ pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
       ensure_chat: fn(loop, _prompt) {
         Ok(#("monoid://connector/ws_local/st/open-loop-" <> loop.id, None))
       },
+      create_chat: fn(_, _, _, _) { Error("offline") },
       resolve_chat_url: fn(loop) {
         process.send(backfill_done, loop.id)
         Ok(Some(expected_url))
@@ -3506,6 +3521,7 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
   let conn_name = process.new_name("test_gh_conn")
   let sup_name = process.new_name("test_gh_sup")
   let reg_name = process.new_name("test_gh_reg")
+  let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
   let st = store.from_name(store_name)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
@@ -3525,6 +3541,10 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(recommendations.supervised(
+      rec_name,
+      monoid.local_client().archive_chat,
+    ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -3552,6 +3572,8 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
       auth: auth_cfg,
       allowed_hosts: [],
       monoid_mode: "local",
+      monoid: monoid.local_client(),
+      recommendations: recommendations.from_name(rec_name),
       vcs_mode: vcs_prov.name,
       github_app: Some(gh_app),
       can_merge_repo: vcs_prov.can_merge_repo,
@@ -3917,6 +3939,7 @@ pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
         process.send(spy_sub, "turn:" <> chat_ref <> "|" <> prompt)
         Ok(Nil)
       },
+      create_chat: fn(_, _, _, _) { Error("offline") },
       resolve_chat_url: fn(_loop) { Ok(None) },
       archive_chat: fn(_ref) { Ok(Nil) },
     )
@@ -4261,6 +4284,7 @@ pub fn github_app_install_without_code_chains_oauth_test() {
   let conn_name = process.new_name("test_gh_chain_conn")
   let sup_name = process.new_name("test_gh_chain_sup")
   let reg_name = process.new_name("test_gh_chain_reg")
+  let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
   let st = store.from_name(store_name)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
@@ -4280,6 +4304,10 @@ pub fn github_app_install_without_code_chains_oauth_test() {
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(recommendations.supervised(
+      rec_name,
+      monoid.local_client().archive_chat,
+    ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -4307,6 +4335,8 @@ pub fn github_app_install_without_code_chains_oauth_test() {
       auth: auth_cfg,
       allowed_hosts: [],
       monoid_mode: "local",
+      monoid: monoid.local_client(),
+      recommendations: recommendations.from_name(rec_name),
       vcs_mode: vcs_prov.name,
       github_app: Some(gh_app),
       can_merge_repo: vcs_prov.can_merge_repo,
@@ -4475,4 +4505,468 @@ pub fn github_app_install_without_code_chains_oauth_test() {
   let assert Ok(loc_susp) = response.get_header(cb_susp, "location")
   assert loc_susp
     == "/w/" <> ws_b.id <> "/settings/github?github_error=access_denied"
+}
+
+pub fn agent_metric_recommendation_roundtrip_test() {
+  let assert Ok(conn) = connector.start()
+  let monoid =
+    connector.monoid_client(conn.data, Some("https://loop.example.com"))
+  let #(base_ctx, data_dir) =
+    start_test_ctx_custom(
+      Some("admin-test"),
+      monoid,
+      vcs.dry_run_vcs_provider(),
+    )
+  let auth_config =
+    auth.AuthConfig(
+      ..base_ctx.auth,
+      github_client_id: Some("test-client-id"),
+      github_client_secret: Some("test-client-secret"),
+      github_allow_any: True,
+    )
+  let ctx = ops.Context(..base_ctx, connector: conn.data, auth: auth_config)
+  let assert Ok(ws) = workspace.create(ctx.workspaces, "Acme", "gh:1", "alex")
+  let assert Ok(other) =
+    workspace.create(ctx.workspaces, "Other", "gh:2", "sam")
+  let assert Ok(#(_, connector_token)) =
+    workspace.create_token(
+      ctx.workspaces,
+      ws.id,
+      workspace.ConnectorToken,
+      "Station",
+      "gh:1",
+    )
+  let assert Ok(#(_, scoped_token)) =
+    workspace.create_token(
+      ctx.workspaces,
+      ws.id,
+      workspace.McpToken,
+      "Agent MCP",
+      "gh:1",
+    )
+  let assert Ok(#(_, cross_token)) =
+    workspace.create_token(
+      ctx.workspaces,
+      other.id,
+      workspace.McpToken,
+      "Other MCP",
+      "gh:2",
+    )
+  let creator_headers = [
+    #("authorization", "Bearer admin-test"),
+    ..json_headers()
+  ]
+  let headers = [
+    #("authorization", "Bearer " <> scoped_token),
+    ..json_headers()
+  ]
+  let cross_headers = [
+    #("authorization", "Bearer " <> cross_token),
+    ..json_headers()
+  ]
+  let path = "/api/v1/loops/recommendations"
+  let body =
+    "{\"workspace_id\":\""
+    <> ws.id
+    <> "\",\"repo\":\"acme/editor\",\"base_branch\":\"trunk\",\"goal\":\"Reduce 200-block frame latency\"}"
+  assert http_req(ctx, ghttp.Post, path, body, headers).status == 403
+  let call =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_recommend_metrics\",\"arguments\":"
+    <> body
+    <> "}}"
+  list.each([scoped_token, connector_token], fn(token) {
+    let denied =
+      http_req(ctx, ghttp.Post, "/mcp", call, [
+        #("authorization", "Bearer " <> token),
+        ..json_headers()
+      ])
+    assert denied.status == 200
+    let denied_body = simulate.read_body(denied)
+    assert json.parse(
+        denied_body,
+        decode.at(["result", "isError"], decode.bool),
+      )
+      == Ok(True)
+    assert string.contains(denied_body, "forbidden")
+  })
+  let offline = http_req(ctx, ghttp.Post, path, body, creator_headers)
+  assert offline.status == 503
+  assert string.contains(
+    simulate.read_body(offline),
+    "No online workspace station available",
+  )
+
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(http.serve(_, ctx, "test-secret-key-base-0123456789abcdef"))
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let assert Ok(sock) =
+    ws_connect_erl(
+      port,
+      "/v1/connect?name=analyzer",
+      "Bearer " <> connector_token,
+    )
+  let assert Ok(_) = ws_recv_text_erl(sock, 3000)
+
+  let events_sub = process.new_subject()
+  events.subscribe(ctx.hub, process.self(), fn(ev) {
+    process.send(events_sub, ev)
+  })
+  let dispatch = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let accepted = http_req(ctx, ghttp.Post, path, body, creator_headers)
+      process.send(dispatch, #(accepted.status, simulate.read_body(accepted)))
+    })
+  let assert Ok(invite) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(invite, "\"method\":\"task.invite\"")
+  assert string.contains(invite, "Recommend Open Loop metrics · acme/editor")
+  let assert Ok(invite_id) =
+    json.parse(invite, decode.at(["id"], decode.string))
+  let assert Ok(task_id) =
+    json.parse(invite, decode.at(["params", "task"], decode.string))
+  let rec_id = string.drop_start(task_id, 10)
+  assert string.starts_with(rec_id, "rec_")
+  assert string.length(rec_id) == 16
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\""
+        <> invite_id
+        <> "\",\"type\":\"response\",\"result\":{\"chat_url\":\"https://monoid.example.com/chats/demo\"}}",
+    )
+  let assert Ok(put) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(put, "\"method\":\"task.put\"")
+  assert string.contains(put, "loop_recommendation_submit")
+  assert string.contains(put, rec_id)
+  assert string.contains(put, "acme/editor")
+  assert string.contains(put, "trunk")
+  assert string.contains(put, "Reduce 200-block frame latency")
+  let assert Ok(put_id) = json.parse(put, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\""
+        <> put_id
+        <> "\",\"type\":\"response\",\"result\":{\"through\":1}}",
+    )
+  let assert Ok(#(202, pending)) = process.receive(dispatch, 3000)
+  assert json.parse(
+      pending,
+      decode.at(["recommendation", "status"], decode.string),
+    )
+    == Ok("pending")
+  assert json.parse(
+      pending,
+      decode.at(["recommendation", "monoid_chat_url"], decode.string),
+    )
+    == Ok("https://monoid.example.com/chats/demo")
+
+  let item_path = path <> "/" <> rec_id
+  let other_user_headers = [
+    #(
+      "cookie",
+      auth.session_cookie_name
+        <> "="
+        <> auth.mint_session_cookie(
+        auth_config,
+        "gh:2",
+        "sam",
+        "github",
+        auth.now_ms() / 1000,
+      ),
+    ),
+  ]
+  let hidden = http_req(ctx, ghttp.Get, item_path, "", other_user_headers)
+  let missing =
+    http_req(ctx, ghttp.Get, path <> "/rec_missing", "", other_user_headers)
+  assert hidden.status == 404
+  assert missing.status == 404
+  assert simulate.read_body(hidden) == simulate.read_body(missing)
+  let recommendation =
+    "{\"name\":\"Editor latency\",\"metrics\":["
+    <> "{\"name\":\"frame_p95\",\"unit\":\"us\",\"baseline_value\":12000,\"target_value\":9000,\"direction\":\"lower\",\"role\":\"goal\"},"
+    <> "{\"name\":\"frames_per_second\",\"baseline_value\":50,\"target_value\":60,\"direction\":\"higher\",\"role\":\"goal\"},"
+    <> "{\"name\":\"test_failures\",\"baseline_value\":0,\"target_value\":0,\"direction\":\"lower\",\"role\":\"guardrail\"}"
+    <> "],\"cadence_seconds\":300,\"merge_method\":\"rebase\",\"rationale\":\"Use frame benchmark and preserve the single-commit history.\"}"
+  assert http_req(ctx, ghttp.Get, item_path, "", cross_headers).status == 403
+  assert http_req(ctx, ghttp.Post, item_path, recommendation, cross_headers).status
+    == 403
+  assert http_req(
+      ctx,
+      ghttp.Post,
+      item_path,
+      "{\"name\":\"Editor\",\"metrics\":[]}",
+      headers,
+    ).status
+    == 400
+  let submit_call =
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_recommendation_submit\",\"arguments\":{\"rec_id\":\""
+    <> rec_id
+    <> "\","
+    <> string.drop_start(recommendation, 1)
+    <> "}}"
+  let submitted = http_req(ctx, ghttp.Post, "/mcp", submit_call, headers)
+  assert submitted.status == 200
+  assert json.parse(
+      simulate.read_body(submitted),
+      decode.at(["result", "isError"], decode.bool),
+    )
+    == Ok(False)
+
+  let loaded = http_req(ctx, ghttp.Get, item_path, "", headers)
+  assert loaded.status == 200
+  let ready = simulate.read_body(loaded)
+  assert json.parse(
+      ready,
+      decode.at(["recommendation", "status"], decode.string),
+    )
+    == Ok("ready")
+  assert json.parse(
+      ready,
+      decode.at(["recommendation", "merge_method"], decode.string),
+    )
+    == Ok("rebase")
+  assert json.parse(
+      ready,
+      decode.at(["recommendation", "rationale"], decode.string),
+    )
+    == Ok("Use frame benchmark and preserve the single-commit history.")
+  assert json.parse(
+      ready,
+      decode.at(
+        ["recommendation", "metrics"],
+        decode.list(decode.at(["role"], decode.string)),
+      ),
+    )
+    == Ok(["goal", "goal", "guardrail"])
+
+  let assert Ok(event) = process.receive(events_sub, 2000)
+  assert event.event.kind == "recommendation.ready"
+  assert event.event.workspace_id == ws.id
+  assert event.event.loop_id == rec_id
+  assert string.contains(
+    events.frame(event),
+    "\"recommendation_id\":\"" <> rec_id <> "\"",
+  )
+  let assert Ok(leave) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(leave, "\"method\":\"task.leave\"")
+  assert string.contains(leave, task_id)
+  let assert Ok(leave_id) = json.parse(leave, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\"" <> leave_id <> "\",\"type\":\"response\",\"result\":{}}",
+    )
+  assert http_req(ctx, ghttp.Post, item_path, recommendation, headers).status
+    == 200
+  assert process.receive(events_sub, 50) == Error(Nil)
+  ws_close_erl(sock)
+  let _ = remove_dir_erl(data_dir)
+}
+
+pub fn recommendation_pending_quota_test() {
+  let started = process.new_subject()
+  let client =
+    monoid.MonoidClient(..monoid.local_client(), create_chat: fn(ws, id, _, _) {
+      process.send(started, ws)
+      Ok(#("monoid://test/" <> id, None))
+    })
+  let #(ctx, data_dir) =
+    start_test_ctx_custom(
+      Some("admin-test"),
+      client,
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(first) =
+    workspace.create(ctx.workspaces, "Acme", "gh:1", "alex")
+  let assert Ok(second) =
+    workspace.create(ctx.workspaces, "Other", "gh:2", "sam")
+  let recommend = fn(ws_id) {
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/recommendations",
+      "{\"workspace_id\":\""
+        <> ws_id
+        <> "\",\"repo\":\"acme/editor\",\"goal\":\"Reduce latency\"}",
+      [#("authorization", "Bearer admin-test"), ..json_headers()],
+    ).status
+  }
+  let results = process.new_subject()
+  let requests = list.repeat(Nil, 8)
+  list.each(requests, fn(_) {
+    let _ =
+      process.spawn_unlinked(fn() { process.send(results, recommend(first.id)) })
+  })
+  let statuses =
+    list.map(requests, fn(_) {
+      let assert Ok(status) = process.receive(results, 3000)
+      status
+    })
+  assert list.count(statuses, fn(status) { status == 202 }) == 5
+  assert list.count(statuses, fn(status) { status == 409 }) == 3
+  list.each(list.repeat(Nil, 5), fn(_) {
+    assert process.receive(started, 1000) == Ok(first.id)
+  })
+  // Rejections never start another Station chat or spend the other tenant's quota.
+  assert recommend(second.id) == 202
+  assert process.receive(started, 1000) == Ok(second.id)
+  let _ = remove_dir_erl(data_dir)
+}
+
+fn recommendation_draft(
+  id: String,
+  workspace_id: String,
+  status: recommendations.Status,
+  at: Int,
+) -> recommendations.Recommendation {
+  recommendations.Recommendation(
+    id:,
+    workspace_id:,
+    repo: "acme/editor",
+    base_branch: "main",
+    goal: "Reduce latency",
+    status:,
+    suggested_name: "",
+    metrics: [],
+    cadence_seconds: None,
+    merge_method: None,
+    rationale: "",
+    error: "",
+    monoid_chat: Some(id),
+    monoid_chat_url: None,
+    chat_archived: False,
+    created_at_ms: at,
+    updated_at_ms: at,
+  )
+}
+
+pub fn recommendation_eviction_and_expiry_test() {
+  let archived = process.new_subject()
+  let client =
+    monoid.MonoidClient(..monoid.local_client(), archive_chat: fn(chat) {
+      process.send(archived, chat)
+      Ok(Nil)
+    })
+  let #(ctx, data_dir) =
+    start_test_ctx_custom(None, client, vcs.dry_run_vcs_provider())
+  let store = ctx.recommendations
+  let now = auth.now_ms()
+  let insert = fn(id, workspace_id, status, at) {
+    assert recommendations.insert(
+        store,
+        recommendation_draft(id, workspace_id, status, at),
+      )
+      == Ok(Nil)
+  }
+  insert("other_older", "ws_other", recommendations.Ready, now - 3000)
+  insert("acme_pending", "ws_acme", recommendations.Pending, now - 2000)
+  insert("acme_oldest_completed", "ws_acme", recommendations.Ready, now - 1000)
+  let newer =
+    list.index_map(list.repeat(Nil, 18), fn(_, index) {
+      let id = "acme_ready_" <> int.to_string(index)
+      insert(id, "ws_acme", recommendations.Ready, now)
+      id
+    })
+  insert("acme_new", "ws_acme", recommendations.Pending, now)
+  assert recommendations.get(store, "acme_oldest_completed") == None
+  assert process.receive(archived, 1000) == Ok("acme_oldest_completed")
+  list.each(["other_older", "acme_pending", "acme_new", ..newer], fn(id) {
+    let assert Some(_) = recommendations.get(store, id)
+  })
+  insert("expired", "ws_other", recommendations.Pending, now - 1_800_001)
+  assert recommendations.get(store, "expired") == None
+  assert process.receive(archived, 1000) == Ok("expired")
+  let _ = remove_dir_erl(data_dir)
+}
+
+pub fn workspace_github_repos_test() {
+  let requests = process.new_subject()
+  let gh_handler = fn(req: request.Request(mist.Connection)) {
+    let assert Ok(query) = request.get_query(req)
+    let #(status, body) = case req.method, request.path_segments(req) {
+      ghttp.Post, ["app", "installations", "777", "access_tokens"] -> {
+        process.send(requests, "mint")
+        #(
+          201,
+          "{\"token\":\"ghs_test\",\"expires_at\":\"2099-01-01T00:00:00Z\"}",
+        )
+      }
+      ghttp.Get, ["installation", "repositories"] ->
+        case request.get_header(req, "authorization"), query {
+          Ok("Bearer ghs_test"), [#("per_page", "100"), #("page", "2")] -> {
+            process.send(requests, "page 2")
+            #(
+              200,
+              "{\"total_count\":101,\"repositories\":[{\"full_name\":\"acme/alpha\",\"default_branch\":\"trunk\",\"private\":true}]}",
+            )
+          }
+          Ok("Bearer ghs_test"), [#("per_page", "100")] -> {
+            process.send(requests, "page 1")
+            #(
+              200,
+              "{\"total_count\":101,\"repositories\":[{\"full_name\":\"acme/zulu\",\"default_branch\":\"main\",\"private\":false}]}",
+            )
+          }
+          _, _ -> #(400, "{}")
+        }
+      _, _ -> #(404, "{}")
+    }
+    response.new(status)
+    |> response.set_header("content-type", "application/json")
+    |> response.set_body(mist.Bytes(bytes_tree.from_string(body)))
+  }
+  let gh_port = free_port()
+  let assert Ok(_) =
+    mist.new(gh_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(gh_port)
+    |> mist.start
+  let base = "http://127.0.0.1:" <> int.to_string(gh_port)
+  let assert Ok(app) =
+    github_app.start_actor(github_app.GitHubAppConfig(
+      app_id: "123",
+      slug: "open-loop-test",
+      private_key_pem: generate_test_rsa_pem_erl(),
+      api_base: base,
+      oauth_base: base,
+      client_id: "test-client",
+      client_secret: "test-secret",
+    ))
+  let #(base_ctx, data_dir) = start_test_ctx(None)
+  let ctx = ops.Context(..base_ctx, github_app: Some(app.data))
+  let assert Ok(ws) = workspace.create(ctx.workspaces, "Acme", "gh:1", "alex")
+  let path = "/api/v1/workspaces/" <> ws.id <> "/github-repos"
+  let empty = http_req(ctx, ghttp.Get, path, "", [])
+  assert empty.status == 200
+  assert simulate.read_body(empty) == "{\"repos\":[]}"
+  let assert Ok(_) =
+    workspace.bind_github_installation(
+      ctx.workspaces,
+      ws.id,
+      777,
+      "acme",
+      "Organization",
+      "gh:1",
+    )
+  let assert Ok(_) =
+    workspace.bind_github_installation(
+      ctx.workspaces,
+      ws.id,
+      778,
+      "other",
+      "Organization",
+      "gh:1",
+    )
+  let repos = http_req(ctx, ghttp.Get, path, "", [])
+  assert repos.status == 200
+  assert simulate.read_body(repos)
+    == "{\"repos\":[{\"full_name\":\"acme/alpha\",\"default_branch\":\"trunk\",\"private\":true},{\"full_name\":\"acme/zulu\",\"default_branch\":\"main\",\"private\":false}]}"
+  assert process.receive(requests, 1000) == Ok("mint")
+  assert process.receive(requests, 1000) == Ok("page 1")
+  assert process.receive(requests, 1000) == Ok("page 2")
+  let _ = remove_dir_erl(data_dir)
 }

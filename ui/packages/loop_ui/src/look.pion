@@ -317,6 +317,7 @@ pub fn DsButton(
   tone~ : BtnTone = BtnTone::Secondary,
   disabled~ : () -> Bool = fn() { false },
   full_width~ : Bool = false,
+  sheet_footer~ : Bool = false,
   on_press~ : () -> Unit,
 ) -> view::View {
   let (h, font_sz, rad, px) = match size {
@@ -341,7 +342,7 @@ pub fn DsButton(
       .gap(view::Live::Is(s4))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .shrink(view::Live::Is(0.0))
-      .radius(view::Live::Is(rad))
+      .radius(view::Live::Is(if sheet_footer { 12.0 } else { rad }))
       .alpha(view::Live::By(fn() { if disabled() { 0.42 } else { 1.0 } }))
       if full_width {
         let _ = v.grow(view::Live::Is(1.0)).center()
@@ -550,6 +551,68 @@ pub fn DsField(
     )
     let _ = inner.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
   })
+}
+
+pub fn DsLabeledControl(
+  parent : view::View,
+  app : App,
+  label : String,
+  child : (view::View) -> Unit,
+) -> view::View {
+  parent.box(fn(v : view::View) -> Unit {
+    let _ = v.gap(view::Live::Is(s4))
+    let _ = Words(v, text=fn() { label }, size=t_sm, weight=500, ink=fn() { pal(app).text_secondary }, wrap=true)
+    child(v)
+  })
+}
+
+pub fn DsLabeledField(
+  parent : view::View,
+  app : App,
+  fld : ui::Field,
+  label~ : String,
+  placeholder~ : String = "",
+  touch~ : Bool = false,
+) -> view::View {
+  DsLabeledControl(parent, app, label, fn(col : view::View) -> Unit {
+    let _ = DsField(col, app, fld, label=label, placeholder=placeholder, touch=touch)
+  })
+}
+
+pub fn DsFormCard(parent : view::View, app : App, child : (view::View) -> Unit) -> view::View {
+  parent.box(fn(v : view::View) -> Unit {
+    let _ = v
+    .padding(view::Live::Is((s10, s8, s10, s8)))
+    .gap(view::Live::Is(s8))
+    .radius(view::Live::Is(r_sm))
+    .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+    .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+    child(v)
+  })
+}
+
+pub fn DsRepoChip(parent : view::View, app : App, repo : String, touch : Bool, on_press : () -> Unit) -> Unit {
+  let height = if touch { 44.0 } else { 28.0 }
+  let _ = headless::button(
+    parent,
+    fn() { repo },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(height)))
+      .max_width(view::Live::Is(Some(240.0)))
+      .padding(view::Live::Is((s10, s0, s10, s0)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .radius(view::Live::Is(height * 0.5))
+      .ground(view::Live::By(fn() {
+        if v.pressed() || v.pointed() { pal(app).bg_hover } else { pal(app).bg_secondary }
+      }))
+      .edge(view::Live::By(fn() { (border_w, pal(app).border_secondary) }))
+      let _ = Words(v, text=fn() { repo }, size=t_sm, weight=500, ink=fn() { pal(app).text_primary }, shrinks=true)
+    },
+  )
 }
 
 // ── Desktop Sidebar Row (14px vector stage ring + title + stage subtitle + tabular metric) ──

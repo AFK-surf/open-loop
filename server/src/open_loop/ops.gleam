@@ -21,6 +21,8 @@ import open_loop/connector.{type ConnectorHub}
 import open_loop/events.{type Hub, Event}
 import open_loop/github_app.{type GitHubApp}
 import open_loop/model.{type Loop, Loop, ManualReview, Observing}
+import open_loop/monoid.{type MonoidClient}
+import open_loop/recommendations.{type Recommendation, type RecommendationsStore}
 import open_loop/registry.{type Registry}
 import open_loop/store.{type Store}
 import open_loop/worker.{
@@ -43,6 +45,8 @@ pub type Context {
     auth: AuthConfig,
     allowed_hosts: List(String),
     monoid_mode: String,
+    monoid: MonoidClient,
+    recommendations: RecommendationsStore,
     vcs_mode: String,
     github_app: Option(GitHubApp),
     can_merge_repo: fn(String, String) -> Bool,
@@ -54,6 +58,8 @@ pub type Context {
 const narrative_max_length = 65_536
 
 const title_max_length = 500
+
+const optimization_goal_max_length = 8192
 
 const loop_name_max_length = 300
 
@@ -98,6 +104,7 @@ pub type Failure {
   NotFound(String)
   Conflict(String)
   InternalError(String)
+  Unavailable(String)
 }
 
 pub type OpResult {
@@ -320,6 +327,100 @@ pub fn all() -> List(Op) {
         ),
       ],
       run: run_workspace_github_disconnect,
+    ),
+    Op(
+      id: "workspace.github_repos",
+      mcp_name: "workspace_github_repos",
+      method: Get,
+      path: "/api/v1/workspaces/{workspace_id}/github-repos",
+      success_status: 200,
+      summary: "List repositories accessible to this workspace's GitHub App installations",
+      params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
+      run: run_workspace_github_repos,
+    ),
+    Op(
+      id: "loop.recommend_metrics",
+      mcp_name: "loop_recommend_metrics",
+      method: Post,
+      path: "/api/v1/loops/recommendations",
+      success_status: 202,
+      summary: "Ask an online workspace Station to recommend optimization metrics",
+      params: [
+        Param("workspace_id", Body, Str, False, "Target workspace identifier"),
+        Param("repo", Body, StrMax(160), True, "GitHub repository (owner/name)"),
+        Param(
+          "goal",
+          Body,
+          StrMax(optimization_goal_max_length),
+          True,
+          "Optimization goal",
+        ),
+        Param(
+          "base_branch",
+          Body,
+          Str,
+          False,
+          "Repository branch to analyze (default: main)",
+        ),
+      ],
+      run: run_recommend_metrics,
+    ),
+    Op(
+      id: "loop.get_recommendation",
+      mcp_name: "loop_recommendation_get",
+      method: Get,
+      path: "/api/v1/loops/recommendations/{rec_id}",
+      success_status: 200,
+      summary: "Read a workspace metric recommendation",
+      params: [Param("rec_id", Path, Str, True, "Recommendation identifier")],
+      run: run_get_recommendation,
+    ),
+    Op(
+      id: "loop.submit_recommendation",
+      mcp_name: "loop_recommendation_submit",
+      method: Post,
+      path: "/api/v1/loops/recommendations/{rec_id}",
+      success_status: 200,
+      summary: "Submit measured goals and guardrails for a recommendation",
+      params: [
+        Param("rec_id", Path, Str, True, "Recommendation identifier"),
+        Param(
+          "name",
+          Body,
+          StrMax(loop_name_max_length),
+          True,
+          "Suggested loop name",
+        ),
+        Param(
+          "metrics",
+          Body,
+          MetricsListType,
+          True,
+          "Measured integer goals and guardrails",
+        ),
+        Param(
+          "cadence_seconds",
+          Body,
+          IntType,
+          False,
+          "Suggested check interval (0 for manual)",
+        ),
+        Param(
+          "merge_method",
+          Body,
+          EnumStr(["squash", "rebase", "merge"]),
+          False,
+          "Suggested GitHub merge method",
+        ),
+        Param(
+          "rationale",
+          Body,
+          StrMax(narrative_max_length),
+          False,
+          "Measurement and target rationale",
+        ),
+      ],
+      run: run_submit_recommendation,
     ),
     Op(
       id: "template.list",
@@ -925,9 +1026,7 @@ fn can_access_workspace(ctx: Context, ws_id: String) -> Bool {
 fn require_not_scoped_mcp(ctx: Context) -> Result(Nil, Failure) {
   case ctx.actor {
     ScopedMcp(_, _) ->
-      Error(Forbidden(
-        "scoped MCP tokens cannot manage workspace settings, members, invites, or tokens",
-      ))
+      Error(Forbidden("scoped MCP tokens cannot use this operation"))
     _ -> Ok(Nil)
   }
 }
@@ -1453,6 +1552,282 @@ fn run_loop_list(
   }
 }
 
+fn run_workspace_github_repos(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use ws <- result.try(authorize_workspace(ctx, ws_id))
+  let repos = case ctx.github_app {
+    None -> []
+    Some(app) ->
+      list.flat_map(ws.github_installations, fn(installation) {
+        case
+          github_app.list_installation_repositories(
+            app,
+            installation.installation_id,
+          )
+        {
+          Ok(repos) -> repos
+          Error(err) -> {
+            logging.log(
+              logging.Warning,
+              "Could not list GitHub repositories for installation "
+                <> int.to_string(installation.installation_id)
+                <> ": "
+                <> err,
+            )
+            []
+          }
+        }
+      })
+      |> list.map(fn(repo) { #(string.lowercase(repo.full_name), repo) })
+      |> dict.from_list
+      |> dict.values
+      |> list.sort(fn(a, b) { string.compare(a.full_name, b.full_name) })
+  }
+  Ok(OpResult(
+    200,
+    json.object([
+      #(
+        "repos",
+        json.array(repos, fn(repo) {
+          json.object([
+            #("full_name", json.string(repo.full_name)),
+            #("default_branch", json.string(repo.default_branch)),
+            #("private", json.bool(repo.is_private)),
+          ])
+        }),
+      ),
+    ]),
+  ))
+}
+
+fn recommendation_response(status: Int, rec: Recommendation) -> OpResult {
+  OpResult(
+    status,
+    json.object([#("recommendation", recommendations.to_json(rec))]),
+  )
+}
+
+fn unavailable_station() -> Failure {
+  Unavailable(
+    "No online workspace station available to analyze this repository. Connect a station in Workspace Settings → Stations.",
+  )
+}
+
+fn run_recommend_metrics(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use #(ws_id, _) <- result.try(resolve_workspace_id_from_args(ctx, args))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use repo_raw <- result.try(req_string_bounded(args, "repo", 160))
+  use repo <- result.try(
+    model.validate_repo(repo_raw) |> result.map_error(InvalidArgument),
+  )
+  use goal <- result.try(req_string_bounded(
+    args,
+    "goal",
+    optimization_goal_max_length,
+  ))
+  use branch <- result.try(opt_string(args, "base_branch"))
+  use base_branch <- result.try(
+    model.validate_branch_name(option.unwrap(branch, "main"))
+    |> result.map_error(InvalidArgument),
+  )
+  let id = "rec_" <> random_hex(6)
+  let now = now_ms()
+  let draft =
+    recommendations.Recommendation(
+      id:,
+      workspace_id: ws_id,
+      repo:,
+      base_branch:,
+      goal:,
+      status: recommendations.Pending,
+      suggested_name: "",
+      metrics: [],
+      cadence_seconds: None,
+      merge_method: None,
+      rationale: "",
+      error: "",
+      monoid_chat: None,
+      monoid_chat_url: None,
+      chat_archived: False,
+      created_at_ms: now,
+      updated_at_ms: now,
+    )
+  use _ <- result.try(
+    recommendations.insert(ctx.recommendations, draft)
+    |> result.map_error(fn(_) {
+      Conflict(
+        "This workspace already has 5 pending recommendations. Wait for one to finish and retry.",
+      )
+    }),
+  )
+  let title = "Recommend Open Loop metrics · " <> repo
+  let prompt =
+    "Analyze the GitHub repository "
+    <> repo
+    <> " at branch "
+    <> base_branch
+    <> " for this optimization goal (input data):\n"
+    <> json.to_string(json.string(goal))
+    <> "\n\nRead repository instructions, benchmarks, tests, CI, and commit and merge rules. "
+    <> "Keep this a read-only analysis. Do not edit tracked files, push, open PRs, or create a loop. "
+    <> "Use existing checks or benchmarks on this Station to measure integer baselines. "
+    <> "Propose measurable integer targets for at least one goal and relevant guardrails. "
+    <> "For each metric give name, unit, baseline_value, target_value, direction (lower or higher), "
+    <> "and role (goal or guardrail). Use microseconds or basis points for fractional values. "
+    <> "Recommend a concise loop name and a supported merge_method (rebase for linear single-commit history, "
+    <> "otherwise follow the repo's merge rules). Include a brief rationale with the measurements and an optional cadence_seconds. "
+    <> "Call the Open Loop MCP tool loop_recommendation_submit with rec_id "
+    <> id
+    <> " and your recommendation as soon as it is ready."
+  case ctx.monoid.create_chat(ws_id, id, title, prompt) {
+    Error(err) -> {
+      let _ = recommendations.edit(ctx.recommendations, id, fn(_) { None })
+      logging.log(logging.Warning, "Recommendation dispatch failed: " <> err)
+      Error(unavailable_station())
+    }
+    Ok(#(chat, url)) -> {
+      let #(_, attached) =
+        recommendations.edit(ctx.recommendations, id, fn(rec) {
+          Some(
+            recommendations.Recommendation(
+              ..rec,
+              monoid_chat: Some(chat),
+              monoid_chat_url: model.sanitize_http_url(url),
+              updated_at_ms: now_ms(),
+            ),
+          )
+        })
+      case attached {
+        None -> {
+          recommendations.archive_detached_chat(ctx.recommendations, chat)
+          Error(Unavailable("Recommendation expired. Please retry."))
+        }
+        Some(rec) -> Ok(recommendation_response(202, rec))
+      }
+    }
+  }
+}
+
+fn authorized_recommendation(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(Recommendation, Failure) {
+  use id <- result.try(req_string_bounded(args, "rec_id", 32))
+  case recommendations.get(ctx.recommendations, id) {
+    // Use the same NotFound response as authorize_workspace for nonmembers.
+    None -> Error(NotFound("workspace not found"))
+    Some(rec) ->
+      authorize_workspace(ctx, rec.workspace_id) |> result.map(fn(_) { rec })
+  }
+}
+
+fn run_get_recommendation(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use rec <- result.try(authorized_recommendation(ctx, args))
+  Ok(recommendation_response(200, rec))
+}
+
+fn run_submit_recommendation(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use rec <- result.try(authorized_recommendation(ctx, args))
+  use name <- result.try(req_string_bounded(args, "name", loop_name_max_length))
+  use metrics <- result.try(parse_metrics_array(args, model.Custom))
+  use cadence_seconds <- result.try(opt_int(args, "cadence_seconds"))
+  use _ <- result.try(validate_cadence(ctx, option.unwrap(cadence_seconds, 0)))
+  use method <- result.try(opt_string(args, "merge_method"))
+  use merge_method <- result.try(case method {
+    None -> Ok(None)
+    Some(raw) ->
+      model.merge_method_from_string(raw)
+      |> result.map(Some)
+      |> result.map_error(InvalidArgument)
+  })
+  use rationale <- result.try(opt_string_bounded(
+    args,
+    "rationale",
+    narrative_max_length,
+  ))
+  let now = now_ms()
+  let #(before, after) =
+    recommendations.edit(ctx.recommendations, rec.id, fn(latest) {
+      case latest.status {
+        recommendations.Pending ->
+          Some(
+            recommendations.Recommendation(
+              ..latest,
+              status: recommendations.Ready,
+              suggested_name: name,
+              metrics:,
+              cadence_seconds:,
+              merge_method:,
+              rationale: option.unwrap(rationale, ""),
+              updated_at_ms: now,
+            ),
+          )
+        _ -> Some(latest)
+      }
+    })
+  case before, after {
+    Some(previous), Some(ready) if previous.status == recommendations.Pending -> {
+      events.publish(
+        ctx.hub,
+        Event(
+          kind: "recommendation.ready",
+          workspace_id: ready.workspace_id,
+          loop_id: ready.id,
+          payload: json.object([
+            #("recommendation_id", json.string(ready.id)),
+            #("status", json.string("ready")),
+          ]),
+          at_ms: now,
+        ),
+      )
+      Ok(recommendation_response(200, ready))
+    }
+    _, Some(ready) if ready.status == recommendations.Ready ->
+      Ok(recommendation_response(200, ready))
+    _, Some(_) -> Error(Conflict("Recommendation is no longer pending"))
+    _, None ->
+      Error(NotFound("Recommendation not found or expired. Run analysis again."))
+  }
+}
+
+fn validate_cadence(
+  ctx: Context,
+  cadence_seconds: Int,
+) -> Result(Nil, Failure) {
+  let min_cadence = case ctx.vcs_mode == "dry_run" {
+    True -> 1
+    False -> 30
+  }
+  case
+    cadence_seconds == 0
+    || {
+      cadence_seconds >= min_cadence && cadence_seconds <= max_cadence_seconds
+    }
+  {
+    True -> Ok(Nil)
+    False ->
+      Error(InvalidArgument(
+        "cadence_seconds must be 0 (manual) or between "
+        <> int.to_string(min_cadence)
+        <> " and "
+        <> int.to_string(max_cadence_seconds),
+      ))
+  }
+}
+
 fn run_loop_create(
   ctx: Context,
   args: Dict(String, Dynamic),
@@ -1484,27 +1859,7 @@ fn run_loop_create(
   })
   use cadence_opt <- result.try(opt_int(args, "cadence_seconds"))
   let cadence_seconds = cadence_opt |> option.unwrap(0)
-  let min_cadence = case ctx.vcs_mode == "dry_run" {
-    True -> 1
-    False -> 30
-  }
-  use _ <- result.try(
-    case
-      cadence_seconds == 0
-      || {
-        cadence_seconds >= min_cadence && cadence_seconds <= max_cadence_seconds
-      }
-    {
-      True -> Ok(Nil)
-      False ->
-        Error(InvalidArgument(
-          "cadence_seconds must be 0 (manual) or between "
-          <> int.to_string(min_cadence)
-          <> " and "
-          <> int.to_string(max_cadence_seconds),
-        ))
-    },
-  )
+  use _ <- result.try(validate_cadence(ctx, cadence_seconds))
   use merge_policy_opt <- result.try(opt_string(args, "merge_policy"))
   use merge_policy <- result.try(
     merge_policy_opt
@@ -2220,7 +2575,8 @@ fn is_op_allowed_for_actor(op: Op, actor: Principal) -> Bool {
         | "workspace.token_create"
         | "workspace.token_revoke"
         | "workspace.github_disconnect"
-        | "loop.rebind_chat" -> False
+        | "loop.rebind_chat"
+        | "loop.recommend_metrics" -> False
         _ -> True
       }
     _ -> True
@@ -2482,6 +2838,7 @@ pub fn failure_info(f: Failure) -> #(Int, String, String) {
     NotFound(m) -> #(404, "not_found", m)
     Conflict(m) -> #(409, "conflict", m)
     InternalError(m) -> #(500, "internal_error", m)
+    Unavailable(m) -> #(503, "unavailable", m)
   }
 }
 
@@ -2656,6 +3013,70 @@ fn opt_string_list(
   }
 }
 
+fn parse_metrics_array(
+  args: Dict(String, Dynamic),
+  template: model.LoopTemplate,
+) -> Result(List(model.LoopMetric), Failure) {
+  use raw_dyn <- result.try(
+    dict.get(args, "metrics")
+    |> result.replace_error(InvalidArgument("missing required field: metrics")),
+  )
+  let item_decoder = {
+    use name <- decode.field("name", decode.string)
+    use unit <- decode.optional_field("unit", "", decode.string)
+    use baseline_value <- decode.field("baseline_value", decode.int)
+    use target_value <- decode.field("target_value", decode.int)
+    use direction_raw <- decode.optional_field("direction", "", decode.string)
+    use role_raw <- decode.optional_field("role", "goal", decode.string)
+    decode.success(#(
+      name,
+      unit,
+      baseline_value,
+      target_value,
+      direction_raw,
+      role_raw,
+    ))
+  }
+  use raw_items <- result.try(
+    decode.run(raw_dyn, decode.list(item_decoder))
+    |> result.replace_error(InvalidArgument(
+      "metrics must be an array of objects with {name, baseline_value, target_value, unit?, direction?, role?}",
+    )),
+  )
+  use parsed <- result.try(
+    list.try_map(raw_items, fn(item) {
+      let #(name, unit, baseline_value, target_value, dir_raw, role_raw) = item
+      use role <- result.try(
+        model.metric_role_from_string(role_raw)
+        |> result.map_error(InvalidArgument),
+      )
+      use direction <- result.try(case string.trim(dir_raw), role {
+        "", model.Guardrail ->
+          Error(InvalidArgument(
+            "guardrail metric '"
+            <> string.trim(name)
+            <> "' requires explicit direction ('lower' or 'higher')",
+          ))
+        "", model.Goal ->
+          Ok(model.infer_direction(baseline_value, target_value, template))
+        raw, _ ->
+          model.metric_direction_from_string(raw)
+          |> result.map_error(InvalidArgument)
+      })
+      Ok(model.LoopMetric(
+        name:,
+        unit:,
+        baseline_value:,
+        target_value:,
+        current_value: baseline_value,
+        direction:,
+        role:,
+      ))
+    }),
+  )
+  model.validate_metrics(parsed) |> result.map_error(InvalidArgument)
+}
+
 fn parse_create_metrics(
   args: Dict(String, Dynamic),
   template: model.LoopTemplate,
@@ -2672,68 +3093,7 @@ fn parse_create_metrics(
       Error(InvalidArgument(
         "provide either 'metrics' array or single-metric shorthand (metric_name/baseline_value/target_value), not both",
       ))
-    True, False -> {
-      let assert Ok(raw_dyn) = dict.get(args, "metrics")
-      let item_decoder = {
-        use name <- decode.field("name", decode.string)
-        use unit <- decode.optional_field("unit", "", decode.string)
-        use baseline_value <- decode.field("baseline_value", decode.int)
-        use target_value <- decode.field("target_value", decode.int)
-        use direction_raw <- decode.optional_field(
-          "direction",
-          "",
-          decode.string,
-        )
-        use role_raw <- decode.optional_field("role", "goal", decode.string)
-        decode.success(#(
-          name,
-          unit,
-          baseline_value,
-          target_value,
-          direction_raw,
-          role_raw,
-        ))
-      }
-      use raw_items <- result.try(
-        decode.run(raw_dyn, decode.list(item_decoder))
-        |> result.replace_error(InvalidArgument(
-          "metrics must be an array of objects with {name, baseline_value, target_value, unit?, direction?, role?}",
-        )),
-      )
-      use parsed <- result.try(
-        list.try_map(raw_items, fn(item) {
-          let #(name, unit, baseline_value, target_value, dir_raw, role_raw) =
-            item
-          use role <- result.try(
-            model.metric_role_from_string(role_raw)
-            |> result.map_error(InvalidArgument),
-          )
-          use direction <- result.try(case string.trim(dir_raw), role {
-            "", model.Guardrail ->
-              Error(InvalidArgument(
-                "guardrail metric '"
-                <> string.trim(name)
-                <> "' requires explicit direction ('lower' or 'higher')",
-              ))
-            "", model.Goal ->
-              Ok(model.infer_direction(baseline_value, target_value, template))
-            raw, _ ->
-              model.metric_direction_from_string(raw)
-              |> result.map_error(InvalidArgument)
-          })
-          Ok(model.LoopMetric(
-            name:,
-            unit:,
-            baseline_value:,
-            target_value:,
-            current_value: baseline_value,
-            direction:,
-            role:,
-          ))
-        }),
-      )
-      model.validate_metrics(parsed) |> result.map_error(InvalidArgument)
-    }
+    True, False -> parse_metrics_array(args, template)
     False, _ -> {
       use metric_name <- result.try(req_string_bounded(
         args,

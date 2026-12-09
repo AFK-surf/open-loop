@@ -33,6 +33,35 @@ pub struct LoopMetric {
   pub role : String
 }
 
+pub struct GitHubRepoItem {
+  pub full_name : String
+  pub default_branch : String
+  pub is_private : Bool
+}
+
+pub struct MetricRecommendation {
+  pub id : String
+  pub repo : String
+  pub base_branch : String
+  pub goal : String
+  pub status : String
+  pub suggested_name : String
+  pub metrics : Array[LoopMetric]
+  pub cadence_seconds : Option[Int64]
+  pub merge_method : String
+  pub rationale : String
+  pub error : String
+  pub monoid_chat_url : String
+}
+
+pub fn merge_method_label(method : String) -> String {
+  match method {
+    "rebase" => "Rebase"
+    "merge" => "Merge"
+    _ => "Squash"
+  }
+}
+
 pub struct LoopItem {
   pub id : String
   pub name : String
@@ -52,6 +81,7 @@ pub struct LoopItem {
   pub active_pr_url : Option[String]
   pub active_pr_number : Option[Int64]
   pub post_merge_metric : Option[Int64]
+  pub merge_method : String
   pub merge_policy : String
   pub monoid_chat : Option[String]
   pub monoid_chat_url : Option[String]
@@ -1008,6 +1038,7 @@ pub fn showcase_loops() -> Array[LoopItem] {
       active_pr_url: Some("https://github.com/acme/storefront/pull/104"),
       active_pr_number: Some(104L),
       post_merge_metric: None,
+      merge_method: "squash",
       merge_policy: "auto",
       monoid_chat: Some("monoid://connector/ws_demo/office-mac/open-loop-loop_demo_checkout"),
       monoid_chat_url: Some("https://app.still.fail/o/ws_demo/st_demo/comma%3ATASK%3A1796730000.000001"),
@@ -1045,6 +1076,7 @@ pub fn showcase_loops() -> Array[LoopItem] {
       active_pr_url: None,
       active_pr_number: None,
       post_merge_metric: Some(1L),
+      merge_method: "squash",
       merge_policy: "auto",
       monoid_chat: Some("https://monoid.example.com/c/security"),
       monoid_chat_url: Some("https://monoid.example.com/c/security"),
@@ -1082,6 +1114,7 @@ pub fn showcase_loops() -> Array[LoopItem] {
       active_pr_url: None,
       active_pr_number: None,
       post_merge_metric: None,
+      merge_method: "squash",
       merge_policy: "manual",
       monoid_chat: Some("https://monoid.example.com/c/search"),
       monoid_chat_url: Some("https://monoid.example.com/c/search"),
@@ -1379,21 +1412,7 @@ fn decode_metric_map(v : json::Json, key : String, dims : Array[LoopMetric]) -> 
   out
 }
 
-fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
-  let stage_wire = str_or(item, "stage", "")
-  let stage = match stage_from_wire(stage_wire) {
-    Some(st) => st
-    None => return Err("unknown stage: \{stage_wire}")
-  }
-  let paused_from = match item.get_str("paused_from") {
-    Some(p) => stage_from_wire(p)
-    None => None
-  }
-  let metric_name = str_or(item, "metric_name", "metric")
-  let metric_unit = str_or(item, "metric_unit", "")
-  let target_value = i64_or(item, "target_value", 0L)
-  let baseline_value = i64_or(item, "baseline_value", 0L)
-  let current_value = i64_or(item, "current_value", 0L)
+fn decode_metric_dimensions(item : json::Json, metric_name : String) -> Array[LoopMetric] {
   let metrics : Array[LoopMetric] = []
   match item.get_array("metrics") {
     Some(arr) => {
@@ -1414,6 +1433,80 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     }
     None => ()
   }
+  metrics
+}
+
+pub fn decode_github_repos(raw : String) -> Result[Array[GitHubRepoItem], String] {
+  match json::parse(raw) {
+    Ok(doc) =>
+    match doc.get_array("repos") {
+      Some(items) => {
+        let repos : Array[GitHubRepoItem] = []
+        for item in items {
+          let full_name = str_or(item, "full_name", "")
+          if full_name != "" {
+            repos.push({
+              full_name: full_name,
+              default_branch: str_or(item, "default_branch", "main"),
+              is_private: item.get_bool("private") is Some(true),
+            })
+          }
+        }
+        Ok(repos)
+      }
+      None => Err("Missing repositories")
+    }
+    Err(_) => Err("Invalid repository response")
+  }
+}
+
+pub fn decode_recommendation(raw : String) -> Result[MetricRecommendation, String] {
+  match json::parse(raw) {
+    Ok(doc) =>
+    match doc.get("recommendation") {
+      Some(item) => {
+        let id = str_or(item, "id", "")
+        let status = str_or(item, "status", "")
+        if id == "" || (status != "pending" && status != "ready" && status != "failed") {
+          return Err("Invalid recommendation")
+        }
+        Ok({
+          id: id,
+          repo: str_or(item, "repo", ""),
+          base_branch: str_or(item, "base_branch", "main"),
+          goal: str_or(item, "goal", ""),
+          status: status,
+          suggested_name: str_or(item, "suggested_name", ""),
+          metrics: decode_metric_dimensions(item, ""),
+          cadence_seconds: item.get_i64("cadence_seconds"),
+          merge_method: str_or(item, "merge_method", ""),
+          rationale: str_or(item, "rationale", ""),
+          error: str_or(item, "error", ""),
+          monoid_chat_url: str_or(item, "monoid_chat_url", ""),
+        })
+      }
+      None => Err("Missing recommendation")
+    }
+    Err(_) => Err("Invalid recommendation response")
+  }
+}
+
+fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
+  let stage_wire = str_or(item, "stage", "")
+  let stage = match stage_from_wire(stage_wire) {
+    Some(st) => st
+    None => return Err("unknown stage: \{stage_wire}")
+  }
+  let paused_from = match item.get_str("paused_from") {
+    Some(p) => stage_from_wire(p)
+    None => None
+  }
+  let metric_name = str_or(item, "metric_name", "metric")
+  let metric_unit = str_or(item, "metric_unit", "")
+  let target_value = i64_or(item, "target_value", 0L)
+  let baseline_value = i64_or(item, "baseline_value", 0L)
+  let current_value = i64_or(item, "current_value", 0L)
+  let metrics = decode_metric_dimensions(item, metric_name)
   if metrics.length() == 0 {
     let def_dir = if baseline_value >= target_value { "lower" } else { "higher" }
     metrics.push({
@@ -1456,6 +1549,7 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     active_pr_url: opt_str(item, "active_pr_url"),
     active_pr_number: item.get_i64("active_pr_number"),
     post_merge_metric: item.get_i64("post_merge_metric"),
+    merge_method: str_or(item, "merge_method", "squash"),
     merge_policy: str_or(item, "merge_policy", "auto"),
     monoid_chat: opt_str(item, "monoid_chat"),
     monoid_chat_url: opt_str(item, "monoid_chat_url"),
