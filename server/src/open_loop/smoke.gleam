@@ -53,6 +53,7 @@ pub fn run(version: String) -> Bool {
       post_merge_metrics: dict.new(),
       cadence_ms: 0,
       merge_policy: AutoMerge,
+      merge_method: model.Squash,
       monoid: model.default_monoid_config(),
       monoid_chat: None,
       monoid_chat_url: None,

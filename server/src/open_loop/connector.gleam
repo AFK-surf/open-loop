@@ -610,7 +610,7 @@ fn handle_station_request(
                   payload: json.object([
                     #("task", json.string(task_id)),
                     #("seq", json.int(seq)),
-                    #("text", json.string(string.slice(text, 0, 400))),
+                    #("text", json.string(string.slice(text, 0, 4000))),
                     #("declared", json.nullable(declared, json.string)),
                   ]),
                   at_ms: now_ms(),

@@ -10,7 +10,7 @@ Open Loop itself is a **strictly deterministic, zero-LLM, zero-sandbox OTP state
 
 1. **Observe → Suggest** — The loop's Monoid Chat agent measures any product metric (conversion, latency, bundle size, security findings, custom KPIs) and reports structured signals (`signal_ingest`) and root-cause proposals (`suggestion_create`).
 2. **Plan** — The Monoid Chat agent designs a concrete solution with file scope, tradeoffs, and verification steps (`solution_create`).
-3. **Build & Auto-Merge** — Open Loop dispatches the approved plan to the same Monoid Chat (`session_send`). The agent implements, verifies, and opens a GitHub PR (`run_report_pr`). By default (`merge_policy: "auto"`), Open Loop automatically squash-merges once checks pass; `merge_policy: "manual"` is opt-in.
+3. **Build & Auto-Merge** — Open Loop dispatches the approved plan to the same Monoid Chat (`session_send`). The agent implements, verifies, and opens a GitHub PR (`run_report_pr`). By default (`merge_policy: "auto"`), Open Loop automatically merges once checks pass using the loop's `merge_method` (`"squash"` by default, or `"rebase"` / `"merge"`). Set `merge_policy: "manual"` to require manual review.
 4. **Reflect** — After merge, Open Loop wakes the same Monoid Chat to re-measure post-merge impact (`signal_ingest` + `reflection_create`), records Loop Memory, archives the chat on convergence, or starts the next cycle automatically.
 
 ## Architecture
@@ -54,7 +54,7 @@ Then open <http://127.0.0.1:8080>.
 | `OPEN_LOOP_MONOID_MCP_URL` | *(unset)* | Optional direct Monoid Streamable HTTP MCP URL (`chat_create`, `session_send`, `chat_archive`). Overrides outbound connector when set. |
 | `OPEN_LOOP_MONOID_TOKEN` | *(unset)* | Optional bearer token for authenticating to `OPEN_LOOP_MONOID_MCP_URL`. |
 | `OPEN_LOOP_MONOID_CONNECTOR` | `true` on non-loopback | Enable workspace-isolated outbound Monoid station WebSocket connector (`GET /v1/connect`, native `comma <server> <ol_conn_token>` Tasks protocol). Mint per-workspace `ol_conn_*` and `ol_mcp_*` tokens via `/api/v1/workspaces/{workspace_id}/tokens`. |
-| `OPEN_LOOP_GITHUB_TOKEN` | *(unset)* | GitHub token for PR status polling and autonomous squash merges (`PUT /repos/{owner}/{repo}/pulls/{n}/merge`). Runs in deterministic dry-run merge mode when unset. |
+| `OPEN_LOOP_GITHUB_TOKEN` | *(unset)* | GitHub token for PR status polling and autonomous PR merges (`PUT /repos/{owner}/{repo}/pulls/{n}/merge`). Runs in deterministic dry-run merge mode when unset. |
 | `OPEN_LOOP_GITHUB_API_BASE` | `https://api.github.com` | GitHub REST API v3 base URL (for GitHub Enterprise or mock testing). |
 | `OPEN_LOOP_ALLOW_NO_CI` | `false` | When `true`, allows GitHub auto-merge when a PR has zero check runs and zero commit statuses (by default, at least one green check/status is required). |
 

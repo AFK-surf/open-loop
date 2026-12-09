@@ -7,7 +7,7 @@
 ////     and reports back via Open Loop's MCP/REST tools (`signal_ingest`, `suggestion_create`,
 ////     `solution_create`, `run_report_pr`, `reflection_create`).
 ////   - Open Loop deterministically orchestrates chat wakeups (retrying on dispatch failure
-////     or restart), solution approval dispatch, automatic PR squash-merge (`merge_policy = auto`
+////     or restart), solution approval dispatch, automatic PR merge (`merge_policy = auto`
 ////     default, strictly binding URL + repo + PR number + head SHA), convergence checks,
 ////     Loop Memory persistence, and live SSE event streaming.
 
@@ -128,6 +128,8 @@ type Message {
   ChatUrlResolved(expected_ref: String, outcome: Result(Option(String), String))
   Tick(epoch: Int)
 }
+
+const max_log_excerpt_length = 16_384
 
 /// Per-stage SLA before the watchdog sends a follow-up reminder.
 const default_stage_sla_ms = 1_800_000
@@ -2733,7 +2735,7 @@ fn do_report_pr(
       },
       status: run_status,
       finished_at_ms: Some(finished),
-      log_excerpt: string.slice(log_excerpt, 0, 500),
+      log_excerpt: string.slice(log_excerpt, 0, max_log_excerpt_length),
     )
   use saved_run <- result.try(
     store.put_run(state.deps.store, done_run) |> result.map_error(map_store_err),
@@ -2802,7 +2804,7 @@ fn on_build_dispatch_failed(
               test_summary: "Monoid dispatch failed",
               status: "failed",
               finished_at_ms: Some(finished),
-              log_excerpt: string.slice(reason, 0, 500),
+              log_excerpt: string.slice(reason, 0, max_log_excerpt_length),
             )
           case store.put_run(state.deps.store, failed_run) {
             Ok(saved_run) ->
@@ -3424,6 +3426,7 @@ fn step_poll_pr(
             loop.workspace_id,
             loop.repo,
             loop.active_pr_number,
+            loop.merge_method,
             pr_title,
             expected_head_sha,
           )
@@ -3703,6 +3706,7 @@ fn do_record_merge(
                     loop.workspace_id,
                     loop.repo,
                     Some(pr_num),
+                    loop.merge_method,
                     pr_title,
                     Some(verified_head_sha),
                   )
@@ -3727,6 +3731,7 @@ fn do_record_merge(
                     loop.workspace_id,
                     loop.repo,
                     loop.active_pr_number,
+                    loop.merge_method,
                     pr_title,
                     None,
                   )

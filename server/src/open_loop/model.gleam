@@ -42,6 +42,12 @@ pub type MergePolicy {
   ManualReview
 }
 
+pub type MergeMethod {
+  Squash
+  Rebase
+  Merge
+}
+
 pub type LoopTemplate {
   Latency
   Security
@@ -119,6 +125,7 @@ pub type Loop {
     post_merge_metrics: Dict(String, Int),
     cadence_ms: Int,
     merge_policy: MergePolicy,
+    merge_method: MergeMethod,
     monoid: MonoidChatConfig,
     monoid_chat: Option(String),
     monoid_chat_url: Option(String),
@@ -338,14 +345,24 @@ pub fn infer_direction(
   }
 }
 
-/// Validate 1..20 metric dimensions: non-empty unique names (<= 120 chars), units <= 24 chars,
-/// and at least one `Goal` dimension.
+pub const max_metric_dimensions = 256
+
+pub const max_metric_name_length = 256
+
+pub const max_metric_unit_length = 64
+
+/// Validate the dimension count, names, units, and presence of a goal.
 pub fn validate_metrics(
   metrics: List(LoopMetric),
 ) -> Result(List(LoopMetric), String) {
   let count = list.length(metrics)
-  case count < 1 || count > 20 {
-    True -> Error("metrics must contain between 1 and 20 dimensions")
+  case count < 1 || count > max_metric_dimensions {
+    True ->
+      Error(
+        "metrics must contain between 1 and "
+        <> int.to_string(max_metric_dimensions)
+        <> " dimensions",
+      )
     False -> validate_metrics_loop(metrics, [], False, [])
   }
 }
@@ -364,11 +381,25 @@ fn validate_metrics_loop(
       }
     [m, ..tail] -> {
       let clean_name = string.trim(m.name)
-      let clean_unit = string.slice(string.trim(m.unit), 0, 24)
-      case clean_name == "", string.length(clean_name) > 120 {
-        True, _ -> Error("metric name must not be empty")
-        _, True -> Error("metric name exceeds max length (120): " <> clean_name)
-        False, False ->
+      let clean_unit = string.trim(m.unit)
+      let name_length = list.length(string.to_utf_codepoints(clean_name))
+      let unit_length = list.length(string.to_utf_codepoints(clean_unit))
+      case name_length, unit_length {
+        0, _ -> Error("metric name must not be empty")
+        n, _ if n > max_metric_name_length ->
+          Error(
+            "metric name exceeds max length ("
+            <> int.to_string(max_metric_name_length)
+            <> ")",
+          )
+        _, n if n > max_metric_unit_length ->
+          Error(
+            "metric unit exceeds max length ("
+            <> int.to_string(max_metric_unit_length)
+            <> "): "
+            <> clean_name,
+          )
+        _, _ ->
           case list.contains(seen_names, clean_name) {
             True -> Error("duplicate metric name: " <> clean_name)
             False -> {
@@ -822,6 +853,23 @@ pub fn merge_policy_from_string(s: String) -> Result(MergePolicy, String) {
   }
 }
 
+pub fn merge_method_to_string(method: MergeMethod) -> String {
+  case method {
+    Squash -> "squash"
+    Rebase -> "rebase"
+    Merge -> "merge"
+  }
+}
+
+pub fn merge_method_from_string(raw: String) -> Result(MergeMethod, String) {
+  case string.trim(raw) {
+    "" | "squash" -> Ok(Squash)
+    "rebase" -> Ok(Rebase)
+    "merge" -> Ok(Merge)
+    _ -> Error("merge_method must be 'squash', 'rebase', or 'merge'")
+  }
+}
+
 pub fn template_to_string(t: LoopTemplate) -> String {
   case t {
     Latency -> "latency"
@@ -832,14 +880,13 @@ pub fn template_to_string(t: LoopTemplate) -> String {
   }
 }
 
-pub fn template_from_string(s: String) -> Result(LoopTemplate, String) {
+pub fn template_from_string(s: String) -> LoopTemplate {
   case string.lowercase(string.trim(s)) {
-    "latency" -> Ok(Latency)
-    "security" -> Ok(Security)
-    "accessibility" -> Ok(Accessibility)
-    "reliability" -> Ok(Reliability)
-    "custom" | "" -> Ok(Custom)
-    other -> Error("unknown template: " <> other)
+    "latency" -> Latency
+    "security" -> Security
+    "accessibility" -> Accessibility
+    "reliability" -> Reliability
+    _ -> Custom
   }
 }
 
@@ -1196,6 +1243,7 @@ pub fn loop_to_json(l: Loop) -> Json {
     ),
     #("cadence_ms", json.int(l.cadence_ms)),
     #("merge_policy", json.string(merge_policy_to_string(l.merge_policy))),
+    #("merge_method", json.string(merge_method_to_string(l.merge_method))),
     #("monoid", monoid_config_to_json(l.monoid)),
     #("monoid_chat", json.nullable(l.monoid_chat, json.string)),
     #("monoid_chat_url", json.nullable(l.monoid_chat_url, json.string)),
@@ -1283,6 +1331,11 @@ fn loop_decoder_with_default_workspace(
     "auto",
     decode.string,
   )
+  use merge_method_raw <- decode.optional_field(
+    "merge_method",
+    "squash",
+    decode.string,
+  )
   use monoid <- decode.optional_field(
     "monoid",
     default_monoid_config(),
@@ -1323,13 +1376,14 @@ fn loop_decoder_with_default_workspace(
         Error(e) -> Error(e)
       }
   }
+  let template = template_from_string(template_raw)
   case
-    template_from_string(template_raw),
     stage_from_string(stage_raw),
     paused_from_res,
-    merge_policy_from_string(merge_policy_raw)
+    merge_policy_from_string(merge_policy_raw),
+    merge_method_from_string(merge_method_raw)
   {
-    Ok(template), Ok(stage), Ok(paused_from), Ok(merge_policy) -> {
+    Ok(stage), Ok(paused_from), Ok(merge_policy), Ok(merge_method) -> {
       let metrics = case metrics_raw {
         [] -> [
           LoopMetric(
@@ -1381,6 +1435,7 @@ fn loop_decoder_with_default_workspace(
         post_merge_metrics:,
         cadence_ms:,
         merge_policy:,
+        merge_method:,
         monoid:,
         monoid_chat:,
         monoid_chat_url:,
@@ -1424,6 +1479,7 @@ fn placeholder_loop() -> Loop {
     post_merge_metrics: dict.new(),
     cadence_ms: 0,
     merge_policy: AutoMerge,
+    merge_method: Squash,
     monoid: default_monoid_config(),
     monoid_chat: None,
     monoid_chat_url: None,

@@ -77,6 +77,7 @@ fn sample_loop() -> Loop {
     post_merge_metrics: dict.new(),
     cadence_ms: 0,
     merge_policy: AutoMerge,
+    merge_method: model.Squash,
     monoid: model.default_monoid_config(),
     monoid_chat: None,
     monoid_chat_url: None,
@@ -564,6 +565,8 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   let #(ctx, _tmp) =
     start_test_ctx_custom(None, spy_monoid, vcs.dry_run_vcs_provider())
 
+  let long_text = string.repeat("Details from the benchmark. ", 100) <> "Done."
+
   // 1. Create loop (defaults to merge_policy="auto", zero sandbox, zero LLM)
   let c_resp =
     http_req(
@@ -580,6 +583,8 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   let assert Ok(policy) =
     json.parse(c_body, decode.at(["loop", "merge_policy"], decode.string))
   assert policy == "auto"
+  assert json.parse(c_body, decode.at(["loop", "merge_method"], decode.string))
+    == Ok("squash")
 
   // 2. First advance binds 1:1 Monoid chat and waits for agent signal/suggestion
   let adv0 =
@@ -597,7 +602,9 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
       ctx,
       ghttp.Post,
       "/api/v1/loops/" <> loop_id <> "/signals",
-      "{\"summary\":\"Measured funnel conversion across 10k sessions\",\"metrics\":{\"checkout_conversion_bps\":325,\"cart_abandon_bps\":675,\"p95_ms\":210}}",
+      "{\"summary\":\""
+        <> long_text
+        <> "\",\"metrics\":{\"checkout_conversion_bps\":325,\"cart_abandon_bps\":675,\"p95_ms\":210}}",
       json_headers(),
     )
   assert sig1.status == 201
@@ -608,6 +615,22 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   let assert Ok(sig_src) =
     json.parse(sig1_body, decode.at(["signal", "source"], decode.string))
   assert sig_src == "agent"
+  assert json.parse(sig1_body, decode.at(["signal", "summary"], decode.string))
+    == Ok(long_text)
+
+  let over_limit =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/signals",
+      "{\"summary\":\"" <> string.repeat("x", 65_537) <> "\"}",
+      json_headers(),
+    )
+  assert over_limit.status == 400
+  assert string.contains(
+    simulate.read_body(over_limit),
+    "field exceeds max length (actual 65537, max 65536): summary",
+  )
 
   // 4. Monoid Agent submits root-cause Suggestion -> transitions Observing -> Suggesting
   let sug_resp =
@@ -615,7 +638,11 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
       ctx,
       ghttp.Post,
       "/api/v1/loops/" <> loop_id <> "/suggestions",
-      "{\"title\":\"Remove redundant shipping step on mobile checkout\",\"rationale\":\"31% drop-off occurs between address confirmation and payment method selection.\",\"expected_impact\":\"Lift conversion from 325 bps to 460+ bps\",\"confidence_pct\":88}",
+      "{\"title\":\"Remove redundant shipping step on mobile checkout\",\"rationale\":\""
+        <> long_text
+        <> "\",\"expected_impact\":\""
+        <> long_text
+        <> "\",\"confidence_pct\":88}",
       json_headers(),
     )
   assert sug_resp.status == 201
@@ -623,6 +650,16 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   let assert Ok(sug_stage) =
     json.parse(sug_body, decode.at(["loop", "stage"], decode.string))
   assert sug_stage == "suggesting"
+  assert json.parse(
+      sug_body,
+      decode.at(["suggestion", "rationale"], decode.string),
+    )
+    == Ok(long_text)
+  assert json.parse(
+      sug_body,
+      decode.at(["suggestion", "expected_impact"], decode.string),
+    )
+    == Ok(long_text)
 
   // 5. Monoid Agent submits concrete Solution Plan -> transitions Suggesting -> Planning
   let sol_resp =
@@ -630,7 +667,13 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
       ctx,
       ghttp.Post,
       "/api/v1/loops/" <> loop_id <> "/solutions",
-      "{\"title\":\"Inline express payment selector into checkout summary\",\"summary\":\"Collapse 2-step shipping/payment flow into single validated sheet.\",\"tradeoffs\":\"Requires feature-flag fallback for multi-address orders.\",\"files_scope\":[\"src/checkout/Summary.tsx\",\"tests/checkout.spec.ts\"],\"verification_plan\":\"Run checkout E2E suite and verify mobile funnel telemetry.\"}",
+      "{\"title\":\"Inline express payment selector into checkout summary\",\"summary\":\""
+        <> long_text
+        <> "\",\"tradeoffs\":\""
+        <> long_text
+        <> "\",\"files_scope\":[\"src/checkout/Summary.tsx\",\"tests/checkout.spec.ts\"],\"verification_plan\":\""
+        <> long_text
+        <> "\"}",
       json_headers(),
     )
   assert sol_resp.status == 201
@@ -638,6 +681,18 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   let assert Ok(sol_stage) =
     json.parse(sol_body, decode.at(["loop", "stage"], decode.string))
   assert sol_stage == "planning"
+  assert json.parse(sol_body, decode.at(["solution", "summary"], decode.string))
+    == Ok(long_text)
+  assert json.parse(
+      sol_body,
+      decode.at(["solution", "tradeoffs"], decode.string),
+    )
+    == Ok(long_text)
+  assert json.parse(
+      sol_body,
+      decode.at(["solution", "verification_plan"], decode.string),
+    )
+    == Ok(long_text)
 
   // 6. Autonomous OTP advance (or tick) approves solution and dispatches BUILD to SAME Monoid Chat
   let adv_build =
@@ -656,7 +711,11 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
       ctx,
       ghttp.Post,
       "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
-      "{\"pr_url\":\"dry-run://acme/storefront/pull/42\",\"pr_number\":42,\"test_summary\":\"64 checkout E2E tests passed\"}",
+      "{\"pr_url\":\"dry-run://acme/storefront/pull/42\",\"pr_number\":42,\"test_summary\":\""
+        <> long_text
+        <> "\",\"log_excerpt\":\""
+        <> string.repeat("x", 16_385)
+        <> "\"}",
       json_headers(),
     )
   assert pr_resp.status == 200
@@ -666,6 +725,11 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
       decode.at(["loop", "stage"], decode.string),
     )
   assert pr_stage == "awaiting_pr_review"
+  let pr_body = simulate.read_body(pr_resp)
+  assert json.parse(pr_body, decode.at(["run", "test_summary"], decode.string))
+    == Ok(long_text)
+  assert json.parse(pr_body, decode.at(["run", "log_excerpt"], decode.string))
+    == Ok(string.repeat("x", 16_384))
 
   // 8. Fully autonomous AUTO-MERGE: next advance squash-merges PR and enters Reflecting (0 manual merge!)
   let adv_merge =
@@ -693,7 +757,11 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
       ctx,
       ghttp.Post,
       "/api/v1/loops/" <> loop_id <> "/reflections",
-      "{\"learning\":\"Single-sheet checkout cut mobile drop-off by 147 bps with zero payment errors.\",\"next_action\":\"Target 450 bps exceeded (472 bps); loop converged.\"}",
+      "{\"learning\":\""
+        <> long_text
+        <> "\",\"next_action\":\""
+        <> long_text
+        <> "\"}",
       json_headers(),
     )
   assert ref_resp.status == 201
@@ -704,6 +772,16 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   let assert Ok(verdict) =
     json.parse(ref_body, decode.at(["reflection", "verdict"], decode.string))
   assert verdict == "improved"
+  assert json.parse(
+      ref_body,
+      decode.at(["reflection", "learning"], decode.string),
+    )
+    == Ok(long_text)
+  assert json.parse(
+      ref_body,
+      decode.at(["reflection", "next_action"], decode.string),
+    )
+    == Ok(long_text)
 
   // Confirm chat_archive was called once converged
   assert wait_for_event_prefix(
@@ -1404,6 +1482,114 @@ pub fn local_placeholder_chat_upgrades_to_remote_monoid_test() {
   assert got_id == loop_id
 }
 
+pub fn expanded_loop_config_and_signal_source_test() {
+  let #(ctx, _) = start_test_ctx(None)
+  let unit = string.repeat("u", 64)
+  let metrics =
+    list.repeat(Nil, 25)
+    |> list.index_map(fn(_, i) {
+      json.object([
+        #("name", json.string(string.repeat("m", 254) <> int.to_string(i))),
+        #("unit", json.string(unit)),
+        #("baseline_value", json.int(100)),
+        #("target_value", json.int(80)),
+      ])
+    })
+  let args = [
+    #("name", json.string(string.repeat("n", 300))),
+    #("repo", json.string("acme/web")),
+    #("template", json.string("performance")),
+    #("metrics", json.array(metrics, fn(metric) { metric })),
+    #("max_cycles", json.int(5000)),
+    #("cadence_seconds", json.int(604_800)),
+  ]
+  let create = fn(method) {
+    let body =
+      json.to_string(
+        json.object([#("merge_method", json.string(method)), ..args]),
+      )
+    http_req(ctx, ghttp.Post, "/api/v1/loops", body, json_headers())
+  }
+  assert create("fast_forward").status == 400
+  let created = create("rebase")
+  assert created.status == 201
+  let assert Ok(loop) =
+    json.parse(
+      simulate.read_body(created),
+      decode.at(["loop"], model.loop_decoder()),
+    )
+  assert loop.merge_method == model.Rebase
+  assert loop.template == Custom
+  assert loop.max_cycles == 5000
+  assert loop.cadence_ms == 604_800_000
+  assert list.length(loop.metrics) == 25
+  assert list.all(loop.metrics, fn(metric) { metric.unit == unit })
+  let assert [metric, ..] = loop.metrics
+  assert model.validate_metrics([model.LoopMetric(..metric, unit: unit <> "u")])
+    == Error("metric unit exceeds max length (64): " <> metric.name)
+
+  let signal_path = "/api/v1/loops/" <> loop.id <> "/signals"
+  let signal = fn(source) {
+    let body =
+      json.to_string(
+        json.object([
+          #("source", json.string(source)),
+          #("summary", json.string("Measured performance")),
+        ]),
+      )
+    http_req(ctx, ghttp.Post, signal_path, body, json_headers())
+  }
+  let ingested = signal("  Benchmark  ")
+  assert ingested.status == 201
+  assert json.parse(
+      simulate.read_body(ingested),
+      decode.at(["signal", "source"], decode.string),
+    )
+    == Ok("Benchmark")
+  assert signal("").status == 400
+  assert signal("\tbenchmark").status == 400
+  assert signal("bench\u{0085}mark").status == 400
+  assert signal(string.repeat("x", 65)).status == 400
+}
+
+pub fn openapi_and_mcp_project_string_constraints_test() {
+  let decode_methods = decode.list(decode.string)
+  let methods = ["squash", "rebase", "merge"]
+  let tools_json = json.to_string(ops.mcp_tools_json())
+  let tool = {
+    use name <- decode.field("name", decode.string)
+    use schema <- decode.field("inputSchema", decode.dynamic)
+    decode.success(#(name, schema))
+  }
+  let assert Ok(tools) = json.parse(tools_json, decode.list(tool))
+  let tools = dict.from_list(tools)
+  let assert Ok(create) = dict.get(tools, "loop_create")
+  let assert Ok(signal) = dict.get(tools, "signal_ingest")
+  assert decode.run(
+      create,
+      decode.at(["properties", "merge_method", "enum"], decode_methods),
+    )
+    == Ok(methods)
+  assert decode.run(
+      signal,
+      decode.at(["properties", "summary", "maxLength"], decode.int),
+    )
+    == Ok(65_536)
+
+  let openapi = json.to_string(ops.openapi_json("test"))
+  assert json.parse(
+      openapi,
+      decode.at(
+        [
+          "paths", "/api/v1/loops", "post", "requestBody", "content",
+          "application/json", "schema", "properties", "merge_method", "enum",
+        ],
+        decode_methods,
+      ),
+    )
+    == Ok(methods)
+}
+
 // --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------
 
 pub fn github_vcs_auto_merge_roundtrip_test() {
@@ -1447,20 +1633,44 @@ pub fn github_vcs_auto_merge_roundtrip_test() {
 
   let prov =
     vcs.github_provider("ghp_test", "http://127.0.0.1:" <> int.to_string(port))
-  let assert Ok(vcs.MergeSucceeded(sha)) =
+  let head_sha = "deadbeef1234"
+  let methods = [
+    #(model.Squash, "squash"),
+    #(model.Rebase, "rebase"),
+    #(model.Merge, "merge"),
+  ]
+  list.each(methods, fn(pair) {
+    let #(method, name) = pair
+    let assert Ok(vcs.MergeSucceeded(sha)) =
+      prov.merge_pr(
+        "ws_local",
+        "acme/web",
+        Some(11),
+        method,
+        "Ship PR #11",
+        Some(head_sha),
+      )
+    assert sha == "0123456789abcdef0123456789abcdef01234567"
+    let assert Ok(put_body) = process.receive(req_sub, 1000)
+    let assert Ok(fields) =
+      json.parse(put_body, decode.dict(decode.string, decode.string))
+    let required = [#("sha", head_sha), #("merge_method", name)]
+    let expected = case method {
+      model.Rebase -> required
+      _ -> [#("commit_title", "Ship PR #11"), ..required]
+    }
+    assert fields == dict.from_list(expected)
+  })
+
+  let assert Ok(vcs.MergePending(reason)) =
     prov.merge_pr(
       "ws_local",
       "acme/web",
-      Some(11),
-      "Ship PR #11",
-      Some("deadbeef1234"),
+      Some(12),
+      model.Squash,
+      "Ship PR #12",
+      None,
     )
-  assert sha == "0123456789abcdef0123456789abcdef01234567"
-  let assert Ok(put_body) = process.receive(req_sub, 1000)
-  assert string.contains(put_body, "\"sha\":\"deadbeef1234\"")
-
-  let assert Ok(vcs.MergePending(reason)) =
-    prov.merge_pr("ws_local", "acme/web", Some(12), "Ship PR #12", None)
   assert string.contains(reason, "pending")
 }
 
@@ -3595,6 +3805,7 @@ pub fn storage_migration_quarantine_readyz_and_persistent_wait_test() {
 
   let assert Ok(migrated) = store.get_loop(st, "loop_legacy_v1")
   assert migrated.workspace_id == "ws_local"
+  assert migrated.merge_method == model.Squash
   assert migrated.schema_version == model.current_schema_version
   // P1-3: Active legacy loops falling back to ws_local are paused so they don't spawn ghost workers
   assert migrated.stage == Paused
@@ -3728,7 +3939,7 @@ pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
         ))
       },
       get_checks_status: fn(_ws, _repo, _sha) { Ok(vcs.ChecksPassed) },
-      merge_pr: fn(_ws, _repo, _num, _title, _sha) {
+      merge_pr: fn(_ws, _repo, _num, _method, _title, _sha) {
         Error("GitHub rate limit exceeded; retry after 90s")
       },
     )
