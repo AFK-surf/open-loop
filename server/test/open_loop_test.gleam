@@ -1391,10 +1391,8 @@ pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
       decode.at(["run", "id"], decode.string),
     )
 
-  // Wait for async BuildDispatched to settle before directly mutating store to simulate crash (P1-3)
-  process.sleep(50)
-  let assert Ok(runs0) = store.list_runs(ctx.store, loop_id)
-  let assert Ok(r0) = list.find(runs0, fn(r) { r.id == run_id })
+  // Wait for the dispatch acknowledgement to persist before staging the crash.
+  let assert Ok(r0) = wait_for_dispatched_run(ctx.store, loop_id, run_id, 200)
   let assert Ok(_) =
     store.put_run(
       ctx.store,
@@ -1442,6 +1440,26 @@ pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
   assert string.contains(rec_merge_body, "recovered_pr_merge")
   assert string.contains(rec_merge_body, "\"reflecting\"")
   assert string.contains(rec_merge_body, "agent build log preserved")
+}
+
+fn wait_for_dispatched_run(
+  store: store.Store,
+  loop_id: String,
+  run_id: String,
+  attempts: Int,
+) -> Result(model.BuildRun, Nil) {
+  let found =
+    store.list_runs(store, loop_id)
+    |> result.unwrap([])
+    |> list.find(fn(run) { run.id == run_id && run.log_excerpt == "dispatched" })
+  case found, attempts > 1 {
+    Ok(run), _ -> Ok(run)
+    Error(_), True -> {
+      process.sleep(10)
+      wait_for_dispatched_run(store, loop_id, run_id, attempts - 1)
+    }
+    Error(_), False -> Error(Nil)
+  }
 }
 
 pub fn local_placeholder_chat_upgrades_to_remote_monoid_test() {
