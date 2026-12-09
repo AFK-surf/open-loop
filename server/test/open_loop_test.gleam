@@ -3688,6 +3688,10 @@ pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
     == Some(42)
   assert vcs.parse_rate_limit_retry_sec("GitHub merge_pr rejected (HTTP 500)")
     == None
+  assert vcs.parse_rate_limit_retry_sec(
+      "unrelated transport error; retry after 15s",
+    )
+    == None
 
   let spy_sub = process.new_subject()
   let spy_monoid =
@@ -3809,13 +3813,24 @@ pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
     http_req(ctx, ghttp.Post, "/api/v1/loops/loop_wd_unresp/pause", "", [])
   assert process.receive(spy_sub, 50) == Error(Nil)
 
-  // Manual rebind_chat (P1-4) attaches a brand-new chat ref and resets prompt_retry_count
+  // Manual rebind_chat (P1-4 & P1-A): rebinding in Suggesting immediately dispatches PLAN prompt to fresh session!
+  let sug_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/suggestions",
+      "{\"title\":\"Speed up render\",\"rationale\":\"Hot loop\",\"expected_impact\":\"-25ms\",\"confidence_pct\":85}",
+      json_headers(),
+    )
+  assert sug_resp.status == 201
   let old_chat = l0.monoid_chat
   let rebind_resp =
     http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/rebind", "", [])
   assert rebind_resp.status == 200
   let assert Ok(rebind_ev) = process.receive(spy_sub, 1000)
   assert string.starts_with(rebind_ev, "ensure:")
+  let assert Ok(rebind_plan) = process.receive(spy_sub, 1000)
+  assert string.contains(rebind_plan, "PLAN")
   let assert Ok(l_rebound) = store.get_loop(ctx.store, loop_id)
   assert l_rebound.monoid_chat != old_chat
   assert l_rebound.prompt_retry_count == 0
@@ -3868,11 +3883,33 @@ pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
     Some(w) -> w.code == "pr_merge_conflict"
     None -> False
   }
-  // Second poll with identical conflict does NOT spam Monoid chat again
+  // Second poll with identical conflict & same head SHA does NOT spam Monoid chat again
   let poll2 =
     http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
   assert poll2.status == 409
   assert process.receive(spy_sub, 150) == Error(Nil)
+
+  // P1-B: Re-confirming PR with updated SHA resets pr_feedback_key & clears wait,
+  // so if the new commit still conflicts/fails, Monoid chat IS notified again!
+  let reconf =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/web/pull/44\",\"pr_number\":44,\"head_sha\":\""
+        <> sha1
+        <> "\",\"test_summary\":\"re-tested\"}",
+      json_headers(),
+    )
+  assert reconf.status == 200
+  let assert Ok(l_after_reconf) = store.get_loop(ctx.store, loop_id)
+  assert l_after_reconf.wait == None
+  let poll3 =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert poll3.status == 409
+  let assert Ok(fb_msg2) = process.receive(spy_sub, 1000)
+  assert string.contains(fb_msg2, "PR FEEDBACK")
+  assert string.contains(fb_msg2, "merge_conflict")
 
   // 4. P1-10: Invite preview returns workspace metadata without joining, then accept joins
   let assert Ok(ws_team) =

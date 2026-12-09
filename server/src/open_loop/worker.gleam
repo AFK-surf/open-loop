@@ -122,7 +122,7 @@ type Message {
   Resume(reply: Subject(Result(Loop, WorkerError)))
   Advance(reply: Subject(Result(AdvanceOutcome, WorkerError)))
   RebindChat(reply: Subject(Result(Loop, WorkerError)))
-  PromptFinished(key: String, outcome: Result(Nil, String))
+  PromptFinished(key: String, chat_ref: String, outcome: Result(Nil, String))
   BuildDispatched(run_id: String)
   BuildDispatchFailed(run_id: String, reason: String)
   ChatUrlResolved(expected_ref: String, outcome: Result(Option(String), String))
@@ -412,7 +412,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -445,7 +450,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -478,7 +488,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -501,7 +516,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       case res {
         Ok(_) ->
           actor.continue(
-            State(..state, last_prompt_key: None, prompt_in_flight: None),
+            State(
+              ..state,
+              last_prompt_key: None,
+              prompt_in_flight: None,
+              pr_feedback_key: None,
+            ),
           )
         Error(_) -> actor.continue(state)
       }
@@ -545,8 +565,8 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       process.send(reply, res)
       actor.continue(next_state)
     }
-    PromptFinished(key, outcome) ->
-      actor.continue(on_prompt_finished(state, key, outcome))
+    PromptFinished(key, chat_ref, outcome) ->
+      actor.continue(on_prompt_finished(state, key, chat_ref, outcome))
     BuildDispatched(run_id) ->
       actor.continue(on_build_dispatched(state, run_id))
     BuildDispatchFailed(run_id, reason) ->
@@ -612,6 +632,12 @@ fn mark_prompt_dispatched(
   }
 }
 
+fn prompt_key_matches_stage(key: String, loop: Loop) -> Bool {
+  let prefix =
+    model.stage_to_string(loop.stage) <> ":" <> int.to_string(loop.cycle)
+  string.starts_with(key, prefix)
+}
+
 fn do_rebind_chat(state: State) -> #(State, Result(Loop, WorkerError)) {
   let now = now_ms()
   case load_loop(state) {
@@ -621,6 +647,22 @@ fn do_rebind_chat(state: State) -> #(State, Result(Loop, WorkerError)) {
       Error(WorkerConflict("cannot rebind session on a finished loop")),
     )
     Ok(loop) -> {
+      // Best-effort archive of previous session so two sessions don't concurrently write to one loop.
+      case loop.monoid_chat {
+        Some(old_ref) -> {
+          let deps = state.deps
+          let _ =
+            process.spawn_unlinked(fn() {
+              let _ =
+                safe_call(fn() { deps.monoid.archive_chat(old_ref) }, fn(_) {
+                  Ok(Nil)
+                })
+              Nil
+            })
+          Nil
+        }
+        None -> Nil
+      }
       let cleared =
         Loop(
           ..loop,
@@ -645,16 +687,30 @@ fn do_rebind_chat(state: State) -> #(State, Result(Loop, WorkerError)) {
               Error(e),
             )
             Ok(#(bound, _ref, _)) -> {
-              let stamped = mark_prompt_dispatched(state, bound, 0, now)
-              #(
+              let reset_state =
                 State(
                   ..state,
                   last_prompt_key: None,
                   prompt_in_flight: None,
                   chat_rebind_attempts: 0,
-                ),
-                Ok(stamped),
-              )
+                )
+              case bound.stage {
+                // ensure_monoid_chat already delivered observe_prompt synchronously for Observing.
+                Observing -> {
+                  let stamped =
+                    mark_prompt_dispatched(reset_state, bound, 0, now)
+                  #(reset_state, Ok(stamped))
+                }
+                // For non-Observing active stages, immediately dispatch the current stage task to the fresh session.
+                Suggesting | Planning | Building | Reflecting -> {
+                  let #(after_state, adv_res) = do_advance(reset_state, True)
+                  case adv_res {
+                    Ok(outcome) -> #(after_state, Ok(outcome.loop))
+                    Error(_) -> #(after_state, Ok(bound))
+                  }
+                }
+                _ -> #(reset_state, Ok(bound))
+              }
             }
           }
       }
@@ -665,6 +721,7 @@ fn do_rebind_chat(state: State) -> #(State, Result(Loop, WorkerError)) {
 fn on_prompt_finished(
   state: State,
   key: String,
+  chat_ref: String,
   outcome: Result(Nil, String),
 ) -> State {
   let now = now_ms()
@@ -676,10 +733,14 @@ fn on_prompt_finished(
     Ok(Nil) -> {
       case load_loop(state) {
         Ok(loop) -> {
-          let _ = case string.starts_with(key, "pr_feedback:") {
-            True -> loop
-            False ->
+          let _ = case
+            !string.starts_with(key, "pr_feedback:")
+            && loop.monoid_chat == Some(chat_ref)
+            && prompt_key_matches_stage(key, loop)
+          {
+            True ->
               mark_prompt_dispatched(state, loop, loop.prompt_retry_count, now)
+            False -> loop
           }
           Nil
         }
@@ -693,10 +754,18 @@ fn on_prompt_finished(
       )
     }
     Error(err) -> {
-      case is_chat_gone_error(err) && state.chat_rebind_attempts < 1 {
+      let matches_current_chat = case load_loop(state) {
+        Ok(loop) -> loop.monoid_chat == Some(chat_ref)
+        Error(_) -> False
+      }
+      case
+        is_chat_gone_error(err)
+        && state.chat_rebind_attempts < 1
+        && matches_current_chat
+      {
         True -> {
           case load_loop(state) {
-            Ok(loop) -> {
+            Ok(loop) if loop.monoid_chat == Some(chat_ref) -> {
               logging.log(
                 logging.Warning,
                 "Monoid chat gone for loop "
@@ -719,7 +788,7 @@ fn on_prompt_finished(
                 Error(_) -> Nil
               }
             }
-            Error(_) -> Nil
+            _ -> Nil
           }
           State(
             ..state,
@@ -729,8 +798,8 @@ fn on_prompt_finished(
           )
         }
         False -> {
-          case load_loop(state) {
-            Ok(loop) -> {
+          case matches_current_chat, load_loop(state) {
+            True, Ok(loop) -> {
               let _ =
                 persist_wait_if_changed(
                   state,
@@ -740,7 +809,7 @@ fn on_prompt_finished(
                 )
               Nil
             }
-            Error(_) -> Nil
+            _, _ -> Nil
           }
           State(
             ..state,
@@ -756,10 +825,17 @@ fn on_prompt_finished(
 fn rearm(state: State) -> Nil {
   case state.cadence_ms > 0 {
     True -> {
+      let base_delay = case
+        vcs.is_github_provider(state.deps.vcs)
+        && state.cadence_ms < min_github_poll_ms
+      {
+        True -> min_github_poll_ms
+        False -> state.cadence_ms
+      }
       let now = now_ms()
       let delay = case state.vcs_backoff_until_ms > now {
-        True -> int.max(state.cadence_ms, state.vcs_backoff_until_ms - now)
-        False -> state.cadence_ms
+        True -> int.max(base_delay, state.vcs_backoff_until_ms - now)
+        False -> base_delay
       }
       let _ = process.send_after(state.self, delay, Tick(state.tick_epoch))
       Nil
@@ -966,7 +1042,7 @@ fn dispatch_monoid_prompt(
             safe_call(fn() { deps.monoid.send_turn(chat_ref, prompt) }, fn(err) {
               Error("Monoid send_turn crashed: " <> err)
             })
-          process.send(reply_to, PromptFinished(prompt_key, outcome))
+          process.send(reply_to, PromptFinished(prompt_key, chat_ref, outcome))
         })
       State(..state, prompt_in_flight: Some(prompt_key))
     }
@@ -3257,15 +3333,29 @@ fn maybe_notify_pr_feedback(
 ) -> State {
   case classify_pr_feedback(msg), loop.monoid_chat {
     Some(kind), Some(chat_ref) -> {
+      let cycle_prefix = "pr_feedback:" <> int.to_string(loop.cycle) <> ":"
+      // If we already notified the agent to fix checks/conflicts in this cycle and they pushed a fix
+      // before calling `run_report_pr`, do NOT burn budget on a redundant `head_moved` alert.
+      let skip_head_moved = case kind == "head_moved", state.pr_feedback_key {
+        True, Some(prev) ->
+          string.starts_with(prev, cycle_prefix)
+          && {
+            string.contains(prev, ":checks_failed:")
+            || string.contains(prev, ":merge_conflict:")
+          }
+        _, _ -> False
+      }
+      let head_sha = option.unwrap(run.head_sha, "none")
       let fb_key =
-        "pr_feedback:"
-        <> int.to_string(loop.cycle)
+        cycle_prefix
+        <> head_sha
         <> ":"
         <> kind
         <> ":"
         <> string.slice(msg, 0, 120)
       case
-        state.pr_feedback_key != Some(fb_key)
+        !skip_head_moved
+        && state.pr_feedback_key != Some(fb_key)
         && state.pr_feedback_count < max_pr_feedback_retries
       {
         True -> {
@@ -3277,6 +3367,8 @@ fn maybe_notify_pr_feedback(
               <> int.to_string(pr_num)
               <> " ("
               <> kind
+              <> ", sha="
+              <> string.slice(head_sha, 0, 8)
               <> ", attempt "
               <> int.to_string(state.pr_feedback_count + 1)
               <> "/"

@@ -458,10 +458,7 @@ fn github_provider_with_resolver(
         }
         405 | 409 -> {
           let lower_body = string.lowercase(resp.body)
-          case
-            string.contains(lower_body, "not mergeable")
-            || string.contains(lower_body, "merge conflict")
-          {
+          case string.contains(lower_body, "merge conflict") {
             True ->
               Error(
                 "GitHub PR #"
@@ -838,16 +835,21 @@ fn format_github_http_error(label: String, resp: Response(String)) -> String {
 
 /// Extract retry-after seconds from a rate-limit error message emitted by `vcs`.
 pub fn parse_rate_limit_retry_sec(msg: String) -> Option(Int) {
-  case string.split(string.lowercase(msg), "retry after ") {
-    [_, tail] ->
-      case string.split(tail, "s") {
-        [digits, ..] ->
-          int.parse(string.trim(digits))
-          |> result.map(fn(v) { int.clamp(v, min: 5, max: 3600) })
-          |> option.from_result
+  let lower = string.lowercase(msg)
+  case string.contains(lower, "github rate limit") {
+    False -> None
+    True ->
+      case string.split(lower, "retry after ") {
+        [_, tail] ->
+          case string.split(tail, "s") {
+            [digits, ..] ->
+              int.parse(string.trim(digits))
+              |> result.map(fn(v) { int.clamp(v, min: 5, max: 3600) })
+              |> option.from_result
+            _ -> None
+          }
         _ -> None
       }
-    _ -> None
   }
 }
 
