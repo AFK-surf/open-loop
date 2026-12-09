@@ -1,0 +1,1140 @@
+//// Outbound Monoid Station Connector Hub (`GET /v1/connect`, WebSocket).
+////
+//// Monoid stations (`AFK-surf/monoid`) never open public inbound ports.
+//// Instead, a station connects outbound via its built-in `comma <server> <token>`
+//// connector to `wss://<open-loop>/v1/connect` and speaks the Tasks RPC protocol:
+////   - Server -> Station: `connected`, 15s `heartbeat`, `task.invite`, `task.put`, `task.leave`
+////   - Station -> Server: `heartbeat`, `metadata`, `task.hello`, `task.post`, `stats.index`, `task.index`
+
+import gleam/bit_array
+import gleam/crypto
+import gleam/dict.{type Dict}
+import gleam/dynamic/decode
+import gleam/erlang/process.{type Pid, type Subject}
+import gleam/http/request.{type Request}
+import gleam/http/response.{type Response}
+import gleam/int
+import gleam/json.{type Json}
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/otp/supervision
+import gleam/result
+import gleam/string
+import gleam/uri
+import logging
+import mist
+import open_loop/events.{type Hub as EventsHub, Event}
+import open_loop/model.{type Loop}
+import open_loop/monoid.{type MonoidClient, MonoidClient}
+
+const heartbeat_interval_ms = 15_000
+
+const stale_timeout_ms = 45_000
+
+const rpc_timeout_ms = 25_000
+
+type ReadError
+
+pub type StationInfo {
+  StationInfo(
+    conn_id: String,
+    name: String,
+    workspace: Option(String),
+    workspace_name: Option(String),
+    os: String,
+    arch: String,
+    models: List(String),
+    connected_at_ms: Int,
+    last_seen_ms: Int,
+  )
+}
+
+pub opaque type ConnectorHub {
+  ConnectorHub(subject: Subject(Message))
+}
+
+pub opaque type Message {
+  Register(
+    info: StationInfo,
+    pid: Pid,
+    send: fn(String) -> Nil,
+    done: Subject(Nil),
+  )
+  Unregister(conn_id: String)
+  Touch(conn_id: String, at_ms: Int)
+  UpdateMetadata(
+    conn_id: String,
+    workspace_name: Option(String),
+    models: List(String),
+    os: Option(String),
+    arch: Option(String),
+    hostname: Option(String),
+    at_ms: Int,
+  )
+  SyncTaskSeqs(conn_id: String, pairs: List(#(String, Int)))
+  NextTaskSeq(task_id: String, reply: Subject(Int))
+  RecordPost(
+    conn_id: String,
+    task_id: String,
+    post_key: String,
+    reply: Subject(Result(Int, String)),
+  )
+  ListStations(reply: Subject(List(StationInfo)))
+  CallStation(
+    rpc_id: String,
+    preferred_station: Option(String),
+    task_id: Option(String),
+    method: String,
+    params: Json,
+    reply: Subject(Result(#(String, String), String)),
+  )
+  ResolveRpc(conn_id: String, rpc_id: String, outcome: Result(String, String))
+  CancelRpc(rpc_id: String)
+  Gone(process.Down)
+}
+
+type StationEntry {
+  StationEntry(
+    info: StationInfo,
+    pid: Pid,
+    monitor: process.Monitor,
+    send: fn(String) -> Nil,
+  )
+}
+
+type PendingRpc {
+  PendingRpc(
+    conn_id: String,
+    station_name: String,
+    reply: Subject(Result(#(String, String), String)),
+  )
+}
+
+type State {
+  State(
+    data_dir: Option(String),
+    stations: Dict(String, StationEntry),
+    pending: Dict(String, PendingRpc),
+    task_seqs: Dict(String, Int),
+    task_routes: Dict(String, String),
+    post_keys: Dict(String, #(String, Int)),
+  )
+}
+
+pub fn from_name(name: process.Name(Message)) -> ConnectorHub {
+  ConnectorHub(subject: process.named_subject(name))
+}
+
+pub fn start() -> Result(actor.Started(ConnectorHub), actor.StartError) {
+  start_with_options(None, None)
+}
+
+pub fn start_with_dir(
+  data_dir: String,
+) -> Result(actor.Started(ConnectorHub), actor.StartError) {
+  start_with_options(Some(data_dir), None)
+}
+
+pub fn supervised(
+  data_dir: String,
+  name: process.Name(Message),
+) -> supervision.ChildSpecification(ConnectorHub) {
+  supervision.worker(fn() { start_with_options(Some(data_dir), Some(name)) })
+}
+
+fn start_with_options(
+  data_dir: Option(String),
+  name: Option(process.Name(Message)),
+) -> Result(actor.Started(ConnectorHub), actor.StartError) {
+  let initial_seqs = case data_dir {
+    Some(dir) -> load_persisted_seqs(dir)
+    None -> dict.new()
+  }
+  let builder =
+    actor.new_with_initialiser(1000, fn(self) {
+      let selector =
+        process.new_selector()
+        |> process.select(self)
+        |> process.select_monitors(Gone)
+      let handle = case name {
+        Some(n) -> from_name(n)
+        None -> ConnectorHub(self)
+      }
+      actor.initialised(State(
+        data_dir:,
+        stations: dict.new(),
+        pending: dict.new(),
+        task_seqs: initial_seqs,
+        task_routes: dict.new(),
+        post_keys: dict.new(),
+      ))
+      |> actor.selecting(selector)
+      |> actor.returning(handle)
+      |> Ok
+    })
+    |> actor.on_message(handle_hub)
+  case name {
+    Some(n) -> builder |> actor.named(n) |> actor.start
+    None -> builder |> actor.start
+  }
+}
+
+pub fn list_stations(hub: ConnectorHub) -> List(StationInfo) {
+  let reply = process.new_subject()
+  process.send(hub.subject, ListStations(reply))
+  case process.receive(reply, 3000) {
+    Ok(items) -> items
+    Error(_) -> []
+  }
+}
+
+pub fn station_info_to_json(st: StationInfo) -> Json {
+  json.object([
+    #("name", json.string(st.name)),
+    #("workspace", json.nullable(st.workspace, json.string)),
+    #("workspace_name", json.nullable(st.workspace_name, json.string)),
+    #("os", json.string(st.os)),
+    #("arch", json.string(st.arch)),
+    #("models", json.array(st.models, json.string)),
+    #("connected_at_ms", json.int(st.connected_at_ms)),
+    #("last_seen_ms", json.int(st.last_seen_ms)),
+  ])
+}
+
+/// Fail-closed connector auth: whenever server auth is enabled, `/v1/connect`
+/// requires a matching Bearer token (OPEN_LOOP_CONNECTOR_TOKEN or OPEN_LOOP_TOKEN).
+pub fn verify_connector_auth(
+  req: Request(body),
+  expected_token: Option(String),
+  auth_required: Bool,
+) -> Result(Nil, String) {
+  case expected_token {
+    None ->
+      case auth_required {
+        True -> {
+          let msg =
+            "connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)"
+          Error(msg)
+        }
+        False -> Ok(Nil)
+      }
+    Some(expected) ->
+      case request.get_header(req, "authorization") {
+        Ok(hdr) -> {
+          let trimmed = string.trim(hdr)
+          case string.starts_with(trimmed, "Bearer ") {
+            True -> {
+              let given = string.drop_start(trimmed, 7)
+              case crypto.secure_compare(<<given:utf8>>, <<expected:utf8>>) {
+                True -> Ok(Nil)
+                False -> Error("invalid connector token")
+              }
+            }
+            False -> Error("expected Authorization: Bearer <token>")
+          }
+        }
+        Error(_) -> Error("missing Authorization header")
+      }
+  }
+}
+
+type WsMsg {
+  SendText(String)
+  HeartbeatTick
+}
+
+type WsState {
+  WsState(
+    conn_id: String,
+    station_name: String,
+    hub: ConnectorHub,
+    events: EventsHub,
+    self: Subject(WsMsg),
+    last_rx_ms: Int,
+  )
+}
+
+pub fn handle_ws(
+  req: Request(mist.Connection),
+  hub: ConnectorHub,
+  events: EventsHub,
+) -> Response(mist.ResponseData) {
+  let query = case req.query {
+    Some(q) -> uri.parse_query(q) |> result.unwrap([])
+    None -> []
+  }
+  let q_get = fn(k: String) {
+    list.key_find(query, k)
+    |> result.map(string.trim)
+    |> result.try(fn(s) {
+      case s {
+        "" -> Error(Nil)
+        v -> Ok(v)
+      }
+    })
+    |> option.from_result
+  }
+  let station_name = q_get("name") |> option.unwrap("monoid-station")
+  let workspace = q_get("stillfail_workspace")
+  let os = q_get("os") |> option.unwrap("")
+  let arch = q_get("arch") |> option.unwrap("")
+  let conn_id = "conn_" <> random_hex(8)
+  let device_id = "open_loop_" <> random_hex(6)
+  let run_id = "run_" <> random_hex(6)
+
+  mist.websocket(
+    request: req,
+    on_init: fn(conn) {
+      let self = process.new_subject()
+      let selector = process.new_selector() |> process.select(self)
+      let now = now_ms()
+      let info =
+        StationInfo(
+          conn_id:,
+          name: station_name,
+          workspace:,
+          workspace_name: None,
+          os:,
+          arch:,
+          models: [],
+          connected_at_ms: now,
+          last_seen_ms: now,
+        )
+      let done = process.new_subject()
+      process.send(
+        hub.subject,
+        Register(
+          info:,
+          pid: process.self(),
+          send: fn(frame) { process.send(self, SendText(frame)) },
+          done:,
+        ),
+      )
+      let _ = process.receive(done, 2000)
+
+      let connected_frame =
+        json.to_string(
+          json.object([
+            #("type", json.string("connected")),
+            #("device_id", json.string(device_id)),
+            #("connector_run_id", json.string(run_id)),
+            #("product", json.string("comma")),
+            #("tenant_name", json.string("Open Loop")),
+            #("group_name", json.string("Open Loop")),
+          ]),
+        )
+      let _ = mist.send_text_frame(conn, connected_frame)
+      let _ = process.send_after(self, heartbeat_interval_ms, HeartbeatTick)
+
+      logging.log(
+        logging.Info,
+        "monoid connector online: " <> station_name <> " (" <> conn_id <> ")",
+      )
+      events.publish(
+        events,
+        Event(
+          kind: "monoid.connected",
+          loop_id: "",
+          payload: station_info_to_json(info),
+          at_ms: now,
+        ),
+      )
+      #(
+        WsState(conn_id:, station_name:, hub:, events:, self:, last_rx_ms: now),
+        Some(selector),
+      )
+    },
+    on_close: fn(st: WsState) {
+      process.send(st.hub.subject, Unregister(st.conn_id))
+      logging.log(
+        logging.Info,
+        "monoid connector offline: "
+          <> st.station_name
+          <> " ("
+          <> st.conn_id
+          <> ")",
+      )
+      events.publish(
+        st.events,
+        Event(
+          kind: "monoid.disconnected",
+          loop_id: "",
+          payload: json.object([#("name", json.string(st.station_name))]),
+          at_ms: now_ms(),
+        ),
+      )
+    },
+    handler: fn(st: WsState, msg, conn) {
+      case msg {
+        mist.Custom(SendText(frame)) ->
+          case mist.send_text_frame(conn, frame) {
+            Ok(_) -> mist.continue(st)
+            Error(_) -> mist.stop()
+          }
+        mist.Custom(HeartbeatTick) -> {
+          let now = now_ms()
+          case now - st.last_rx_ms > stale_timeout_ms {
+            True -> {
+              logging.log(
+                logging.Warning,
+                "monoid connector stale (>45s silent): " <> st.station_name,
+              )
+              mist.stop()
+            }
+            False -> {
+              let delay = heartbeat_interval_ms
+              let _ = process.send_after(st.self, delay, HeartbeatTick)
+              case mist.send_text_frame(conn, "{\"type\":\"heartbeat\"}") {
+                Ok(_) -> mist.continue(st)
+                Error(_) -> mist.stop()
+              }
+            }
+          }
+        }
+        mist.Text(raw) -> {
+          let now = now_ms()
+          handle_ws_text(st, raw, now, conn)
+          mist.continue(WsState(..st, last_rx_ms: now))
+        }
+        mist.Binary(_) -> mist.continue(st)
+        mist.Closed | mist.Shutdown -> mist.stop()
+      }
+    },
+  )
+}
+
+fn handle_ws_text(
+  st: WsState,
+  raw: String,
+  now: Int,
+  conn: mist.WebsocketConnection,
+) -> Nil {
+  let frame_type =
+    json.parse(raw, decode.at(["type"], decode.string)) |> result.unwrap("")
+  case frame_type {
+    "heartbeat" -> process.send(st.hub.subject, Touch(st.conn_id, now))
+    "metadata" -> {
+      let ws_name =
+        json.parse(
+          raw,
+          decode.at(
+            ["capabilities", "stillfail_workspace", "name"],
+            decode.string,
+          ),
+        )
+        |> option.from_result
+      let models = parse_task_models(raw)
+      let os =
+        json.parse(raw, decode.at(["system_info", "os"], decode.string))
+        |> option.from_result
+      let arch =
+        json.parse(raw, decode.at(["system_info", "arch"], decode.string))
+        |> option.from_result
+      let hostname =
+        json.parse(raw, decode.at(["system_info", "hostname"], decode.string))
+        |> option.from_result
+      process.send(
+        st.hub.subject,
+        UpdateMetadata(
+          conn_id: st.conn_id,
+          workspace_name: ws_name,
+          models:,
+          os:,
+          arch:,
+          hostname:,
+          at_ms: now,
+        ),
+      )
+      events.publish(
+        st.events,
+        Event(
+          kind: "monoid.updated",
+          loop_id: "",
+          payload: json.object([
+            #("name", json.string(st.station_name)),
+            #("models", json.array(models, json.string)),
+          ]),
+          at_ms: now,
+        ),
+      )
+    }
+    "response" ->
+      case json.parse(raw, decode.at(["id"], decode.string)) {
+        Ok(rpc_id) ->
+          process.send(st.hub.subject, ResolveRpc(st.conn_id, rpc_id, Ok(raw)))
+        Error(_) -> Nil
+      }
+    "error" ->
+      case json.parse(raw, decode.at(["id"], decode.string)) {
+        Ok(rpc_id) -> {
+          let err_msg =
+            json.parse(raw, decode.at(["error"], decode.string))
+            |> result.unwrap("Monoid station rejected request")
+          process.send(
+            st.hub.subject,
+            ResolveRpc(st.conn_id, rpc_id, Error(err_msg)),
+          )
+        }
+        Error(_) -> Nil
+      }
+    "request" -> handle_station_request(st, raw, conn)
+    _ -> Nil
+  }
+}
+
+fn handle_station_request(
+  st: WsState,
+  raw: String,
+  conn: mist.WebsocketConnection,
+) -> Nil {
+  let req_id =
+    json.parse(raw, decode.at(["id"], decode.string)) |> result.unwrap("")
+  let method =
+    json.parse(raw, decode.at(["method"], decode.string)) |> result.unwrap("")
+  case req_id, method {
+    "", _ -> Nil
+    id, "task.hello" -> {
+      let pairs = parse_hello_tasks(raw)
+      process.send(st.hub.subject, SyncTaskSeqs(st.conn_id, pairs))
+      send_rpc_response(conn, id, json.object([]))
+    }
+    id, "task.post" -> {
+      let task_id =
+        json.parse(raw, decode.at(["params", "task"], decode.string))
+        |> result.unwrap("")
+        |> string.trim
+      let post_key =
+        json.parse(raw, decode.at(["params", "key"], decode.string))
+        |> result.unwrap("")
+        |> string.trim
+      case string.starts_with(task_id, "open-loop-") {
+        False -> send_rpc_error(conn, id, "unknown Open Loop task id")
+        True ->
+          case record_post(st.hub, st.conn_id, task_id, post_key) {
+            Error(err) -> send_rpc_error(conn, id, err)
+            Ok(seq) -> {
+              let text =
+                json.parse(raw, decode.at(["params", "text"], decode.string))
+                |> result.unwrap("")
+              let dec = decode.at(["params", "declared"], decode.string)
+              let declared = json.parse(raw, dec) |> option.from_result
+              let loop_id = string.drop_start(task_id, 10)
+              events.publish(
+                st.events,
+                Event(
+                  kind: "monoid.post",
+                  loop_id:,
+                  payload: json.object([
+                    #("task", json.string(task_id)),
+                    #("seq", json.int(seq)),
+                    #("text", json.string(string.slice(text, 0, 400))),
+                    #("declared", json.nullable(declared, json.string)),
+                  ]),
+                  at_ms: now_ms(),
+                ),
+              )
+              let resp_json = json.object([#("seq", json.int(seq))])
+              send_rpc_response(conn, id, resp_json)
+            }
+          }
+      }
+    }
+    id, "stats.index" | id, "task.index" ->
+      send_rpc_response(conn, id, json.object([]))
+    id, other ->
+      send_rpc_error(conn, id, other <> " is not handled by Open Loop")
+  }
+}
+
+fn send_rpc_response(
+  conn: mist.WebsocketConnection,
+  id: String,
+  result_json: Json,
+) -> Nil {
+  let frame =
+    json.to_string(
+      json.object([
+        #("id", json.string(id)),
+        #("type", json.string("response")),
+        #("result", result_json),
+      ]),
+    )
+  let _ = mist.send_text_frame(conn, frame)
+  Nil
+}
+
+fn send_rpc_error(
+  conn: mist.WebsocketConnection,
+  id: String,
+  message: String,
+) -> Nil {
+  let frame =
+    json.to_string(
+      json.object([
+        #("id", json.string(id)),
+        #("type", json.string("error")),
+        #("error", json.string(message)),
+      ]),
+    )
+  let _ = mist.send_text_frame(conn, frame)
+  Nil
+}
+
+fn parse_task_models(raw: String) -> List(String) {
+  let dec =
+    decode.at(
+      ["capabilities", "task_models"],
+      decode.dict(decode.string, decode.list(decode.string)),
+    )
+  case json.parse(raw, dec) {
+    Error(_) -> []
+    Ok(by_runtime) ->
+      dict.fold(by_runtime, [], fn(acc, runtime, models) {
+        case models {
+          [] -> [runtime, ..acc]
+          ms ->
+            list.fold(ms, acc, fn(inner, m) { [runtime <> "/" <> m, ..inner] })
+        }
+      })
+      |> list.sort(string.compare)
+  }
+}
+
+/// Monoid `surface.ts` sends `task.hello` entries as `{ task, fetched }`.
+/// We also accept `given` and `answered` for forward/backward compatibility.
+fn parse_hello_tasks(raw: String) -> List(#(String, Int)) {
+  let item_dec = {
+    use task <- decode.field("task", decode.string)
+    use fetched <- decode.optional_field("fetched", 0, decode.int)
+    use given <- decode.optional_field("given", 0, decode.int)
+    use answered <- decode.optional_field("answered", 0, decode.int)
+    decode.success(#(task, int.max(fetched, int.max(given, answered))))
+  }
+  json.parse(raw, decode.at(["params", "tasks"], decode.list(item_dec)))
+  |> result.unwrap([])
+}
+
+fn next_task_seq(hub: ConnectorHub, task_id: String) -> Result(Int, String) {
+  let reply = process.new_subject()
+  process.send(hub.subject, NextTaskSeq(task_id, reply))
+  case process.receive(reply, 3000) {
+    Ok(seq) -> Ok(seq)
+    Error(_) -> Error("connector hub timed out allocating task sequence")
+  }
+}
+
+fn record_post(
+  hub: ConnectorHub,
+  conn_id: String,
+  task_id: String,
+  post_key: String,
+) -> Result(Int, String) {
+  let reply = process.new_subject()
+  process.send(hub.subject, RecordPost(conn_id:, task_id:, post_key:, reply:))
+  case process.receive(reply, 3000) {
+    Ok(res) -> res
+    Error(_) -> Error("connector hub timed out recording task post")
+  }
+}
+
+fn call_station_rpc(
+  hub: ConnectorHub,
+  preferred_station: Option(String),
+  task_id: Option(String),
+  method: String,
+  params: Json,
+) -> Result(#(String, String), String) {
+  let rpc_id = "rpc_" <> random_hex(8)
+  let reply = process.new_subject()
+  process.send(
+    hub.subject,
+    CallStation(rpc_id:, preferred_station:, task_id:, method:, params:, reply:),
+  )
+  case process.receive(reply, rpc_timeout_ms) {
+    Ok(res) -> res
+    Error(_) -> {
+      process.send(hub.subject, CancelRpc(rpc_id))
+      Error("Monoid station RPC " <> method <> " timed out")
+    }
+  }
+}
+
+/// Build a MonoidClient backed by live outbound station WebSockets (`/v1/connect`).
+pub fn monoid_client(
+  hub: ConnectorHub,
+  public_url: Option(String),
+) -> MonoidClient {
+  MonoidClient(
+    name: "monoid_connector",
+    ensure_chat: fn(loop: Loop, initial_prompt: String) {
+      let task_id = monoid.chat_key(loop.id)
+      let start_fields =
+        [
+          #("requester", json.string("open-loop")),
+          #("title", json.string(monoid.chat_title(loop.name))),
+        ]
+        |> append_opt_str("runtime", loop.monoid.runtime)
+        |> append_opt_str("model", loop.monoid.model)
+      let invite_fields = [
+        #("task", json.string(task_id)),
+        #("start", json.object(start_fields)),
+      ]
+      let invite_fields_with_links = case public_url {
+        Some(url) ->
+          case string.starts_with(string.lowercase(url), "https://") {
+            True ->
+              list.append(invite_fields, [
+                #("links", json.object([#("web", json.string(url))])),
+              ])
+            False -> invite_fields
+          }
+        None -> invite_fields
+      }
+      use #(station_name, _invite_raw) <- result.try(call_station_rpc(
+        hub,
+        loop.monoid.station,
+        Some(task_id),
+        "task.invite",
+        json.object(invite_fields_with_links),
+      ))
+      use seq <- result.try(next_task_seq(hub, task_id))
+      let full_prompt = enrich_prompt(initial_prompt, public_url)
+      let put_params = build_task_put_params(task_id, seq, full_prompt)
+      use #(_st, put_raw) <- result.try(call_station_rpc(
+        hub,
+        Some(station_name),
+        Some(task_id),
+        "task.put",
+        put_params,
+      ))
+      use _ <- result.try(check_put_accepted(task_id, put_raw))
+      Ok("monoid://connector/" <> station_name <> "/" <> task_id)
+    },
+    send_turn: fn(chat_ref: String, prompt: String) {
+      let #(preferred_station, task_id) = parse_connector_ref(chat_ref)
+      use seq <- result.try(next_task_seq(hub, task_id))
+      let full_prompt = enrich_prompt(prompt, public_url)
+      let put_params = build_task_put_params(task_id, seq, full_prompt)
+      use #(_station, raw) <- result.try(call_station_rpc(
+        hub,
+        preferred_station,
+        Some(task_id),
+        "task.put",
+        put_params,
+      ))
+      check_put_accepted(task_id, raw)
+    },
+    archive_chat: fn(chat_ref: String) {
+      let #(preferred_station, task_id) = parse_connector_ref(chat_ref)
+      use _ <- result.try(call_station_rpc(
+        hub,
+        preferred_station,
+        Some(task_id),
+        "task.leave",
+        json.object([#("task", json.string(task_id))]),
+      ))
+      Ok(Nil)
+    },
+  )
+}
+
+fn check_put_accepted(task_id: String, raw: String) -> Result(Nil, String) {
+  let is_gone =
+    json.parse(raw, decode.at(["result", "gone"], decode.bool))
+    |> result.unwrap(False)
+  let is_unknown =
+    json.parse(raw, decode.at(["result", "unknown"], decode.bool))
+    |> result.unwrap(False)
+  case is_gone || is_unknown {
+    True ->
+      Error("Monoid task " <> task_id <> " is no longer active on station")
+    False -> Ok(Nil)
+  }
+}
+
+fn build_task_put_params(task_id: String, seq: Int, text: String) -> Json {
+  json.object([
+    #("task", json.string(task_id)),
+    #("through", json.int(seq)),
+    #(
+      "messages",
+      json.array(
+        [
+          json.object([
+            #("seq", json.int(seq)),
+            #(
+              "author",
+              json.object([
+                #("kind", json.string("agent")),
+                #("id", json.string("open-loop")),
+                #("name", json.string("Open Loop")),
+              ]),
+            ),
+            #("text", json.string(text)),
+          ]),
+        ],
+        fn(x) { x },
+      ),
+    ),
+  ])
+}
+
+fn enrich_prompt(prompt: String, public_url: Option(String)) -> String {
+  case public_url {
+    None -> prompt
+    Some(url) -> {
+      let clean = case string.ends_with(url, "/") {
+        True -> string.drop_end(url, 1)
+        False -> url
+      }
+      prompt
+      <> "\n\nOpen Loop MCP endpoint: "
+      <> clean
+      <> "/mcp\nOpen Loop control plane: "
+      <> clean
+    }
+  }
+}
+
+pub fn parse_connector_ref(chat_ref: String) -> #(Option(String), String) {
+  case string.starts_with(chat_ref, "monoid://connector/") {
+    False -> #(None, chat_ref)
+    True -> {
+      let rest = string.drop_start(chat_ref, 19)
+      case string.split_once(rest, "/") {
+        Ok(#(station, task_id)) if station != "" && task_id != "" -> #(
+          Some(station),
+          task_id,
+        )
+        _ -> #(None, rest)
+      }
+    }
+  }
+}
+
+fn append_opt_str(
+  fields: List(#(String, Json)),
+  key: String,
+  val: Option(String),
+) -> List(#(String, Json)) {
+  case val {
+    Some(s) ->
+      case string.trim(s) {
+        "" -> fields
+        trimmed -> list.append(fields, [#(key, json.string(trimmed))])
+      }
+    None -> fields
+  }
+}
+
+fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
+  case msg {
+    Register(info, pid, send, done) -> {
+      let entry =
+        StationEntry(info:, pid:, monitor: process.monitor(pid), send:)
+      process.send(done, Nil)
+      actor.continue(
+        State(
+          ..state,
+          stations: dict.insert(state.stations, info.conn_id, entry),
+        ),
+      )
+    }
+    Unregister(conn_id) -> actor.continue(remove_station(state, conn_id))
+    Gone(process.ProcessDown(pid:, ..)) -> {
+      let matching =
+        dict.values(state.stations)
+        |> list.filter(fn(e) { e.pid == pid })
+        |> list.map(fn(e) { e.info.conn_id })
+      let next_state = list.fold(matching, state, remove_station)
+      actor.continue(next_state)
+    }
+    Gone(process.PortDown(..)) -> actor.continue(state)
+    Touch(conn_id, at_ms) ->
+      case dict.get(state.stations, conn_id) {
+        Error(_) -> actor.continue(state)
+        Ok(entry) -> {
+          let updated =
+            StationEntry(
+              ..entry,
+              info: StationInfo(..entry.info, last_seen_ms: at_ms),
+            )
+          actor.continue(
+            State(
+              ..state,
+              stations: dict.insert(state.stations, conn_id, updated),
+            ),
+          )
+        }
+      }
+    UpdateMetadata(conn_id, ws_name, models, os, arch, hostname, at_ms) ->
+      case dict.get(state.stations, conn_id) {
+        Error(_) -> actor.continue(state)
+        Ok(entry) -> {
+          let next_name = case entry.info.name == "monoid-station", hostname {
+            True, Some(h) if h != "" -> h
+            _, _ -> entry.info.name
+          }
+          let next_info =
+            StationInfo(
+              ..entry.info,
+              name: next_name,
+              workspace_name: option.or(ws_name, entry.info.workspace_name),
+              models:,
+              os: option.unwrap(os, entry.info.os),
+              arch: option.unwrap(arch, entry.info.arch),
+              last_seen_ms: at_ms,
+            )
+          let updated = StationEntry(..entry, info: next_info)
+          actor.continue(
+            State(
+              ..state,
+              stations: dict.insert(state.stations, conn_id, updated),
+            ),
+          )
+        }
+      }
+    SyncTaskSeqs(conn_id, pairs) -> {
+      let filtered =
+        list.filter(pairs, fn(p) { string.starts_with(p.0, "open-loop-") })
+      let next_seqs =
+        list.fold(filtered, state.task_seqs, fn(acc, pair) {
+          let #(task_id, seq) = pair
+          let cur = dict.get(acc, task_id) |> result.unwrap(0)
+          dict.insert(acc, task_id, int.max(cur, seq))
+        })
+      let next_routes =
+        list.fold(filtered, state.task_routes, fn(acc, pair) {
+          dict.insert(acc, pair.0, conn_id)
+        })
+      case next_seqs == state.task_seqs {
+        True -> Nil
+        False -> persist_seqs(state.data_dir, next_seqs)
+      }
+      actor.continue(
+        State(..state, task_seqs: next_seqs, task_routes: next_routes),
+      )
+    }
+    NextTaskSeq(task_id, reply) -> {
+      let next = { dict.get(state.task_seqs, task_id) |> result.unwrap(0) } + 1
+      let next_seqs = dict.insert(state.task_seqs, task_id, next)
+      persist_seqs(state.data_dir, next_seqs)
+      process.send(reply, next)
+      actor.continue(State(..state, task_seqs: next_seqs))
+    }
+    RecordPost(conn_id, task_id, post_key, reply) -> {
+      let owner_ok = case dict.get(state.task_routes, task_id) {
+        Ok(owner_cid) ->
+          owner_cid == conn_id || !dict.has_key(state.stations, owner_cid)
+        Error(_) -> True
+      }
+      case owner_ok {
+        False -> {
+          process.send(reply, Error("task is owned by another station"))
+          actor.continue(state)
+        }
+        True ->
+          case post_key != "", dict.get(state.post_keys, task_id) {
+            True, Ok(#(last_key, last_seq)) if last_key == post_key -> {
+              process.send(reply, Ok(last_seq))
+              actor.continue(state)
+            }
+            _, _ -> {
+              let next =
+                { dict.get(state.task_seqs, task_id) |> result.unwrap(0) } + 1
+              let next_seqs = dict.insert(state.task_seqs, task_id, next)
+              let next_keys = case post_key {
+                "" -> state.post_keys
+                k -> dict.insert(state.post_keys, task_id, #(k, next))
+              }
+              let next_routes = dict.insert(state.task_routes, task_id, conn_id)
+              persist_seqs(state.data_dir, next_seqs)
+              process.send(reply, Ok(next))
+              actor.continue(
+                State(
+                  ..state,
+                  task_seqs: next_seqs,
+                  task_routes: next_routes,
+                  post_keys: next_keys,
+                ),
+              )
+            }
+          }
+      }
+    }
+    ListStations(reply) -> {
+      let items =
+        dict.values(state.stations)
+        |> list.map(fn(e) { e.info })
+        |> list.sort(fn(a, b) { string.compare(a.name, b.name) })
+      process.send(reply, items)
+      actor.continue(state)
+    }
+    CallStation(rpc_id, preferred_station, task_id, method, params, reply) -> {
+      case pick_station(state, preferred_station, task_id) {
+        None -> {
+          process.send(
+            reply,
+            Error(
+              "no Monoid station connected (connect a station to /v1/connect)",
+            ),
+          )
+          actor.continue(state)
+        }
+        Some(entry) -> {
+          let frame =
+            json.to_string(
+              json.object([
+                #("id", json.string(rpc_id)),
+                #("type", json.string("request")),
+                #("method", json.string(method)),
+                #("params", params),
+              ]),
+            )
+          entry.send(frame)
+          let next_routes = case task_id {
+            Some(tid) -> dict.insert(state.task_routes, tid, entry.info.conn_id)
+            None -> state.task_routes
+          }
+          let pending_item =
+            PendingRpc(
+              conn_id: entry.info.conn_id,
+              station_name: entry.info.name,
+              reply:,
+            )
+          actor.continue(
+            State(
+              ..state,
+              pending: dict.insert(state.pending, rpc_id, pending_item),
+              task_routes: next_routes,
+            ),
+          )
+        }
+      }
+    }
+    ResolveRpc(conn_id, rpc_id, outcome) ->
+      case dict.get(state.pending, rpc_id) {
+        Ok(pending_item) if pending_item.conn_id == conn_id -> {
+          let res = case outcome {
+            Ok(raw) -> Ok(#(pending_item.station_name, raw))
+            Error(err) -> Error(err)
+          }
+          process.send(pending_item.reply, res)
+          actor.continue(
+            State(..state, pending: dict.delete(state.pending, rpc_id)),
+          )
+        }
+        _ -> actor.continue(state)
+      }
+    CancelRpc(rpc_id) ->
+      actor.continue(
+        State(..state, pending: dict.delete(state.pending, rpc_id)),
+      )
+  }
+}
+
+fn remove_station(state: State, conn_id: String) -> State {
+  let next_stations = case dict.get(state.stations, conn_id) {
+    Ok(entry) -> {
+      process.demonitor_process(entry.monitor)
+      dict.delete(state.stations, conn_id)
+    }
+    Error(_) -> state.stations
+  }
+  let next_pending =
+    dict.fold(state.pending, dict.new(), fn(acc, rpc_id, item) {
+      case item.conn_id == conn_id {
+        True -> {
+          process.send(item.reply, Error("Monoid station disconnected"))
+          acc
+        }
+        False -> dict.insert(acc, rpc_id, item)
+      }
+    })
+  State(..state, stations: next_stations, pending: next_pending)
+}
+
+fn pick_station(
+  state: State,
+  preferred_station: Option(String),
+  task_id: Option(String),
+) -> Option(StationEntry) {
+  let entries = dict.values(state.stations)
+  let by_name = case preferred_station {
+    Some(want) -> {
+      let lc = string.lowercase(string.trim(want))
+      entries
+      |> list.filter(fn(e) { string.lowercase(e.info.name) == lc })
+      |> list.sort(fn(a, b) {
+        int.compare(b.info.last_seen_ms, a.info.last_seen_ms)
+      })
+      |> list.first
+      |> option.from_result
+    }
+    None -> None
+  }
+  let by_route = case task_id {
+    Some(tid) ->
+      dict.get(state.task_routes, tid)
+      |> result.try(fn(cid) { dict.get(state.stations, cid) })
+      |> option.from_result
+    None -> None
+  }
+  let fallback =
+    entries
+    |> list.sort(fn(a, b) {
+      int.compare(b.info.last_seen_ms, a.info.last_seen_ms)
+    })
+    |> list.first
+    |> option.from_result
+  option.or(by_name, option.or(by_route, fallback))
+}
+
+fn seqs_path(data_dir: String) -> String {
+  data_dir <> "/connector_seqs.json"
+}
+
+fn load_persisted_seqs(data_dir: String) -> Dict(String, Int) {
+  case read_file(seqs_path(data_dir)) {
+    Error(_) -> dict.new()
+    Ok(bits) ->
+      case bit_array.to_string(bits) {
+        Error(_) -> dict.new()
+        Ok(raw) ->
+          json.parse(raw, decode.dict(decode.string, decode.int))
+          |> result.unwrap(dict.new())
+      }
+  }
+}
+
+fn persist_seqs(data_dir: Option(String), seqs: Dict(String, Int)) -> Nil {
+  case data_dir {
+    None -> Nil
+    Some(dir) -> {
+      let _ = ensure_dir(dir)
+      let payload =
+        dict.to_list(seqs)
+        |> list.map(fn(pair) { #(pair.0, json.int(pair.1)) })
+        |> json.object
+        |> json.to_string
+      let _ = write_atomic(seqs_path(dir), <<payload:utf8>>)
+      Nil
+    }
+  }
+}
+
+@external(erlang, "open_loop_ffi", "now_ms")
+fn now_ms() -> Int
+
+@external(erlang, "open_loop_ffi", "random_hex")
+fn random_hex(bytes: Int) -> String
+
+@external(erlang, "open_loop_ffi", "ensure_dir")
+fn ensure_dir(dir: String) -> Result(Nil, String)
+
+@external(erlang, "open_loop_ffi", "read_file")
+fn read_file(path: String) -> Result(BitArray, ReadError)
+
+@external(erlang, "open_loop_ffi", "write_atomic")
+fn write_atomic(path: String, content: BitArray) -> Result(Nil, String)

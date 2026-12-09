@@ -23,6 +23,7 @@ pub struct CreateLoopInput {
 
 pub enum ApiCmd {
   FetchAuthStatus
+  FetchMonoidStatus
   SignInToken(String)
   SignOut
   FetchLoops
@@ -38,6 +39,7 @@ pub enum ApiCmd {
 
 pub enum ApiEvent {
   AuthLoaded(loop_core::AuthStatus)
+  MonoidLoaded(loop_core::MonoidStatus)
   SignedIn(String)
   SignedOut
   AuthStatusFailed(String)
@@ -52,6 +54,7 @@ pub enum ApiEvent {
 
 enum PendingKind {
   ExpectAuthStatus
+  ExpectMonoidStatus
   ExpectSignIn
   ExpectSignOut
   ExpectLoops
@@ -174,6 +177,7 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
   self.next_id.v = id + 1
   let (method, path, body, kind) = match cmd {
     ApiCmd::FetchAuthStatus => ("GET", "/api/v1/auth/status", "", PendingKind::ExpectAuthStatus)
+    ApiCmd::FetchMonoidStatus => ("GET", "/api/v1/monoid", "", PendingKind::ExpectMonoidStatus)
     ApiCmd::SignInToken(tok) => ("POST", "/api/v1/auth/session", "{\"token\":\{json_quote(tok)}}", PendingKind::ExpectSignIn)
     ApiCmd::SignOut => ("POST", "/api/v1/auth/logout", "{}", PendingKind::ExpectSignOut)
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
@@ -240,6 +244,11 @@ pub fn Transport::poll(self : Transport) -> Bool {
                             Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
                             Err(msg) => (req.emit)(ApiEvent::AuthStatusFailed("Auth check failed: \{msg}"))
                           }
+                          PendingKind::ExpectMonoidStatus =>
+                          match loop_core::decode_monoid_status(body) {
+                            Ok(st) => (req.emit)(ApiEvent::MonoidLoaded(st))
+                            Err(_) => ()
+                          }
                           PendingKind::ExpectSignIn => {
                             let user = match json::parse(body) {
                               Ok(d) => match d.get_str("user") { Some(u) => u None => "token" }
@@ -272,6 +281,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                         match req.kind {
                           PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
                           PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
+                          PendingKind::ExpectMonoidStatus => ()
                           PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
                           PendingKind::ExpectMutation(_, _) =>
                           if status == 401 {
@@ -325,6 +335,12 @@ pub struct App {
   pub show_detail : signals::Signal[Bool]
   pub stage_tab : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
+  pub monoid_open : signals::Signal[Bool]
+  pub monoid_mode : signals::Signal[String]
+  pub monoid_connected : signals::Signal[Bool]
+  pub monoid_station : signals::Signal[String]
+  pub monoid_station_count : signals::Signal[Int64]
+  pub monoid_public_url : signals::Signal[String]
   pub auth_checked : signals::Signal[Bool]
   pub auth_failed : signals::Signal[Bool]
   pub auth_required : signals::Signal[Bool]
@@ -380,6 +396,12 @@ pub fn App::new(
     show_detail: signals::signal(false),
     stage_tab: signals::signal(0),
     create_open: signals::signal(false),
+    monoid_open: signals::signal(false),
+    monoid_mode: signals::signal("local"),
+    monoid_connected: signals::signal(false),
+    monoid_station: signals::signal(""),
+    monoid_station_count: signals::signal(0L),
+    monoid_public_url: signals::signal(""),
     auth_checked: signals::signal(!live_mode),
     auth_failed: signals::signal(false),
     auth_required: signals::signal(false),
@@ -530,6 +552,7 @@ pub fn App::refresh(self : App) -> Unit {
 
 pub fn App::silent_refresh(self : App) -> Unit {
   self.worker.send(ApiCmd::FetchLoops)
+  self.worker.send(ApiCmd::FetchMonoidStatus)
   let sel = self.selected_id.untracked()
   if sel != "" {
     self.worker.send(ApiCmd::FetchDetail(sel))
@@ -569,6 +592,35 @@ pub fn App::open_create(self : App) -> Unit {
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
+}
+
+pub fn App::open_monoid(self : App) -> Unit {
+  self.monoid_open.set(true)
+  self.worker.send(ApiCmd::FetchMonoidStatus)
+}
+
+pub fn App::close_monoid(self : App) -> Unit {
+  self.monoid_open.set(false)
+}
+
+pub fn App::monoid_footer_label(self : App) -> String {
+  let mode = self.monoid_mode.get()
+  let connected = self.monoid_connected.get()
+  let station = self.monoid_station.get()
+  let count = self.monoid_station_count.get()
+  if connected && station != "" {
+    if count > 1L {
+      "Monoid · \{station} +\{count - 1L}"
+    } else {
+      "Monoid · \{station}"
+    }
+  } else if mode == "monoid_connector" {
+    "Monoid · Offline"
+  } else if mode == "monoid_mcp" {
+    "Monoid · MCP"
+  } else {
+    "Monoid · Local"
+  }
 }
 
 pub fn App::open_pr_url(self : App, url : String) -> Unit {
@@ -690,6 +742,13 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         self.refresh()
       }
     }
+    ApiEvent::MonoidLoaded(st) => {
+      self.monoid_mode.set(st.mode)
+      self.monoid_connected.set(st.connected)
+      self.monoid_station.set(st.primary_station)
+      self.monoid_station_count.set(st.station_count)
+      self.monoid_public_url.set(st.public_url)
+    }
     ApiEvent::SignedIn(user) => {
       self.auth_checked.set(true)
       self.auth_failed.set(false)
@@ -712,6 +771,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.auth_error.set("")
       self.error_banner.set("")
       self.create_open.set(false)
+      self.monoid_open.set(false)
       self.loops_data.v = []
       self.loops_rev.set(self.loops_rev.untracked() + 1)
       self.selected_id.set("")
@@ -821,6 +881,16 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           user: "",
           has_github: false,
           has_token: false,
+        }),
+      )
+      ApiCmd::FetchMonoidStatus =>
+      emit(
+        ApiEvent::MonoidLoaded({
+          mode: "local",
+          connected: false,
+          station_count: 0L,
+          primary_station: "",
+          public_url: "",
         }),
       )
       ApiCmd::SignInToken(_) => emit(ApiEvent::SignedIn("token"))

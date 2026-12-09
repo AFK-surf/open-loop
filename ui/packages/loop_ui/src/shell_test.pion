@@ -108,6 +108,20 @@ test "loop switching clears stale detail immediately, tabs render cleanly, and c
   t.frames(10)
   debug_assert(has_text(t, "Signals"), "expected signals rendered")
   lg::assert_apple_ui(t, label="open_loop_signals_tab")
+  app.on_event(
+    ApiEvent::MonoidLoaded({
+      mode: "monoid_connector",
+      connected: true,
+      station_count: 1L,
+      primary_station: "office-mac",
+      public_url: "https://loop.example.com",
+    }),
+  )
+  app.open_monoid()
+  t.frames(12)
+  debug_assert(has_text(t, "Monoid Station Connector"), "expected Monoid sheet rendered")
+  lg::assert_apple_ui(t, label="open_loop_monoid_sheet")
+  app.close_monoid()
   t.dispose()
 }
 

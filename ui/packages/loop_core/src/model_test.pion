@@ -79,3 +79,14 @@ test "decode_auth_status parses GitHub and token providers cleanly" {
     Err(e) => debug_assert(false, e)
   }
 }
+
+test "decode_monoid_status parses connected station and offline states" {
+  match decode_monoid_status("{\"mode\":\"monoid_connector\",\"connected\":true,\"station_count\":2,\"stations\":[{\"name\":\"office-mac\"}],\"public_url\":\"https://loop.example.com\"}") {
+    Ok(st) => {
+      debug_assert(st.mode == "monoid_connector" && st.connected, "expected connected monoid_connector")
+      debug_assert(st.station_count == 2L && st.primary_station == "office-mac", "expected station name and count")
+      debug_assert(st.public_url == "https://loop.example.com", "expected public_url")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}

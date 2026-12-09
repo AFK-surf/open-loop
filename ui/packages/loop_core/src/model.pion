@@ -108,6 +108,14 @@ pub struct AuthStatus {
   pub has_token : Bool
 }
 
+pub struct MonoidStatus {
+  pub mode : String
+  pub connected : Bool
+  pub station_count : Int64
+  pub primary_station : String
+  pub public_url : String
+}
+
 pub struct LoopDetail {
   pub loop_item : LoopItem
   pub signals : Array[SignalItem]
@@ -875,6 +883,37 @@ pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
         user: user,
         has_github: has_github,
         has_token: has_token,
+      })
+    }
+  }
+}
+
+pub fn decode_monoid_status(raw : String) -> Result[MonoidStatus, String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid monoid status json")
+    Ok(doc) => {
+      let mode = str_or(doc, "mode", "local")
+      let connected = match doc.get_bool("connected") {
+        Some(v) => v
+        None => false
+      }
+      let station_count = i64_or(doc, "station_count", 0L)
+      let public_url = str_or(doc, "public_url", "")
+      let mut primary_station = ""
+      match doc.get_array("stations") {
+        Some(arr) => {
+          if arr.length() > 0 {
+            primary_station = str_or(arr[0], "name", "")
+          }
+        }
+        None => ()
+      }
+      Ok({
+        mode: mode,
+        connected: connected,
+        station_count: station_count,
+        primary_station: primary_station,
+        public_url: public_url,
       })
     }
   }
