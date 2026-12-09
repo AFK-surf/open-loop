@@ -1,0 +1,44 @@
+test "parse_route and format_route round-trip workspace, loop, activity tab, settings, and create routes" {
+  let root = parse_route("/")
+  debug_assert(root.workspace_id == "" && root.loop_id == "" && !root.create_open && !root.workspace_open, "root route")
+  debug_assert(format_route(root) == "/", "format root")
+
+  let ws_only = parse_route("/w/ws_a20d6759126a/")
+  debug_assert(ws_only.workspace_id == "ws_a20d6759126a" && ws_only.loop_id == "", "workspace route")
+  debug_assert(format_route(ws_only) == "/w/ws_a20d6759126a", "format workspace route")
+
+  let loop_all = parse_route("/w/ws_1/loops/loop_52558f7e0f78")
+  debug_assert(loop_all.workspace_id == "ws_1" && loop_all.loop_id == "loop_52558f7e0f78" && loop_all.stage_tab == 0, "loop all tab")
+  debug_assert(format_route(loop_all) == "/w/ws_1/loops/loop_52558f7e0f78", "format loop all")
+
+  let loop_builds = parse_route("/w/ws_1/loops/loop_a/builds?foo=bar#top")
+  debug_assert(loop_builds.workspace_id == "ws_1" && loop_builds.loop_id == "loop_a" && loop_builds.stage_tab == 1, "loop builds tab strips query/hash")
+  debug_assert(format_route(loop_builds) == "/w/ws_1/loops/loop_a/builds", "format loop builds")
+
+  let loop_sig = parse_route("/loops/loop_b/signals")
+  debug_assert(loop_sig.workspace_id == "" && loop_sig.loop_id == "loop_b" && loop_sig.stage_tab == 4, "shorthand loop signals")
+  debug_assert(format_route(loop_sig) == "/loops/loop_b/signals", "format shorthand loop signals")
+
+  let create_r = parse_route("/w/ws_1/new")
+  debug_assert(create_r.workspace_id == "ws_1" && create_r.create_open && !create_r.workspace_open, "create route")
+  debug_assert(format_route(create_r) == "/w/ws_1/new", "format create route")
+
+  let set_gen = parse_route("/w/ws_1/settings")
+  debug_assert(set_gen.workspace_open && set_gen.workspace_tab == 0, "settings general")
+  debug_assert(format_route(set_gen) == "/w/ws_1/settings", "format settings general")
+
+  let set_mem = parse_route("/w/ws_1/settings/members")
+  debug_assert(set_mem.workspace_open && set_mem.workspace_tab == 1, "settings members")
+  debug_assert(format_route(set_mem) == "/w/ws_1/settings/members", "format settings members")
+
+  let set_st = parse_route("/w/ws_1/settings/stations")
+  debug_assert(set_st.workspace_open && set_st.workspace_tab == 2, "settings stations")
+  debug_assert(format_route(set_st) == "/w/ws_1/settings/stations", "format settings stations")
+
+  let set_monoid_alias = parse_route("/settings/monoid")
+  debug_assert(set_monoid_alias.workspace_open && set_monoid_alias.workspace_tab == 2, "monoid alias maps to stations tab")
+
+  let encoded = parse_route("/w/ws%201/loops/loop%3A2/reflections")
+  debug_assert(encoded.workspace_id == "ws 1" && encoded.loop_id == "loop:2" && encoded.stage_tab == 3, "percent-decoding segments")
+  debug_assert(format_route(encoded) == "/w/ws%201/loops/loop%3A2/reflections", "percent-encoding segments")
+}

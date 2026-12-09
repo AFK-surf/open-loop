@@ -725,7 +725,7 @@ fn handle_auth_github_callback(
                           ok_redirect(
                             user_id,
                             login,
-                            "/?workspace=" <> joined.id,
+                            "/w/" <> uri.percent_encode(joined.id),
                           )
                         }
                         Error(_) ->

@@ -6,6 +6,7 @@
   if (!H) return;
   const LEGACY_TOKEN_KEY = 'open_loop_token';
   const WS_STORAGE_KEY = 'open_loop_workspace';
+  const NEXT_PATH_KEY = 'open_loop_next_path';
   try {
     if (window.sessionStorage) window.sessionStorage.removeItem(LEGACY_TOKEN_KEY);
   } catch (_) {}
@@ -15,6 +16,32 @@
   let bootPrefetchUsed = false;
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const push = (msg) => { answers.push(msg); ready(); };
+
+  const safeAppPath = (raw) => {
+    const p = String(raw || '').trim();
+    if (!p.startsWith('/') || p.startsWith('//') || p.includes('?') || p.includes('#')) return '';
+    return p;
+  };
+
+  const parsePathContext = (pathname) => {
+    const segs = String(pathname || '')
+      .split('/')
+      .filter(Boolean)
+      .map((s) => {
+        try { return decodeURIComponent(s).trim(); } catch (_) { return s.trim(); }
+      });
+    let wsId = '';
+    let off = 0;
+    if (segs.length >= 2 && segs[0] === 'w') {
+      wsId = segs[1];
+      off = 2;
+    }
+    let loopId = '';
+    if (segs.length >= off + 2 && segs[off] === 'loops') {
+      loopId = segs[off + 1];
+    }
+    return { wsId, loopId };
+  };
 
   const loadStoredWorkspace = () => {
     try {
@@ -32,11 +59,29 @@
   };
 
   let activeWorkspace = loadStoredWorkspace();
+  let bootLoopId = '';
   let pendingInvite = '';
   let initialAuthError = '';
 
-  const readBootQueryParams = () => {
+  const readBootState = () => {
     try {
+      // Unconditionally consume any saved OAuth post-login path so failures/invites never leave stale state.
+      let savedNext = '';
+      if (window.sessionStorage) {
+        savedNext = safeAppPath(window.sessionStorage.getItem(NEXT_PATH_KEY));
+        window.sessionStorage.removeItem(NEXT_PATH_KEY);
+      }
+      if (location.pathname === '/' && !location.search && savedNext && savedNext !== '/' && history && history.replaceState) {
+        history.replaceState(null, '', savedNext);
+      }
+      const pathCtx = parsePathContext(location.pathname);
+      if (pathCtx.wsId) {
+        activeWorkspace = pathCtx.wsId;
+        saveStoredWorkspace(pathCtx.wsId);
+      }
+      if (pathCtx.loopId) {
+        bootLoopId = pathCtx.loopId;
+      }
       const params = new URLSearchParams(location.search || '');
       let dirty = false;
       const wsParam = (params.get('workspace') || '').trim();
@@ -68,12 +113,13 @@
         else initialAuthError = 'GitHub sign-in failed. Please try again.';
       }
       if (dirty && history && history.replaceState) {
-        const next = location.pathname + (params.toString() ? `?${params.toString()}` : '') + location.hash;
+        const nextBase = wsParam && location.pathname === '/' ? `/w/${encodeURIComponent(wsParam)}` : location.pathname;
+        const next = nextBase + (params.toString() ? `?${params.toString()}` : '') + location.hash;
         history.replaceState(null, '', next);
       }
     } catch (_) {}
   };
-  readBootQueryParams();
+  readBootState();
 
   const initialDark = () => {
     try {
@@ -137,9 +183,10 @@
         if (res.status !== 200) return;
         try {
           const parsed = JSON.parse(res.body);
-          const first = parsed && Array.isArray(parsed.loops) ? parsed.loops[0] : null;
-          if (!first || typeof first.id !== 'string' || !first.id) return;
-          const detailPath = `/api/v1/loops/${encodeURIComponent(first.id)}`;
+          const list = parsed && Array.isArray(parsed.loops) ? parsed.loops : [];
+          const target = (bootLoopId && list.find((l) => l && l.id === bootLoopId)) || list[0] || null;
+          if (!target || typeof target.id !== 'string' || !target.id) return;
+          const detailPath = `/api/v1/loops/${encodeURIComponent(target.id)}`;
           if (prefetched.has(detailPath)) return;
           trackPrefetch(detailPath);
         } catch (_) {}
@@ -157,9 +204,30 @@
   const navigateSameOrigin = (raw) => {
     const path = String(raw || '').trim();
     if (path.startsWith('/') && !path.startsWith('//')) {
+      try {
+        if (path.startsWith('/api/v1/auth/github') && window.sessionStorage) {
+          const cur = safeAppPath(location.pathname);
+          if (cur && cur !== '/') window.sessionStorage.setItem(NEXT_PATH_KEY, cur);
+          else window.sessionStorage.removeItem(NEXT_PATH_KEY);
+        }
+      } catch (_) {}
       location.assign(path);
     }
   };
+
+  const syncHistoryPath = (raw, pushEntry) => {
+    const next = safeAppPath(raw);
+    if (!next || !history) return;
+    if (next === location.pathname && !location.search) return;
+    try {
+      if (pushEntry && history.pushState) history.pushState(null, '', next);
+      else if (history.replaceState) history.replaceState(null, '', next);
+    } catch (_) {}
+  };
+
+  window.addEventListener('popstate', () => {
+    push({ popstate: location.pathname || '/' });
+  });
 
   const copyFallback = (text) => {
     try {
@@ -306,6 +374,7 @@
       if (name === 'open_loop.initial_dark') return initialDark();
       if (name === 'open_loop.auth_error') return initialAuthError;
       if (name === 'open_loop.pending_invite') return pendingInvite;
+      if (name === 'open_loop.pathname') return location.pathname || '/';
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
@@ -314,6 +383,8 @@
       if (name === 'open_loop.unsubscribe') { stopSse(); hasConnectedOnce = false; return; }
       if (name === 'open_loop.set_workspace') { setActiveWorkspace(arg); return; }
       if (name === 'open_loop.clear_invite') { pendingInvite = ''; return; }
+      if (name === 'open_loop.push_path') { syncHistoryPath(arg, true); return; }
+      if (name === 'open_loop.replace_path') { syncHistoryPath(arg, false); return; }
       if (name === 'open_loop.copy') { copyText(arg); return; }
       if (name === 'open_loop.open_url') { openExternal(arg); return; }
       if (name === 'open_loop.navigate') { navigateSameOrigin(arg); return; }

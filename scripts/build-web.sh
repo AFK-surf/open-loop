@@ -27,6 +27,11 @@ python3 -I - "$OUT/index.html" <<'PY'
 import sys
 p = sys.argv[1]
 html = open(p, encoding="utf-8").read()
+base = '<base href="/">'
+if base not in html:
+    if "<head>" not in html:
+        sys.exit("build-web: index.html has no <head> tag")
+    html = html.replace("<head>", "<head>" + base, 1)
 preload = '<link rel="preload" href="./open_loop.js" as="script">'
 if preload not in html:
     if "</head>" not in html:

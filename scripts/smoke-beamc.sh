@@ -70,8 +70,13 @@ else:
 # Embedded web app: Tier-1 custom Open Loop boot screen + ETag 304 + Vary + pre-compressed wasm
 st, hdrs, html = req("GET", "/")
 assert st == 200 and b"open_loop.js" in html, f"unexpected /: status={st}"
+assert b'<base href="/">' in html, "missing <base href=\"/\"> for nested SPA deep-link routes"
 assert b"Open Loop" in html and b"Continuous Product Loop" in html, "missing Tier-1 Open Loop boot config"
 assert b"boot-icon.svg" in html and b"modulepreload" in html, "missing boot-icon.svg or modulepreload"
+st_deep, _, html_deep = req("GET", "/w/ws_demo/loops/loop_1/builds")
+assert st_deep == 200 and b'<base href="/">' in html_deep and b"open_loop.js" in html_deep, f"SPA deep-link fallback failed: {st_deep}"
+st_missing_asset, _, _ = req("GET", "/w/ws_demo/loops/missing.js")
+assert st_missing_asset == 404, f"expected 404 for missing nested asset, got {st_missing_asset}"
 assert hdrs.get("vary") == "accept-encoding", hdrs
 etag = hdrs.get("etag")
 assert etag, hdrs

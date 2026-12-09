@@ -84,6 +84,7 @@ pub enum ApiEvent {
   CommandSucceeded(String, Bool)
   RequestFailed(String, Bool)
   SseRefresh
+  RouteChanged(String)
 }
 
 enum PendingKind {
@@ -281,131 +282,139 @@ pub fn Transport::poll(self : Transport) -> Bool {
         handled = items.length() > 0
         let mut saw_sse = false
         for item in items {
-          match item.get("sse") {
-            Some(_) => saw_sse = true
+          match item.get_str("popstate") {
+            Some(path) =>
+            match self.sse_emit.v {
+              Some(emit) => emit(ApiEvent::RouteChanged(path))
+              None => ()
+            }
             None =>
-            match (item.get_i64("id"), item.get_i64("status"), item.get_str("body")) {
-              (Some(req_id64), Some(status64), Some(body)) => {
-                let req_id = req_id64.to_int()
-                let status = status64.to_int()
-                match self.pending.get(req_id) {
-                  Some(req) => {
-                    self.pending.remove(req_id)
-                    let stale = match req.kind {
-                      PendingKind::ExpectLoops => req_id < self.applied_loops_id.v
-                      PendingKind::ExpectDetail => req_id < self.applied_detail_id.v
-                      _ => false
-                    }
-                    if !stale {
-                      if status >= 200 && status < 300 {
-                        match req.kind {
-                          PendingKind::ExpectAuthStatus =>
-                          match loop_core::decode_auth_status(body) {
-                            Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
-                            Err(msg) => (req.emit)(ApiEvent::AuthStatusFailed("Auth check failed: \{msg}"))
-                          }
-                          PendingKind::ExpectMonoidStatus =>
-                          match loop_core::decode_monoid_status(body) {
-                            Ok(st) => (req.emit)(ApiEvent::MonoidLoaded(st))
-                            Err(_) => ()
-                          }
-                          PendingKind::ExpectWorkspaces =>
-                          match loop_core::decode_workspaces_list(body) {
-                            Ok(items) => (req.emit)(ApiEvent::WorkspacesLoaded(items))
-                            Err(_) => ()
-                          }
-                          PendingKind::ExpectWorkspaceDetail =>
-                          match loop_core::decode_workspace_detail(body) {
-                            Ok(d) => (req.emit)(ApiEvent::WorkspaceDetailLoaded(d))
-                            Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                          }
-                          PendingKind::ExpectWorkspaceCreate =>
-                          match loop_core::decode_workspace_detail(body) {
-                            Ok(d) => (req.emit)(ApiEvent::WorkspaceCreated(d))
-                            Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                          }
-                          PendingKind::ExpectWorkspaceDelete(ws_id) => (req.emit)(ApiEvent::WorkspaceDeleted(ws_id))
-                          PendingKind::ExpectInviteAccept =>
-                          match loop_core::decode_workspace_detail(body) {
-                            Ok(d) => (req.emit)(ApiEvent::InviteAccepted(d))
-                            Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                          }
-                          PendingKind::ExpectInviteCreate => {
-                            let origin = hostapi::app_said("open_loop.origin")
-                            match loop_core::decode_invite_created(body, origin) {
-                              Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+            match item.get("sse") {
+              Some(_) => saw_sse = true
+              None =>
+              match (item.get_i64("id"), item.get_i64("status"), item.get_str("body")) {
+                (Some(req_id64), Some(status64), Some(body)) => {
+                  let req_id = req_id64.to_int()
+                  let status = status64.to_int()
+                  match self.pending.get(req_id) {
+                    Some(req) => {
+                      self.pending.remove(req_id)
+                      let stale = match req.kind {
+                        PendingKind::ExpectLoops => req_id < self.applied_loops_id.v
+                        PendingKind::ExpectDetail => req_id < self.applied_detail_id.v
+                        _ => false
+                      }
+                      if !stale {
+                        if status >= 200 && status < 300 {
+                          match req.kind {
+                            PendingKind::ExpectAuthStatus =>
+                            match loop_core::decode_auth_status(body) {
+                              Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
+                              Err(msg) => (req.emit)(ApiEvent::AuthStatusFailed("Auth check failed: \{msg}"))
+                            }
+                            PendingKind::ExpectMonoidStatus =>
+                            match loop_core::decode_monoid_status(body) {
+                              Ok(st) => (req.emit)(ApiEvent::MonoidLoaded(st))
+                              Err(_) => ()
+                            }
+                            PendingKind::ExpectWorkspaces =>
+                            match loop_core::decode_workspaces_list(body) {
+                              Ok(items) => (req.emit)(ApiEvent::WorkspacesLoaded(items))
+                              Err(_) => ()
+                            }
+                            PendingKind::ExpectWorkspaceDetail =>
+                            match loop_core::decode_workspace_detail(body) {
+                              Ok(d) => (req.emit)(ApiEvent::WorkspaceDetailLoaded(d))
                               Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
-                          }
-                          PendingKind::ExpectTokenCreate => {
-                            let origin = hostapi::app_said("open_loop.origin")
-                            match loop_core::decode_token_created(body, origin) {
-                              Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+                            PendingKind::ExpectWorkspaceCreate =>
+                            match loop_core::decode_workspace_detail(body) {
+                              Ok(d) => (req.emit)(ApiEvent::WorkspaceCreated(d))
                               Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
-                          }
-                          PendingKind::ExpectWorkspaceMutation(ok_msg) => (req.emit)(ApiEvent::WorkspaceMutationOk(ok_msg))
-                          PendingKind::ExpectSignIn => {
-                            let user = match json::parse(body) {
-                              Ok(d) => match d.get_str("user") { Some(u) => u None => "token" }
-                              Err(_) => "token"
+                            PendingKind::ExpectWorkspaceDelete(ws_id) => (req.emit)(ApiEvent::WorkspaceDeleted(ws_id))
+                            PendingKind::ExpectInviteAccept =>
+                            match loop_core::decode_workspace_detail(body) {
+                              Ok(d) => (req.emit)(ApiEvent::InviteAccepted(d))
+                              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
-                            (req.emit)(ApiEvent::SignedIn(user))
-                          }
-                          PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
-                          PendingKind::ExpectLoops =>
-                          match loop_core::decode_loops_response(body) {
-                            Ok(loops) => {
-                              self.applied_loops_id.v = req_id
-                              (req.emit)(ApiEvent::LoopsLoaded(loops))
+                            PendingKind::ExpectInviteCreate => {
+                              let origin = hostapi::app_said("open_loop.origin")
+                              match loop_core::decode_invite_created(body, origin) {
+                                Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+                                Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+                              }
                             }
-                            Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
-                          }
-                          PendingKind::ExpectDetail =>
-                          match loop_core::decode_loop_detail(body) {
-                            Ok(detail) => {
-                              self.applied_detail_id.v = req_id
-                              (req.emit)(ApiEvent::DetailLoaded(detail))
+                            PendingKind::ExpectTokenCreate => {
+                              let origin = hostapi::app_said("open_loop.origin")
+                              match loop_core::decode_token_created(body, origin) {
+                                Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+                                Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+                              }
                             }
-                            Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                            PendingKind::ExpectWorkspaceMutation(ok_msg) => (req.emit)(ApiEvent::WorkspaceMutationOk(ok_msg))
+                            PendingKind::ExpectSignIn => {
+                              let user = match json::parse(body) {
+                                Ok(d) => match d.get_str("user") { Some(u) => u None => "token" }
+                                Err(_) => "token"
+                              }
+                              (req.emit)(ApiEvent::SignedIn(user))
+                            }
+                            PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
+                            PendingKind::ExpectLoops =>
+                            match loop_core::decode_loops_response(body) {
+                              Ok(loops) => {
+                                self.applied_loops_id.v = req_id
+                                (req.emit)(ApiEvent::LoopsLoaded(loops))
+                              }
+                              Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                            }
+                            PendingKind::ExpectDetail =>
+                            match loop_core::decode_loop_detail(body) {
+                              Ok(detail) => {
+                                self.applied_detail_id.v = req_id
+                                (req.emit)(ApiEvent::DetailLoaded(detail))
+                              }
+                              Err(msg) => (req.emit)(ApiEvent::RequestFailed("Decode error: \{msg}", false))
+                            }
+                            PendingKind::ExpectMutation(ok_msg, close_create) =>
+                            (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))
                           }
-                          PendingKind::ExpectMutation(ok_msg, close_create) =>
-                          (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))
-                        }
-                      } else {
-                        let msg = loop_core::decode_error_message(body, status)
-                        match req.kind {
-                          PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
-                          PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
-                          PendingKind::ExpectMonoidStatus => ()
-                          PendingKind::ExpectWorkspaces => ()
-                          PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceCreate | PendingKind::ExpectWorkspaceDelete(_) | PendingKind::ExpectInviteAccept | PendingKind::ExpectInviteCreate | PendingKind::ExpectTokenCreate | PendingKind::ExpectWorkspaceMutation(_) =>
-                          if status == 401 {
-                            (req.emit)(ApiEvent::AuthExpired)
-                          } else {
-                            (req.emit)(ApiEvent::WorkspaceError(msg))
-                          }
-                          PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
-                          PendingKind::ExpectMutation(_, _) =>
-                          if status == 401 {
-                            (req.emit)(ApiEvent::AuthExpired)
-                          } else {
-                            (req.emit)(ApiEvent::RequestFailed(msg, true))
-                          }
-                          _ =>
-                          if status == 401 {
-                            (req.emit)(ApiEvent::AuthExpired)
-                          } else {
-                            (req.emit)(ApiEvent::RequestFailed(msg, false))
+                        } else {
+                          let msg = loop_core::decode_error_message(body, status)
+                          match req.kind {
+                            PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
+                            PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
+                            PendingKind::ExpectMonoidStatus => ()
+                            PendingKind::ExpectWorkspaces => ()
+                            PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceCreate | PendingKind::ExpectWorkspaceDelete(_) | PendingKind::ExpectInviteAccept | PendingKind::ExpectInviteCreate | PendingKind::ExpectTokenCreate | PendingKind::ExpectWorkspaceMutation(_) =>
+                            if status == 401 {
+                              (req.emit)(ApiEvent::AuthExpired)
+                            } else {
+                              (req.emit)(ApiEvent::WorkspaceError(msg))
+                            }
+                            PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
+                            PendingKind::ExpectMutation(_, _) =>
+                            if status == 401 {
+                              (req.emit)(ApiEvent::AuthExpired)
+                            } else {
+                              (req.emit)(ApiEvent::RequestFailed(msg, true))
+                            }
+                            _ =>
+                            if status == 401 {
+                              (req.emit)(ApiEvent::AuthExpired)
+                            } else {
+                              (req.emit)(ApiEvent::RequestFailed(msg, false))
+                            }
                           }
                         }
                       }
                     }
+                    None => ()
                   }
-                  None => ()
                 }
+                _ => ()
               }
-              _ => ()
             }
           }
         }
@@ -436,6 +445,8 @@ pub struct App {
   pub error_banner : signals::Signal[String]
   pub sheet_error : signals::Signal[String]
   pub show_detail : signals::Signal[Bool]
+  pub boot_route : signals::Ref[Option[loop_core::UiRoute]]
+  pub last_synced_path : signals::Ref[String]
   pub stage_tab : signals::Signal[Int]
   pub selected_metric_idx : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
@@ -515,6 +526,8 @@ pub fn App::new(
     error_banner: signals::signal(""),
     sheet_error: signals::signal(""),
     show_detail: signals::signal(false),
+    boot_route: signals::ref_new(None),
+    last_synced_path: signals::ref_new(""),
     stage_tab: signals::signal(0),
     selected_metric_idx: signals::signal(0),
     create_open: signals::signal(false),
@@ -644,8 +657,127 @@ pub fn App::start(self : App) -> Unit {
     if init_inv != "" {
       self.pending_invite.set(init_inv)
     }
+    let init_path = hostapi::app_said("open_loop.pathname")
+    if init_path != "" {
+      // Defer opening modal sheets or deep-linked detail until AuthLoaded confirms authentication.
+      self.boot_route.v = Some(loop_core::parse_route(init_path))
+      self.last_synced_path.v = init_path
+    }
     self.worker.send(ApiCmd::FetchAuthStatus)
   }
+}
+
+pub fn App::current_route_path(self : App) -> String {
+  let ws_id = self.active_workspace_id.untracked()
+  let loop_id = if self.show_detail.untracked() { self.selected_id.untracked() } else { "" }
+  loop_core::format_route(loop_core::UiRoute::{
+    workspace_id: ws_id,
+    loop_id: loop_id,
+    stage_tab: self.stage_tab.untracked(),
+    create_open: self.create_open.untracked(),
+    workspace_open: self.workspace_open.untracked(),
+    workspace_tab: self.workspace_tab.untracked(),
+  })
+}
+
+fn App::sync_url(self : App, push : Bool) -> Unit {
+  if self.auth_required.untracked() && !self.authenticated.untracked() {
+    return
+  }
+  let next = self.current_route_path()
+  if next == self.last_synced_path.v {
+    return
+  }
+  self.last_synced_path.v = next
+  if self.live_mode {
+    if push {
+      hostapi::app_tell("open_loop.push_path", next)
+    } else {
+      hostapi::app_tell("open_loop.replace_path", next)
+    }
+  }
+}
+
+fn App::apply_route(self : App, raw_path : String) -> Unit {
+  let route = loop_core::parse_route(raw_path)
+  if self.auth_required.untracked() && !self.authenticated.untracked() {
+    self.boot_route.v = Some(route)
+    self.last_synced_path.v = raw_path
+    return
+  }
+  self.last_synced_path.v = raw_path
+  let mut ws_changed = false
+  if route.workspace_id != "" && route.workspace_id != self.active_workspace_id.untracked() {
+    let mut allowed = !self.auth_required.untracked()
+    for w in self.workspaces_data.v {
+      if w.id == route.workspace_id {
+        allowed = true
+      }
+    }
+    if !allowed {
+      self.sync_url(false)
+      return
+    }
+    ws_changed = true
+    self.active_workspace_id.set(route.workspace_id)
+    self.workspace_error.set("")
+    self.set_minted_secret(None)
+    self.copied_hint.set("")
+    self.loops_data.v = []
+    self.loops_rev.set(self.loops_rev.untracked() + 1)
+    self.detail_data.v = None
+    self.detail_rev.set(self.detail_rev.untracked() + 1)
+    self.workspace_detail_data.v = None
+    self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
+    if self.live_mode {
+      hostapi::app_tell("open_loop.set_workspace", route.workspace_id)
+    }
+  }
+  if route.create_open && !self.create_open.untracked() {
+    self.sheet_error.set("")
+    self.extra_metrics.v = []
+    self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
+  }
+  self.create_open.set(route.create_open)
+  self.workspace_open.set(route.workspace_open)
+  self.workspace_tab.set(route.workspace_tab)
+  self.stage_tab.set(route.stage_tab)
+  if route.workspace_open {
+    self.worker.send(ApiCmd::FetchWorkspaces)
+    self.worker.send(ApiCmd::FetchMonoidStatus)
+    let ws_id = self.active_workspace_id.untracked()
+    if ws_id != "" {
+      self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
+    }
+  }
+  if route.loop_id != "" {
+    let same_ws_missing = !ws_changed && self.loops_data.v.length() > 0 && match self.find_loop_untracked(route.loop_id) {
+      Some(_) => false
+      None => true
+    }
+    if !same_ws_missing {
+      let prev = self.selected_id.untracked()
+      self.show_detail.set(true)
+      self.selected_id.set(route.loop_id)
+      if prev != route.loop_id || ws_changed {
+        self.selected_metric_idx.set(0)
+        self.detail_data.v = None
+        self.detail_rev.set(self.detail_rev.untracked() + 1)
+        if !ws_changed {
+          self.worker.send(ApiCmd::FetchDetail(route.loop_id))
+        }
+      }
+    }
+  } else if ws_changed {
+    self.selected_id.set("")
+    self.show_detail.set(false)
+  } else if !route.create_open && !route.workspace_open {
+    self.show_detail.set(false)
+  }
+  if ws_changed {
+    self.refresh()
+  }
+  self.sync_url(false)
 }
 
 pub fn App::signin_github(self : App) -> Unit {
@@ -716,6 +848,8 @@ pub fn App::select_loop(self : App, id : String) -> Unit {
   let prev = self.selected_id.untracked()
   self.selected_id.set(id)
   self.show_detail.set(true)
+  self.create_open.set(false)
+  self.workspace_open.set(false)
   self.error_banner.set("")
   if prev != id {
     // Clear stale detail immediately so commands can never target another loop's runs/suggestions.
@@ -723,11 +857,21 @@ pub fn App::select_loop(self : App, id : String) -> Unit {
     self.detail_data.v = None
     self.detail_rev.set(self.detail_rev.untracked() + 1)
   }
+  self.sync_url(true)
   self.worker.send(ApiCmd::FetchDetail(id))
+}
+
+pub fn App::set_stage_tab(self : App, idx : Int) -> Unit {
+  self.stage_tab.set(idx)
+  if self.selected_id.untracked() != "" {
+    self.show_detail.set(true)
+  }
+  self.sync_url(true)
 }
 
 pub fn App::back_to_list(self : App) -> Unit {
   self.show_detail.set(false)
+  self.sync_url(true)
 }
 
 pub fn App::toggle_dark(self : App) -> Unit {
@@ -738,12 +882,15 @@ pub fn App::open_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.extra_metrics.v = []
   self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
+  self.workspace_open.set(false)
   self.create_open.set(true)
+  self.sync_url(true)
 }
 
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
+  self.sync_url(false)
 }
 
 pub fn App::add_extra_metric(self : App) -> Unit {
@@ -792,14 +939,21 @@ pub fn App::toggle_extra_metric_direction(self : App, idx : Int) -> Unit {
 pub fn App::open_workspace(self : App, tab : Int) -> Unit {
   self.workspace_error.set("")
   self.copied_hint.set("")
+  self.create_open.set(false)
   self.workspace_tab.set(tab)
   self.workspace_open.set(true)
+  self.sync_url(true)
   self.worker.send(ApiCmd::FetchWorkspaces)
   self.worker.send(ApiCmd::FetchMonoidStatus)
   let ws_id = self.active_workspace_id.untracked()
   if ws_id != "" {
     self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
   }
+}
+
+pub fn App::set_workspace_tab(self : App, tab : Int) -> Unit {
+  self.workspace_tab.set(tab)
+  self.sync_url(true)
 }
 
 fn App::set_minted_secret(self : App, sec : Option[loop_core::MintedSecret]) -> Unit {
@@ -812,6 +966,7 @@ pub fn App::close_workspace(self : App) -> Unit {
   self.workspace_error.set("")
   self.set_minted_secret(None)
   self.copied_hint.set("")
+  self.sync_url(false)
 }
 
 pub fn App::open_monoid(self : App) -> Unit {
@@ -848,6 +1003,8 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   self.loops_data.v = []
   self.loops_rev.set(self.loops_rev.untracked() + 1)
   self.selected_id.set("")
+  self.show_detail.set(false)
+  self.stage_tab.set(0)
   self.selected_metric_idx.set(0)
   self.detail_data.v = None
   self.detail_rev.set(self.detail_rev.untracked() + 1)
@@ -856,6 +1013,7 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   if self.live_mode {
     hostapi::app_tell("open_loop.set_workspace", ws_id)
   }
+  self.sync_url(true)
   self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
   self.refresh()
 }
@@ -1130,10 +1288,21 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.auth_busy.set(false)
       self.workspaces_data.v = st.workspaces
       self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
-      if st.active_workspace != "" {
-        self.active_workspace_id.set(st.active_workspace)
+      let mut chosen_ws = st.active_workspace
+      match self.boot_route.v {
+        Some(br) if br.workspace_id != "" => {
+          for w in st.workspaces {
+            if w.id == br.workspace_id {
+              chosen_ws = br.workspace_id
+            }
+          }
+        }
+        _ => ()
+      }
+      if chosen_ws != "" {
+        self.active_workspace_id.set(chosen_ws)
         if self.live_mode {
-          hostapi::app_tell("open_loop.set_workspace", st.active_workspace)
+          hostapi::app_tell("open_loop.set_workspace", chosen_ws)
         }
       } else {
         self.active_workspace_id.set("")
@@ -1143,6 +1312,39 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       }
       if !st.auth_required || st.authenticated {
         self.error_banner.set("")
+        match self.boot_route.v {
+          Some(br) => {
+            self.boot_route.v = None
+            let ws_matches = br.workspace_id == "" || br.workspace_id == chosen_ws
+            if ws_matches {
+              self.stage_tab.set(br.stage_tab)
+              if br.create_open {
+                self.sheet_error.set("")
+                self.extra_metrics.v = []
+                self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
+                self.workspace_open.set(false)
+                self.create_open.set(true)
+              } else if br.workspace_open {
+                self.create_open.set(false)
+                self.workspace_tab.set(br.workspace_tab)
+                self.workspace_open.set(true)
+                if chosen_ws != "" {
+                  self.worker.send(ApiCmd::FetchWorkspaces)
+                  self.worker.send(ApiCmd::FetchWorkspaceDetail(chosen_ws))
+                }
+              }
+              if br.loop_id != "" {
+                self.selected_id.set(br.loop_id)
+                self.show_detail.set(true)
+              }
+            } else {
+              self.selected_id.set("")
+              self.show_detail.set(false)
+            }
+          }
+          None => ()
+        }
+        self.sync_url(false)
         let inv = self.pending_invite.untracked()
         if inv != "" {
           self.pending_invite.set("")
@@ -1274,8 +1476,13 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.loops_data.v = []
       self.loops_rev.set(self.loops_rev.untracked() + 1)
       self.selected_id.set("")
+      self.show_detail.set(false)
       self.detail_data.v = None
       self.detail_rev.set(self.detail_rev.untracked() + 1)
+      self.last_synced_path.v = "/"
+      if self.live_mode {
+        hostapi::app_tell("open_loop.replace_path", "/")
+      }
     }
     ApiEvent::AuthStatusFailed(msg) => {
       self.auth_checked.set(true)
@@ -1333,6 +1540,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         self.detail_data.v = None
         self.detail_rev.set(self.detail_rev.untracked() + 1)
       }
+      self.sync_url(false)
     }
     ApiEvent::DetailLoaded(detail) => {
       if detail.loop_item.id == self.selected_id.untracked() {
@@ -1349,6 +1557,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         self.create_open.set(false)
         self.field_name.set("")
         self.field_repo.set("")
+        self.sync_url(false)
       }
       self.silent_refresh()
     }
@@ -1363,6 +1572,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       }
     }
     ApiEvent::SseRefresh => self.silent_refresh()
+    ApiEvent::RouteChanged(path) => self.apply_route(path)
   }
 }
 

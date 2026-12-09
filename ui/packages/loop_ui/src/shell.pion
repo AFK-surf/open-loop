@@ -767,7 +767,7 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
             app,
             ["All", "Builds", "Proposals", "Reflections", "Signals"],
             selected_idx=fn() { app.stage_tab.get() },
-            on_select=fn(idx : Int) { app.stage_tab.set(idx) },
+            on_select=fn(idx : Int) { app.set_stage_tab(idx) },
           )
         }}
       />
@@ -1942,7 +1942,7 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
             app,
             ["Workspaces", "Members", "Stations"],
             selected_idx=fn() { app.workspace_tab.get() },
-            on_select=fn(idx : Int) { app.workspace_tab.set(idx) },
+            on_select=fn(idx : Int) { app.set_workspace_tab(idx) },
           )
 
           let _ = d.box(fn(err_slot : view::View) -> Unit {
