@@ -9,14 +9,29 @@ import "loop_core"
 import "signals"
 import "ui"
 
+pub struct CreateMetricSpec {
+  pub name : String
+  pub unit : String
+  pub baseline_value : Int64
+  pub target_value : Int64
+  pub direction : String
+  pub role : String
+}
+
+pub struct CreateMetricDraft {
+  pub field_name : ui::Field
+  pub field_unit : ui::Field
+  pub field_baseline : ui::Field
+  pub field_target : ui::Field
+  pub direction : signals::Signal[String]
+  pub role : signals::Signal[String]
+}
+
 pub struct CreateLoopInput {
   pub name : String
   pub repo : String
   pub template : String
-  pub metric_name : String
-  pub metric_unit : String
-  pub baseline_value : Int64
-  pub target_value : Int64
+  pub metrics : Array[CreateMetricSpec]
   pub cadence_seconds : Int64
   pub merge_policy : String
 }
@@ -221,7 +236,14 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
     ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{url_encode_segment(loop_id)}", "", PendingKind::ExpectDetail)
     ApiCmd::CreateLoop(inp) => {
-      let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"template\":\{json_quote(inp.template)},\"metric_name\":\{json_quote(inp.metric_name)},\"metric_unit\":\{json_quote(inp.metric_unit)},\"baseline_value\":\{inp.baseline_value},\"target_value\":\{inp.target_value},\"cadence_seconds\":\{inp.cadence_seconds},\"merge_policy\":\{json_quote(inp.merge_policy)}}"
+      let m_parts : Array[String] = []
+      for m in inp.metrics {
+        m_parts.push(
+          "{\"name\":\{json_quote(m.name)},\"unit\":\{json_quote(m.unit)},\"baseline_value\":\{m.baseline_value},\"target_value\":\{m.target_value},\"direction\":\{json_quote(m.direction)},\"role\":\{json_quote(m.role)}}",
+        )
+      }
+      let m_json = "[" + m_parts.join(",") + "]"
+      let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"template\":\{json_quote(inp.template)},\"metrics\":\{m_json},\"cadence_seconds\":\{inp.cadence_seconds},\"merge_policy\":\{json_quote(inp.merge_policy)}}"
       ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", true))
     }
     ApiCmd::AdvanceLoop(loop_id) =>
@@ -415,7 +437,10 @@ pub struct App {
   pub sheet_error : signals::Signal[String]
   pub show_detail : signals::Signal[Bool]
   pub stage_tab : signals::Signal[Int]
+  pub selected_metric_idx : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
+  pub extra_metrics : signals::Ref[Array[CreateMetricDraft]]
+  pub extra_metrics_rev : signals::Signal[Int]
   pub workspace_open : signals::Signal[Bool]
   pub workspace_tab : signals::Signal[Int]
   pub workspace_error : signals::Signal[String]
@@ -491,7 +516,10 @@ pub fn App::new(
     sheet_error: signals::signal(""),
     show_detail: signals::signal(false),
     stage_tab: signals::signal(0),
+    selected_metric_idx: signals::signal(0),
     create_open: signals::signal(false),
+    extra_metrics: signals::ref_new([]),
+    extra_metrics_rev: signals::signal(1),
     workspace_open: signals::signal(false),
     workspace_tab: signals::signal(0),
     workspace_error: signals::signal(""),
@@ -691,6 +719,7 @@ pub fn App::select_loop(self : App, id : String) -> Unit {
   self.error_banner.set("")
   if prev != id {
     // Clear stale detail immediately so commands can never target another loop's runs/suggestions.
+    self.selected_metric_idx.set(0)
     self.detail_data.v = None
     self.detail_rev.set(self.detail_rev.untracked() + 1)
   }
@@ -707,12 +736,57 @@ pub fn App::toggle_dark(self : App) -> Unit {
 
 pub fn App::open_create(self : App) -> Unit {
   self.sheet_error.set("")
+  self.extra_metrics.v = []
+  self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
   self.create_open.set(true)
 }
 
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
+}
+
+pub fn App::add_extra_metric(self : App) -> Unit {
+  if self.extra_metrics.v.length() >= 19 {
+    return
+  }
+  let draft = CreateMetricDraft::{
+    field_name: ui::Field::new(text=""),
+    field_unit: ui::Field::new(text=""),
+    field_baseline: ui::Field::new(text="0"),
+    field_target: ui::Field::new(text="0"),
+    direction: signals::signal("lower"),
+    role: signals::signal("guardrail"),
+  }
+  self.extra_metrics.v.push(draft)
+  self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
+}
+
+pub fn App::remove_extra_metric(self : App, idx : Int) -> Unit {
+  let next : Array[CreateMetricDraft] = []
+  let mut i = 0
+  while i < self.extra_metrics.v.length() {
+    if i != idx {
+      next.push(self.extra_metrics.v[i])
+    }
+    i = i + 1
+  }
+  self.extra_metrics.v = next
+  self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
+}
+
+pub fn App::toggle_extra_metric_role(self : App, idx : Int) -> Unit {
+  if idx >= 0 && idx < self.extra_metrics.v.length() {
+    let cur = self.extra_metrics.v[idx].role.untracked()
+    self.extra_metrics.v[idx].role.set(if cur == "goal" { "guardrail" } else { "goal" })
+  }
+}
+
+pub fn App::toggle_extra_metric_direction(self : App, idx : Int) -> Unit {
+  if idx >= 0 && idx < self.extra_metrics.v.length() {
+    let cur = self.extra_metrics.v[idx].direction.untracked()
+    self.extra_metrics.v[idx].direction.set(if cur == "lower" { "higher" } else { "lower" })
+  }
 }
 
 pub fn App::open_workspace(self : App, tab : Int) -> Unit {
@@ -774,6 +848,7 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   self.loops_data.v = []
   self.loops_rev.set(self.loops_rev.untracked() + 1)
   self.selected_id.set("")
+  self.selected_metric_idx.set(0)
   self.detail_data.v = None
   self.detail_rev.set(self.detail_rev.untracked() + 1)
   self.workspace_detail_data.v = None
@@ -928,14 +1003,51 @@ pub fn App::submit_create(self : App) -> Unit {
     return
   }
   let unit = self.field_unit.text().trim()
+  let primary_dir = if baseline > target { "lower" } else { "higher" }
+  let metrics : Array[CreateMetricSpec] = [
+    CreateMetricSpec::{
+      name: metric,
+      unit: unit,
+      baseline_value: baseline,
+      target_value: target,
+      direction: primary_dir,
+      role: "goal",
+    },
+  ]
+  for extra in self.extra_metrics.v {
+    let ename = extra.field_name.text().trim()
+    if ename == "" {
+      self.sheet_error.set("Every added metric dimension needs a name (or remove blank rows).")
+      return
+    }
+    let ebase = match parse_i64_strict(extra.field_baseline.text()) {
+      Some(v) => v
+      None => {
+        self.sheet_error.set("Baseline for \{ename} must be a valid integer.")
+        return
+      }
+    }
+    let etarget = match parse_i64_strict(extra.field_target.text()) {
+      Some(v) => v
+      None => {
+        self.sheet_error.set("Target for \{ename} must be a valid integer.")
+        return
+      }
+    }
+    metrics.push(CreateMetricSpec::{
+      name: ename,
+      unit: extra.field_unit.text().trim(),
+      baseline_value: ebase,
+      target_value: etarget,
+      direction: extra.direction.untracked(),
+      role: extra.role.untracked(),
+    })
+  }
   let inp = CreateLoopInput::{
     name: name,
     repo: repo,
     template: "custom",
-    metric_name: metric,
-    metric_unit: unit,
-    baseline_value: baseline,
-    target_value: target,
+    metrics: metrics,
     cadence_seconds: cadence,
     merge_policy: merge_policy,
   }

@@ -115,6 +115,7 @@ type Message {
     learning: String,
     next_action: String,
     metric_after: Option(Int),
+    metrics_after: Dict(String, Int),
     reply: Subject(Result(#(Loop, Reflection), WorkerError)),
   )
   Pause(reply: Subject(Result(Loop, WorkerError)))
@@ -296,11 +297,13 @@ pub fn create_reflection(
   learning: String,
   next_action: String,
   metric_after: Option(Int),
+  metrics_after: Dict(String, Int),
 ) -> Result(#(Loop, Reflection), WorkerError) {
   process.call(worker.subject, 15_000, CreateReflection(
     learning:,
     next_action:,
     metric_after:,
+    metrics_after:,
     reply: _,
   ))
 }
@@ -434,8 +437,15 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       process.send(reply, res)
       actor.continue(next_state)
     }
-    CreateReflection(learning, next_action, metric_after, reply) -> {
-      let res = do_create_reflection(state, learning, next_action, metric_after)
+    CreateReflection(learning, next_action, metric_after, metrics_after, reply) -> {
+      let res =
+        do_create_reflection(
+          state,
+          learning,
+          next_action,
+          metric_after,
+          metrics_after,
+        )
       process.send(reply, res)
       case res {
         Ok(_) ->
@@ -721,9 +731,13 @@ fn do_ingest_signal(
 ) -> Result(#(Signal, Loop), WorkerError) {
   use loop <- result.try(load_loop(state))
   let now = now_ms()
+  let merged_metrics = case metric_value {
+    Some(v) -> dict.insert(metrics, loop.metric_name, v)
+    None -> metrics
+  }
   let effective_metric = case metric_value {
     Some(v) -> Some(v)
-    None -> dict.get(metrics, loop.metric_name) |> option.from_result
+    None -> dict.get(merged_metrics, loop.metric_name) |> option.from_result
   }
   let signal =
     Signal(
@@ -732,7 +746,7 @@ fn do_ingest_signal(
       source:,
       summary:,
       metric_value: effective_metric,
-      metrics:,
+      metrics: merged_metrics,
       severity:,
       created_at_ms: now,
     )
@@ -740,17 +754,21 @@ fn do_ingest_signal(
     store.put_signal(state.deps.store, signal)
     |> result.map_error(map_store_err),
   )
-  let updated = case effective_metric, loop.stage {
-    Some(v), Reflecting ->
-      Loop(
-        ..loop,
-        current_value: v,
-        post_merge_metric: Some(v),
-        updated_at_ms: now,
-      )
-    Some(v), _ -> Loop(..loop, current_value: v, updated_at_ms: now)
-    None, _ -> Loop(..loop, updated_at_ms: now)
+  let defined_updates =
+    model.filter_defined_metrics(loop.metrics, merged_metrics)
+  let next_metrics = model.apply_metric_updates(loop.metrics, defined_updates)
+  let next_post_merge = case loop.stage {
+    Reflecting -> dict.merge(loop.post_merge_metrics, defined_updates)
+    _ -> loop.post_merge_metrics
   }
+  let updated =
+    Loop(
+      ..loop,
+      metrics: next_metrics,
+      post_merge_metrics: next_post_merge,
+      updated_at_ms: now,
+    )
+    |> model.sync_primary_fields
   use saved_loop <- result.try(save_loop(state, updated))
   events.publish(
     state.deps.hub,
@@ -1504,6 +1522,7 @@ fn do_approve_solution(
             pr_url: None,
             pr_number: None,
             metric_before: building_loop.current_value,
+            metrics_before: model.metrics_snapshot(building_loop.metrics),
             test_summary: "dispatched to Monoid chat " <> chat_ref,
             status: "running",
             started_at_ms: now,
@@ -1955,7 +1974,7 @@ fn notify_monoid_reflect(
           state,
           chat_ref,
           "reflecting:" <> int.to_string(bound_loop.cycle) <> ":wait",
-          monoid.reflect_prompt(bound_loop, sha, bound_loop.post_merge_metric),
+          monoid.reflect_prompt(bound_loop, sha, bound_loop.post_merge_metrics),
           True,
         )
       #(next_state, bound_loop)
@@ -2628,12 +2647,22 @@ fn step_reflect_prompt(
     Error(e) -> #(state, Error(e))
     Ok(#(loop1, chat_ref, _)) -> {
       let sha = option.unwrap(loop1.pending_merge_sha, "merged")
-      let #(prompt_key, action) = case loop1.post_merge_metric {
-        Some(v) -> #(
-          "reflecting:" <> int.to_string(loop1.cycle) <> ":" <> int.to_string(v),
+      let all_post_present =
+        loop1.metrics != []
+        && list.all(loop1.metrics, fn(m) {
+          dict.has_key(loop1.post_merge_metrics, m.name)
+        })
+      let #(prompt_key, action) = case all_post_present {
+        True -> #(
+          "reflecting:"
+            <> int.to_string(loop1.cycle)
+            <> ":"
+            <> int.to_string(dict.size(loop1.post_merge_metrics))
+            <> ":"
+            <> int.to_string(loop1.current_value),
           "awaiting_monoid_reflection",
         )
-        None -> #(
+        False -> #(
           "reflecting:" <> int.to_string(loop1.cycle) <> ":wait",
           "awaiting_post_merge_signal",
         )
@@ -2643,7 +2672,7 @@ fn step_reflect_prompt(
           state,
           chat_ref,
           prompt_key,
-          monoid.reflect_prompt(loop1, sha, loop1.post_merge_metric),
+          monoid.reflect_prompt(loop1, sha, loop1.post_merge_metrics),
           force_prompt,
         )
       #(
@@ -2666,6 +2695,7 @@ fn do_create_reflection(
   learning: String,
   next_action: String,
   metric_after_opt: Option(Int),
+  metrics_after_in: Dict(String, Int),
 ) -> Result(#(Loop, Reflection), WorkerError) {
   use loop <- result.try(load_loop(state))
   use _ <- result.try(case loop.stage {
@@ -2675,15 +2705,27 @@ fn do_create_reflection(
         "cannot submit reflection in stage " <> model.stage_to_string(other),
       ))
   })
-  use after <- result.try(
-    case metric_after_opt |> option.or(loop.post_merge_metric) {
-      Some(v) -> Ok(v)
-      None ->
-        Error(WorkerConflict(
-          "fresh post-merge metric is required (pass metric_after or ingest a post-merge signal first)",
-        ))
-    },
-  )
+  let with_primary_after = case metric_after_opt {
+    Some(v) -> dict.insert(metrics_after_in, loop.metric_name, v)
+    None -> metrics_after_in
+  }
+  let merged_after = dict.merge(loop.post_merge_metrics, with_primary_after)
+  let defined_after = model.filter_defined_metrics(loop.metrics, merged_after)
+  let missing_metrics =
+    list.filter_map(loop.metrics, fn(m) {
+      case dict.has_key(defined_after, m.name) {
+        True -> Error(Nil)
+        False -> Ok(m.name)
+      }
+    })
+  use _ <- result.try(case missing_metrics {
+    [] -> Ok(Nil)
+    missing ->
+      Error(WorkerConflict(
+        "fresh post-merge readings required for all metrics; missing: "
+        <> string.join(missing, ", "),
+      ))
+  })
   let now = now_ms()
   use runs <- result.try(
     store.list_runs(state.deps.store, state.loop_id)
@@ -2691,13 +2733,25 @@ fn do_create_reflection(
   )
   let cycle_run =
     runs |> list.filter(fn(r) { r.cycle == loop.cycle }) |> list.last
-  let #(build_run_id, before) = case cycle_run {
-    Ok(r) -> #(r.id, r.metric_before)
-    Error(_) -> #("run_unknown", loop.baseline_value)
+  let baseline_map =
+    list.fold(loop.metrics, dict.new(), fn(acc, m) {
+      dict.insert(acc, m.name, m.baseline_value)
+    })
+  let #(build_run_id, before_primary, before_map) = case cycle_run {
+    Ok(r) -> {
+      let bmap = case dict.size(r.metrics_before) > 0 {
+        True -> r.metrics_before
+        False -> dict.insert(baseline_map, loop.metric_name, r.metric_before)
+      }
+      #(r.id, r.metric_before, bmap)
+    }
+    Error(_) -> #("run_unknown", loop.baseline_value, baseline_map)
   }
-  let verdict = model.evaluate_verdict(before, after, loop.target_value)
-  let reached =
-    model.goal_reached(loop.baseline_value, after, loop.target_value)
+  let updated_metrics = model.apply_metric_updates(loop.metrics, defined_after)
+  let after_map = model.metrics_snapshot(updated_metrics)
+  let verdict =
+    model.evaluate_multi_verdict(updated_metrics, before_map, after_map)
+  let reached = model.all_goals_converged(updated_metrics)
   let ev = case reached {
     True -> GoalConverged
     False ->
@@ -2706,7 +2760,8 @@ fn do_create_reflection(
         False -> ContinueNextCycle
       }
   }
-  let loop_with_after = Loop(..loop, current_value: after)
+  let loop_with_after =
+    Loop(..loop, metrics: updated_metrics) |> model.sync_primary_fields
   use next_loop <- result.try(
     model.transition(loop_with_after, ev, now)
     |> result.map_error(WorkerConflict),
@@ -2718,9 +2773,11 @@ fn do_create_reflection(
       build_run_id:,
       cycle: loop.cycle,
       merge_commit_sha: option.unwrap(loop.pending_merge_sha, "merged"),
-      metric_before: before,
-      metric_after: after,
-      target_value: loop.target_value,
+      metric_before: before_primary,
+      metric_after: loop_with_after.current_value,
+      target_value: loop_with_after.target_value,
+      metrics_before: before_map,
+      metrics_after: after_map,
       verdict:,
       learning:,
       next_action:,

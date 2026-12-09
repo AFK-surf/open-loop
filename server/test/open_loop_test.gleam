@@ -1,4 +1,5 @@
 import gleam/bytes_tree
+import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/http as ghttp
@@ -52,12 +53,24 @@ fn sample_loop() -> Loop {
     target_value: 450,
     baseline_value: 320,
     current_value: 320,
+    metrics: [
+      model.LoopMetric(
+        name: "checkout_conversion_bps",
+        unit: "bps",
+        baseline_value: 320,
+        target_value: 450,
+        current_value: 320,
+        direction: model.HigherIsBetter,
+        role: model.Goal,
+      ),
+    ],
     cycle: 1,
     max_cycles: 3,
     active_pr_url: None,
     active_pr_number: None,
     pending_merge_sha: None,
     post_merge_metric: None,
+    post_merge_metrics: dict.new(),
     cadence_ms: 0,
     merge_policy: AutoMerge,
     monoid: model.default_monoid_config(),
@@ -2548,6 +2561,211 @@ fn wait_for_event_prefix(
         Error(_) -> False
       }
   }
+}
+
+pub fn multi_dimensional_metrics_goals_and_guardrails_test() {
+  let #(ctx, _tmp) = start_test_ctx(None)
+
+  // Validation: reject empty metrics, duplicate names, guardrail-only (0 goals), and mixed shorthand+metrics
+  let bad_empty =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Bad Empty\",\"repo\":\"acme/api\",\"metrics\":[]}",
+      json_headers(),
+    )
+  assert bad_empty.status == 400
+
+  let bad_dup =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Bad Dup\",\"repo\":\"acme/api\",\"metrics\":[{\"name\":\"p95\",\"baseline_value\":300,\"target_value\":150},{\"name\":\"p95\",\"baseline_value\":300,\"target_value\":100}]}",
+      json_headers(),
+    )
+  assert bad_dup.status == 400
+
+  let bad_guardrail_only =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Guardrail Only\",\"repo\":\"acme/api\",\"metrics\":[{\"name\":\"err_bps\",\"baseline_value\":5,\"target_value\":10,\"direction\":\"lower\",\"role\":\"guardrail\"}]}",
+      json_headers(),
+    )
+  assert bad_guardrail_only.status == 400
+
+  let bad_mixed =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Mixed\",\"repo\":\"acme/api\",\"metric_name\":\"p95\",\"baseline_value\":300,\"target_value\":150,\"metrics\":[{\"name\":\"p95\",\"baseline_value\":300,\"target_value\":150}]}",
+      json_headers(),
+    )
+  assert bad_mixed.status == 400
+
+  let bad_guardrail_no_dir =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Guardrail Missing Dir\",\"repo\":\"acme/api\",\"metrics\":[{\"name\":\"p95\",\"baseline_value\":300,\"target_value\":150},{\"name\":\"coverage_pct\",\"baseline_value\":90,\"target_value\":80,\"role\":\"guardrail\"}]}",
+      json_headers(),
+    )
+  assert bad_guardrail_no_dir.status == 400
+
+  // Create a 3-dimensional loop: 2 goals (lower p95, higher rps) + 1 guardrail (error rate <= 10 bps)
+  let create_body =
+    "{\"name\":\"API Multi-Metric\",\"repo\":\"acme/api\",\"max_cycles\":4,\"metrics\":["
+    <> "{\"name\":\"http_p95_ms\",\"unit\":\"ms\",\"baseline_value\":400,\"target_value\":200,\"direction\":\"lower\",\"role\":\"goal\"},"
+    <> "{\"name\":\"throughput_rps\",\"unit\":\"rps\",\"baseline_value\":800,\"target_value\":1200,\"direction\":\"higher\",\"role\":\"goal\"},"
+    <> "{\"name\":\"error_rate_bps\",\"unit\":\"bps\",\"baseline_value\":5,\"target_value\":10,\"direction\":\"lower\",\"role\":\"guardrail\"}"
+    <> "]}"
+  let created =
+    http_req(ctx, ghttp.Post, "/api/v1/loops", create_body, json_headers())
+  assert created.status == 201
+  let created_txt = simulate.read_body(created)
+  let assert Ok(loop_id) =
+    json.parse(created_txt, decode.at(["loop", "id"], decode.string))
+  assert string.contains(created_txt, "\"metric_name\":\"http_p95_ms\"")
+  assert string.contains(created_txt, "\"throughput_rps\"")
+  assert string.contains(created_txt, "\"guardrail\"")
+
+  let run_cycle = fn(cycle_tag: String, post_metrics_json: String) -> #(
+    String,
+    String,
+  ) {
+    let sug =
+      http_req(
+        ctx,
+        ghttp.Post,
+        "/api/v1/loops/" <> loop_id <> "/suggestions",
+        "{\"title\":\"Opt "
+          <> cycle_tag
+          <> "\",\"rationale\":\"Profiled hotspot\",\"expected_impact\":\"Improve p95 & rps\",\"confidence_pct\":85}",
+        json_headers(),
+      )
+    assert sug.status == 201
+    let sol =
+      http_req(
+        ctx,
+        ghttp.Post,
+        "/api/v1/loops/" <> loop_id <> "/solutions",
+        "{\"title\":\"Plan "
+          <> cycle_tag
+          <> "\",\"summary\":\"Optimize pool\",\"tradeoffs\":\"None\",\"files_scope\":[\"src/pool.gleam\"],\"verification_plan\":\"bench\"}",
+        json_headers(),
+      )
+    assert sol.status == 201
+    let assert Ok(sol_id) =
+      json.parse(
+        simulate.read_body(sol),
+        decode.at(["solution", "id"], decode.string),
+      )
+    let app =
+      http_req(
+        ctx,
+        ghttp.Post,
+        "/api/v1/loops/" <> loop_id <> "/solutions/" <> sol_id <> "/approve",
+        "{}",
+        json_headers(),
+      )
+    assert app.status == 202
+    let assert Ok(run_id) =
+      json.parse(
+        simulate.read_body(app),
+        decode.at(["run", "id"], decode.string),
+      )
+    let pr =
+      http_req(
+        ctx,
+        ghttp.Post,
+        "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/pr",
+        "{\"pr_url\":\"dry-run://acme/api/pull/"
+          <> cycle_tag
+          <> "\",\"pr_number\":"
+          <> cycle_tag
+          <> ",\"test_summary\":\"ok\"}",
+        json_headers(),
+      )
+    assert pr.status == 200
+    let mg =
+      http_req(
+        ctx,
+        ghttp.Post,
+        "/api/v1/loops/" <> loop_id <> "/runs/" <> run_id <> "/merged",
+        "{}",
+        json_headers(),
+      )
+    assert mg.status == 200
+    // Partial reflection omitting guardrail/secondary dimensions must be rejected (409) so guardrails cannot be bypassed with stale pre-merge values
+    case cycle_tag == "1" {
+      True -> {
+        let partial_ref =
+          http_req(
+            ctx,
+            ghttp.Post,
+            "/api/v1/loops/" <> loop_id <> "/reflections",
+            "{\"learning\":\"Partial\",\"next_action\":\"next\",\"metric_after\":190}",
+            json_headers(),
+          )
+        assert partial_ref.status == 409
+        let partial_body = simulate.read_body(partial_ref)
+        assert string.contains(partial_body, "throughput_rps")
+        assert string.contains(partial_body, "error_rate_bps")
+      }
+      False -> Nil
+    }
+    let ref =
+      http_req(
+        ctx,
+        ghttp.Post,
+        "/api/v1/loops/" <> loop_id <> "/reflections",
+        "{\"learning\":\"Measured "
+          <> cycle_tag
+          <> "\",\"next_action\":\"next\",\"metrics_after\":"
+          <> post_metrics_json
+          <> "}",
+        json_headers(),
+      )
+    assert ref.status == 201
+    let ref_body = simulate.read_body(ref)
+    let assert Ok(stage) =
+      json.parse(ref_body, decode.at(["loop", "stage"], decode.string))
+    let assert Ok(verdict) =
+      json.parse(ref_body, decode.at(["reflection", "verdict"], decode.string))
+    #(stage, verdict)
+  }
+
+  // Cycle 1: primary goal http_p95_ms hits target (190 <= 200), but secondary goal throughput_rps is 1050 < 1200 -> NOT converged yet!
+  let #(st1, v1) =
+    run_cycle(
+      "1",
+      "{\"http_p95_ms\":190,\"throughput_rps\":1050,\"error_rate_bps\":6}",
+    )
+  assert v1 == "improved"
+  assert st1 == "observing"
+
+  // Cycle 2: BOTH goals hit target (180 <= 200, 1250 >= 1200), BUT guardrail error_rate_bps breaches (25 > 10) -> Regressed & blocks convergence!
+  let #(st2, v2) =
+    run_cycle(
+      "2",
+      "{\"http_p95_ms\":180,\"throughput_rps\":1250,\"error_rate_bps\":25}",
+    )
+  assert v2 == "regressed"
+  assert st2 == "observing"
+
+  // Cycle 3: BOTH goals meet targets AND guardrail back within bound (4 <= 10) -> Converged!
+  let #(st3, v3) =
+    run_cycle(
+      "3",
+      "{\"http_p95_ms\":185,\"throughput_rps\":1260,\"error_rate_bps\":4}",
+    )
+  assert v3 == "improved"
+  assert st3 == "converged"
 }
 
 fn free_port() -> Int {

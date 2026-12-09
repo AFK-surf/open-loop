@@ -2,6 +2,7 @@
 
 import gleam/bit_array
 import gleam/crypto
+import gleam/dict
 import gleam/io
 import gleam/json
 import gleam/option.{None}
@@ -31,12 +32,24 @@ pub fn run(version: String) -> Bool {
       target_value: 450,
       baseline_value: 320,
       current_value: 320,
+      metrics: [
+        model.LoopMetric(
+          name: "conversion_bps",
+          unit: "bps",
+          baseline_value: 320,
+          target_value: 450,
+          current_value: 320,
+          direction: model.HigherIsBetter,
+          role: model.Goal,
+        ),
+      ],
       cycle: 1,
       max_cycles: 5,
       active_pr_url: None,
       active_pr_number: None,
       pending_merge_sha: None,
       post_merge_metric: None,
+      post_merge_metrics: dict.new(),
       cadence_ms: 0,
       merge_policy: AutoMerge,
       monoid: model.default_monoid_config(),

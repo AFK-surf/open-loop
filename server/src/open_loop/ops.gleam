@@ -52,6 +52,7 @@ pub type ParamType {
   BoolType
   ObjType
   StrListType
+  MetricsListType
 }
 
 pub type Location {
@@ -315,7 +316,20 @@ pub fn all() -> List(Op) {
           False,
           "Built-in template: latency, security, accessibility, reliability, or custom",
         ),
-        Param("metric_name", Body, Str, True, "Primary metric identifier"),
+        Param(
+          "metrics",
+          Body,
+          MetricsListType,
+          False,
+          "List of 1-20 metric dimensions ({name, unit?, baseline_value, target_value, direction?: lower|higher, role?: goal|guardrail}); omit to use single-metric shorthand fields",
+        ),
+        Param(
+          "metric_name",
+          Body,
+          Str,
+          False,
+          "Primary metric identifier (single-metric shorthand when 'metrics' is omitted)",
+        ),
         Param(
           "metric_unit",
           Body,
@@ -323,13 +337,26 @@ pub fn all() -> List(Op) {
           False,
           "Optional display unit for metric values (e.g. ms, bps, %, KB, count)",
         ),
-        Param("target_value", Body, IntType, True, "Goal metric target value"),
+        Param(
+          "metric_direction",
+          Body,
+          Str,
+          False,
+          "Optional direction for single-metric shorthand: lower or higher (inferred from baseline vs target if omitted)",
+        ),
+        Param(
+          "target_value",
+          Body,
+          IntType,
+          False,
+          "Goal metric target value (single-metric shorthand when 'metrics' is omitted)",
+        ),
         Param(
           "baseline_value",
           Body,
           IntType,
-          True,
-          "Initial baseline metric value",
+          False,
+          "Initial baseline metric value (single-metric shorthand when 'metrics' is omitted)",
         ),
         Param(
           "max_cycles",
@@ -701,7 +728,14 @@ pub fn all() -> List(Op) {
           Body,
           IntType,
           False,
-          "Optional post-merge metric value (defaults to latest post-merge signal)",
+          "Optional post-merge primary metric value (defaults to latest post-merge signal)",
+        ),
+        Param(
+          "metrics_after",
+          Body,
+          ObjType,
+          False,
+          "Optional post-merge metric readings by dimension name (merged with latest post-merge signals)",
         ),
       ],
       run: run_reflection_create,
@@ -1232,17 +1266,13 @@ fn run_loop_create(
     model.validate_branch_name(base_branch_raw)
     |> result.map_error(InvalidArgument),
   )
-  use metric_name <- result.try(req_string_bounded(args, "metric_name", 120))
-  use metric_unit_opt <- result.try(opt_string(args, "metric_unit"))
-  let metric_unit = metric_unit_opt |> option.unwrap("")
-  use target_value <- result.try(req_int(args, "target_value"))
-  use baseline_value <- result.try(req_int(args, "baseline_value"))
   use template_opt <- result.try(opt_string(args, "template"))
   let template_str = template_opt |> option.unwrap("custom")
   use template <- result.try(
     model.template_from_string(template_str)
     |> result.map_error(InvalidArgument),
   )
+  use validated_metrics <- result.try(parse_create_metrics(args, template))
   use max_cycles_opt <- result.try(opt_int(args, "max_cycles"))
   let max_cycles = max_cycles_opt |> option.unwrap(10)
   use _ <- result.try(case max_cycles > 0 && max_cycles <= 1000 {
@@ -1286,17 +1316,19 @@ fn run_loop_create(
       template:,
       stage: Observing,
       paused_from: None,
-      metric_name: string.trim(metric_name),
-      metric_unit: string.slice(string.trim(metric_unit), 0, 24),
-      target_value:,
-      baseline_value:,
-      current_value: baseline_value,
+      metric_name: "",
+      metric_unit: "",
+      target_value: 0,
+      baseline_value: 0,
+      current_value: 0,
+      metrics: validated_metrics,
       cycle: 1,
       max_cycles:,
       active_pr_url: None,
       active_pr_number: None,
       pending_merge_sha: None,
       post_merge_metric: None,
+      post_merge_metrics: dict.new(),
       cadence_ms: cadence_seconds * 1000,
       merge_policy:,
       monoid: monoid_cfg,
@@ -1304,6 +1336,7 @@ fn run_loop_create(
       created_at_ms: now,
       updated_at_ms: now,
     )
+    |> model.sync_primary_fields
   use saved <- result.try(
     store.put_loop(ctx.store, loop) |> result.map_error(map_store_error),
   )
@@ -1761,12 +1794,19 @@ fn run_reflection_create(
   use learning <- result.try(req_string_bounded(args, "learning", 1000))
   use next_action <- result.try(req_string_bounded(args, "next_action", 500))
   use metric_after <- result.try(opt_int(args, "metric_after"))
+  use metrics_after <- result.try(opt_int_dict(args, "metrics_after"))
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
     |> result.map_error(map_worker_error),
   )
   use #(loop, reflection) <- result.try(
-    worker.create_reflection(w, learning, next_action, metric_after)
+    worker.create_reflection(
+      w,
+      learning,
+      next_action,
+      metric_after,
+      metrics_after,
+    )
     |> result.map_error(map_worker_error),
   )
   Ok(OpResult(
@@ -2280,6 +2320,147 @@ fn opt_string_list(
   }
 }
 
+fn parse_create_metrics(
+  args: Dict(String, Dynamic),
+  template: model.LoopTemplate,
+) -> Result(List(model.LoopMetric), Failure) {
+  let has_metrics = dict.has_key(args, "metrics")
+  let has_shorthand =
+    dict.has_key(args, "metric_name")
+    || dict.has_key(args, "metric_unit")
+    || dict.has_key(args, "metric_direction")
+    || dict.has_key(args, "baseline_value")
+    || dict.has_key(args, "target_value")
+  case has_metrics, has_shorthand {
+    True, True ->
+      Error(InvalidArgument(
+        "provide either 'metrics' array or single-metric shorthand (metric_name/baseline_value/target_value), not both",
+      ))
+    True, False -> {
+      let assert Ok(raw_dyn) = dict.get(args, "metrics")
+      let item_decoder = {
+        use name <- decode.field("name", decode.string)
+        use unit <- decode.optional_field("unit", "", decode.string)
+        use baseline_value <- decode.field("baseline_value", decode.int)
+        use target_value <- decode.field("target_value", decode.int)
+        use direction_raw <- decode.optional_field(
+          "direction",
+          "",
+          decode.string,
+        )
+        use role_raw <- decode.optional_field("role", "goal", decode.string)
+        decode.success(#(
+          name,
+          unit,
+          baseline_value,
+          target_value,
+          direction_raw,
+          role_raw,
+        ))
+      }
+      use raw_items <- result.try(
+        decode.run(raw_dyn, decode.list(item_decoder))
+        |> result.replace_error(InvalidArgument(
+          "metrics must be an array of objects with {name, baseline_value, target_value, unit?, direction?, role?}",
+        )),
+      )
+      use parsed <- result.try(
+        list.try_map(raw_items, fn(item) {
+          let #(name, unit, baseline_value, target_value, dir_raw, role_raw) =
+            item
+          use role <- result.try(
+            model.metric_role_from_string(role_raw)
+            |> result.map_error(InvalidArgument),
+          )
+          use direction <- result.try(case string.trim(dir_raw), role {
+            "", model.Guardrail ->
+              Error(InvalidArgument(
+                "guardrail metric '"
+                <> string.trim(name)
+                <> "' requires explicit direction ('lower' or 'higher')",
+              ))
+            "", model.Goal ->
+              Ok(model.infer_direction(baseline_value, target_value, template))
+            raw, _ ->
+              model.metric_direction_from_string(raw)
+              |> result.map_error(InvalidArgument)
+          })
+          Ok(model.LoopMetric(
+            name:,
+            unit:,
+            baseline_value:,
+            target_value:,
+            current_value: baseline_value,
+            direction:,
+            role:,
+          ))
+        }),
+      )
+      model.validate_metrics(parsed) |> result.map_error(InvalidArgument)
+    }
+    False, _ -> {
+      use metric_name <- result.try(req_string_bounded(args, "metric_name", 120))
+      use metric_unit_opt <- result.try(opt_string(args, "metric_unit"))
+      let metric_unit = metric_unit_opt |> option.unwrap("")
+      use target_value <- result.try(req_int(args, "target_value"))
+      use baseline_value <- result.try(req_int(args, "baseline_value"))
+      use dir_opt <- result.try(opt_string(args, "metric_direction"))
+      use direction <- result.try(case dir_opt {
+        None ->
+          Ok(model.infer_direction(baseline_value, target_value, template))
+        Some(raw) ->
+          model.metric_direction_from_string(raw)
+          |> result.map_error(InvalidArgument)
+      })
+      model.validate_metrics([
+        model.LoopMetric(
+          name: metric_name,
+          unit: metric_unit,
+          baseline_value:,
+          target_value:,
+          current_value: baseline_value,
+          direction:,
+          role: model.Goal,
+        ),
+      ])
+      |> result.map_error(InvalidArgument)
+    }
+  }
+}
+
+fn metric_item_schema() -> Json {
+  json.object([
+    #("type", json.string("object")),
+    #(
+      "properties",
+      json.object([
+        #("name", json.object([#("type", json.string("string"))])),
+        #("unit", json.object([#("type", json.string("string"))])),
+        #("baseline_value", json.object([#("type", json.string("integer"))])),
+        #("target_value", json.object([#("type", json.string("integer"))])),
+        #(
+          "direction",
+          json.object([
+            #("type", json.string("string")),
+            #("enum", json.array(["lower", "higher"], json.string)),
+          ]),
+        ),
+        #(
+          "role",
+          json.object([
+            #("type", json.string("string")),
+            #("enum", json.array(["goal", "guardrail"], json.string)),
+          ]),
+        ),
+      ]),
+    ),
+    #(
+      "required",
+      json.array(["name", "baseline_value", "target_value"], json.string),
+    ),
+  ])
+}
+
 fn param_type_schema(t: ParamType) -> Json {
   case t {
     Str -> json.object([#("type", json.string("string"))])
@@ -2298,6 +2479,11 @@ fn param_type_schema(t: ParamType) -> Json {
         #("type", json.string("array")),
         #("items", json.object([#("type", json.string("string"))])),
       ])
+    MetricsListType ->
+      json.object([
+        #("type", json.string("array")),
+        #("items", metric_item_schema()),
+      ])
   }
 }
 
@@ -2313,6 +2499,7 @@ fn params_object_schema(params: List(Param)) -> Json {
             BoolType -> "boolean"
             ObjType -> "object"
             StrListType -> "array"
+            MetricsListType -> "array"
           }),
         ),
         #("description", json.string(p.description)),
@@ -2329,6 +2516,7 @@ fn params_object_schema(params: List(Param)) -> Json {
           list.append(base, [
             #("items", json.object([#("type", json.string("string"))])),
           ])
+        MetricsListType -> list.append(base, [#("items", metric_item_schema())])
         _ -> base
       }
       #(p.name, json.object(fields))

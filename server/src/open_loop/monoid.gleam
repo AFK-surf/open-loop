@@ -5,6 +5,7 @@
 //// writing code, running tests, opening PRs, and reflecting post-merge — runs inside
 //// the loop's persistent Monoid Agent Chat and reports back via Open Loop's MCP tools.
 
+import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/http
@@ -274,10 +275,7 @@ pub fn build_chat_archive_rpc(chat_ref: String) -> String {
 
 /// Prompt instructing the loop's Monoid Chat Agent to measure metrics and submit a suggestion.
 pub fn observe_prompt(loop: Loop) -> String {
-  let unit = case string.trim(loop.metric_unit) {
-    "" -> ""
-    u -> " " <> u
-  }
+  let dims_block = format_metrics_block(loop)
   "Open Loop stage: OBSERVE (loop_id="
   <> loop.id
   <> ", cycle="
@@ -290,15 +288,9 @@ pub fn observe_prompt(loop: Loop) -> String {
   <> loop.repo
   <> " (base_branch="
   <> loop.base_branch
-  <> ")\nGoal: move '"
-  <> loop.metric_name
-  <> "' from "
-  <> int.to_string(loop.current_value)
-  <> unit
-  <> " toward target "
-  <> int.to_string(loop.target_value)
-  <> unit
-  <> ".\n\n1. Measure current product metric(s) directly and report via Open Loop MCP tool `signal_ingest`.\n2. Analyze root causes (plus any prior Loop Memory via `reflection_list`) and submit a concrete proposal via `suggestion_create`."
+  <> ")\nMetrics:\n"
+  <> dims_block
+  <> "\n\n1. Measure every metric dimension above directly and report via Open Loop MCP tool `signal_ingest` (pass `metrics: { \"<name>\": <int>, ... }`).\n2. Analyze root causes (plus any prior Loop Memory via `reflection_list`) and submit a concrete proposal via `suggestion_create`."
 }
 
 /// Prompt instructing the loop's Monoid Chat Agent to design a solution plan for a suggestion.
@@ -355,14 +347,18 @@ pub fn build_prompt(loop: Loop, sol: Solution, run: BuildRun) -> String {
 pub fn reflect_prompt(
   loop: Loop,
   merge_sha: String,
-  post_metric: Option(Int),
+  post_metrics: Dict(String, Int),
 ) -> String {
-  let observed = case post_metric {
-    Some(v) -> "\nLatest post-merge metric observed: " <> int.to_string(v)
-    None ->
-      "\nRe-measure '"
-      <> loop.metric_name
-      <> "' on the merged code and report via `signal_ingest`."
+  let observed = case dict.size(post_metrics) {
+    0 ->
+      "\nRe-measure all metric dimensions on the merged code and report via `signal_ingest` (with `metrics: { ... }`)."
+    _ -> {
+      let pairs =
+        dict.to_list(post_metrics)
+        |> list.map(fn(kv) { kv.0 <> "=" <> int.to_string(kv.1) })
+        |> string.join(", ")
+      "\nLatest post-merge metrics observed: " <> pairs
+    }
   }
   "Open Loop stage: REFLECT (loop_id="
   <> loop.id
@@ -370,11 +366,45 @@ pub fn reflect_prompt(
   <> int.to_string(loop.cycle)
   <> ", merge_sha="
   <> merge_sha
-  <> ")"
+  <> ")\nMetrics:\n"
+  <> format_metrics_block(loop)
   <> observed
-  <> "\nEvaluate the post-merge delta against target "
-  <> int.to_string(loop.target_value)
-  <> " and record your learning + next_action via Open Loop MCP tool `reflection_create`."
+  <> "\nEvaluate the post-merge delta across all goals and guardrails, then record your learning, next_action, and `metrics_after` via Open Loop MCP tool `reflection_create`."
+}
+
+fn format_metrics_block(loop: Loop) -> String {
+  let ms = case loop.metrics {
+    [] -> [model.primary_metric(loop)]
+    xs -> xs
+  }
+  ms
+  |> list.map(fn(m) {
+    let unit = case string.trim(m.unit) {
+      "" -> ""
+      u -> " " <> u
+    }
+    let op = case m.direction {
+      model.LowerIsBetter -> "<="
+      model.HigherIsBetter -> ">="
+    }
+    "- ["
+    <> model.metric_role_to_string(m.role)
+    <> "] "
+    <> m.name
+    <> ": "
+    <> int.to_string(m.current_value)
+    <> unit
+    <> " (target "
+    <> op
+    <> " "
+    <> int.to_string(m.target_value)
+    <> unit
+    <> ", baseline "
+    <> int.to_string(m.baseline_value)
+    <> unit
+    <> ")"
+  })
+  |> string.join("\n")
 }
 
 fn append_opt_string(
