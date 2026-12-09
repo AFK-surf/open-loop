@@ -535,6 +535,24 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App, show_rail : Bool) -
             }}
           />
           <DsIconButton in={bar} app={app} label="Refresh" icon={.Refresh} size={28.0} icon_size={14.0} on_press=>{app.refresh()} />
+          let _ = bar.box(fn(chat_slot : view::View) -> Unit {
+            chat_slot.pick(
+              fn() { app.selected_monoid_chat_url() is Some(_) },
+              fn(cv : view::View, has_chat : Bool) -> Unit {
+                if has_chat {
+                  <DsButton
+                    in={cv}
+                    app={app}
+                    label=>{"Monoid Chat ↗"}
+                    size={.Xs}
+                    tone={.Secondary}
+                    on_press=>{app.open_monoid_chat_selected()}
+                  />
+                }
+              },
+              at_once=true,
+            )
+          })
           <DsButton
             in={bar}
             app={app}
@@ -829,7 +847,11 @@ fn build_inspector_rail(
             DsPropRow(pr, app, "Baseline", loop_core::format_metric(item.baseline_value, item.metric_unit))
           }
           DsPropRow(pr, app, "Cadence", loop_core::cadence_label(item.cadence_ms))
-          DsPropRow(pr, app, "Monoid chat", chat_lbl)
+          match loop_core::resolved_monoid_chat_url(item) {
+            Some(chat_url) =>
+            DsPropLinkRow(pr, app, "Monoid chat", "Open in Monoid ↗", fn() { app.open_external_url(chat_url) })
+            None => DsPropRow(pr, app, "Monoid chat", chat_lbl)
+          }
           DsPropRow(pr, app, "Cycle", "\{item.cycle} / \{item.max_cycles}")
           DsPropRow(pr, app, "Merge policy", policy_lbl)
         }}
@@ -1079,6 +1101,25 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
           <ui::Spacer />
           <Words text=>{loop_core::stage_label(item.stage)} size={tm_sm} weight={500} ink=>{pal(app).text_secondary} />
         </ui::Row>
+        match loop_core::resolved_monoid_chat_url(item) {
+          Some(chat_url) =>
+          <ui::Row
+            pad_y={s4}
+            align={.Middle}
+            rigid
+            children={fn(cr : view::View) -> Unit {
+              let _ = DsExternalLink(
+                cr,
+                app,
+                "Open Monoid Chat ↗",
+                size=tm_sm,
+                mobile=true,
+                on_press=fn() { app.open_external_url(chat_url) },
+              )
+            }}
+          />
+          None => ()
+        }
       </ui::Col>
 
       // 2. Compact Grouped Telemetry Card with Linear Smooth Polyline + Multi-Metric Switcher
@@ -1202,7 +1243,18 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
             HLine(card, app)
             DsPropRow(card, app, "Cadence", loop_core::cadence_label(item.cadence_ms), mobile=true)
             HLine(card, app)
-            DsPropRow(card, app, "Monoid chat", chat_lbl, mobile=true)
+            match loop_core::resolved_monoid_chat_url(item) {
+              Some(chat_url) =>
+              DsPropLinkRow(
+                card,
+                app,
+                "Monoid chat",
+                "Open in Monoid ↗",
+                fn() { app.open_external_url(chat_url) },
+                mobile=true,
+              )
+              None => DsPropRow(card, app, "Monoid chat", chat_lbl, mobile=true)
+            }
             HLine(card, app)
             DsPropRow(card, app, "Cycle", "\{item.cycle} / \{item.max_cycles}", mobile=true)
             HLine(card, app)

@@ -54,6 +54,7 @@ pub fn run(version: String) -> Bool {
       merge_policy: AutoMerge,
       monoid: model.default_monoid_config(),
       monoid_chat: None,
+      monoid_chat_url: None,
       created_at_ms: 1000,
       updated_at_ms: 1000,
     )
@@ -74,7 +75,7 @@ pub fn run(version: String) -> Bool {
     string.contains(create_rpc, "\"chat_create\"")
     && string.contains(create_rpc, "\"open-loop-smoke_1\"")
     && monoid.local_client().ensure_chat(base, "hi")
-    == Ok("monoid://local/smoke_1")
+    == Ok(#("monoid://local/smoke_1", None))
 
   let openapi = json.to_string(ops.openapi_json(version))
   let ops_ok =

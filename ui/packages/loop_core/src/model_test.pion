@@ -21,7 +21,25 @@ test "decode_loops_response parses server JSON and rejects unknown stage" {
       debug_assert(items[0].merge_policy == "auto", "expected auto merge policy")
       debug_assert(items[0].metric_unit == "bps", "expected bps unit")
       debug_assert(items[0].cadence_ms == 60000L, "expected cadence_ms 60000")
+      debug_assert(
+        resolved_monoid_chat_url(items[0]) == Some("https://monoid.example.com/c/1"),
+        "HTTP monoid_chat falls back cleanly when monoid_chat_url is absent",
+      )
     }
+    Err(e) => debug_assert(false, e)
+  }
+  let with_url = "{\"loops\":[{\"id\":\"loop_u\",\"stage\":\"observing\",\"monoid_chat\":\"monoid://connector/ws_1/mac/open-loop-loop_u\",\"monoid_chat_url\":\"https://app.still.fail/o/ws_sf/st_sf/comma%3ATASK%3A1.1\"}]}"
+  match decode_loops_response(with_url) {
+    Ok(items) =>
+    debug_assert(
+      resolved_monoid_chat_url(items[0]) == Some("https://app.still.fail/o/ws_sf/st_sf/comma%3ATASK%3A1.1"),
+      "explicit monoid_chat_url resolves connector chat link",
+    )
+    Err(e) => debug_assert(false, e)
+  }
+  let local_only = "{\"loops\":[{\"id\":\"loop_l\",\"stage\":\"observing\",\"monoid_chat\":\"monoid://local/loop_l\",\"monoid_chat_url\":\"javascript:alert(1)\"}]}"
+  match decode_loops_response(local_only) {
+    Ok(items) => debug_assert(resolved_monoid_chat_url(items[0]) is None, "non-HTTP monoid chat URLs are rejected")
     Err(e) => debug_assert(false, e)
   }
   let exhausted = "{\"loops\":[{\"id\":\"loop_e\",\"stage\":\"exhausted\",\"merge_policy\":\"auto\"}]}"

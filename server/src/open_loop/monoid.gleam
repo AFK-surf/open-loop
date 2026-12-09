@@ -24,7 +24,8 @@ import open_loop/model.{type BuildRun, type Loop, type Solution, type Suggestion
 pub type MonoidClient {
   MonoidClient(
     name: String,
-    ensure_chat: fn(Loop, String) -> Result(String, String),
+    ensure_chat: fn(Loop, String) -> Result(#(String, Option(String)), String),
+    resolve_chat_url: fn(Loop) -> Result(Option(String), String),
     send_turn: fn(String, String) -> Result(Nil, String),
     archive_chat: fn(String) -> Result(Nil, String),
   )
@@ -35,7 +36,8 @@ pub type MonoidClient {
 pub fn local_client() -> MonoidClient {
   MonoidClient(
     name: "local",
-    ensure_chat: fn(loop, _prompt) { Ok("monoid://local/" <> loop.id) },
+    ensure_chat: fn(loop, _prompt) { Ok(#("monoid://local/" <> loop.id, None)) },
+    resolve_chat_url: fn(_loop) { Ok(None) },
     send_turn: fn(_chat_ref, _prompt) { Ok(Nil) },
     archive_chat: fn(_chat_ref) { Ok(Nil) },
   )
@@ -197,8 +199,10 @@ pub fn mcp_client(mcp_url: String, token: Option(String)) -> MonoidClient {
         "chat_create",
         args,
       ))
-      parse_chat_ref(resp_body)
+      use chat_ref <- result.try(parse_chat_ref(resp_body))
+      Ok(#(chat_ref, model.sanitize_http_url(Some(chat_ref))))
     },
+    resolve_chat_url: fn(loop) { Ok(model.sanitize_http_url(loop.monoid_chat)) },
     send_turn: fn(chat_ref, prompt) {
       let args = [
         #("to", json.string(chat_ref)),

@@ -1333,6 +1333,7 @@ fn run_loop_create(
       merge_policy:,
       monoid: monoid_cfg,
       monoid_chat: None,
+      monoid_chat_url: None,
       created_at_ms: now,
       updated_at_ms: now,
     )
