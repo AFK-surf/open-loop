@@ -372,18 +372,24 @@ pub fn pr_feedback_prompt(
     Some(url) -> "PR #" <> int.to_string(pr_number) <> " (" <> url <> ")"
     None -> "PR #" <> int.to_string(pr_number)
   }
-  let action_hint = case issue_kind {
-    "merge_conflict" ->
+  let action_hint = case issue_kind, loop.merge_method {
+    "merge_conflict", model.Rebase ->
+      "Fetch origin and rebase `"
+      <> run.branch
+      <> "` onto the latest `origin/"
+      <> loop.base_branch
+      <> "` without creating a merge commit. Resolve all conflicts, re-run verification tests, push the updated branch with `git push --force-with-lease`, and call `run_report_pr` with the new verified `head_sha`."
+    "merge_conflict", _ ->
       "Rebase or merge `"
       <> loop.base_branch
       <> "` into `"
       <> run.branch
       <> "`, resolve all merge conflicts, re-run verification tests, push the updated branch, and call `run_report_pr` with the new verified `head_sha`."
-    "head_moved" ->
+    "head_moved", _ ->
       "Inspect the latest commits on `"
       <> run.branch
       <> "`, ensure verification passes on the new head commit, and re-confirm via `run_report_pr` with the updated `head_sha`."
-    _ ->
+    _, _ ->
       "Inspect the failing checks on `"
       <> run.branch
       <> "`, fix the root cause, push the fix, and call `run_report_pr` with the new verified `head_sha`."

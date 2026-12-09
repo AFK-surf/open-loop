@@ -11,6 +11,7 @@ import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
 import gleam/string
 import gleeunit
@@ -1120,7 +1121,7 @@ pub fn github_pr_binding_checks_and_reentrant_approval_test() {
         |> response.set_header("content-type", "application/json")
         |> response.set_body(
           mist.Bytes(bytes_tree.from_string(
-            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
+            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"mergeable\":true,\"head\":{\"sha\":\""
             <> verified_sha
             <> "\",\"ref\":\"wrong-branch\",\"repo\":{\"full_name\":\"acme/storefront\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/storefront\"}}}",
           )),
@@ -4042,7 +4043,7 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
         |> response.set_header("content-type", "application/json")
         |> response.set_body(
           mist.Bytes(bytes_tree.from_string(
-            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
+            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"mergeable\":true,\"head\":{\"sha\":\""
             <> verified_sha
             <> "\",\"ref\":\"any\",\"repo\":{\"full_name\":\"attacker/app\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/app\"}}}",
           )),
@@ -4053,7 +4054,7 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
         |> response.set_header("content-type", "application/json")
         |> response.set_body(
           mist.Bytes(bytes_tree.from_string(
-            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
+            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"mergeable\":true,\"head\":{\"sha\":\""
             <> verified_sha
             <> "\",\"ref\":\"same\",\"repo\":{\"full_name\":\"acme/app\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/app\"}}}",
           )),
@@ -4507,6 +4508,265 @@ pub fn storage_migration_quarantine_readyz_and_persistent_wait_test() {
   assert sug_resp.status == 201
   let assert Ok(after_loop) = store.get_loop(ctx.store, loop_id)
   assert after_loop.wait == None
+}
+
+pub fn pr_merge_conflict_notifies_monoid_chat_and_retries_test() {
+  let initial_sha = string.repeat("1", 40)
+  let updated_sha = string.repeat("2", 40)
+  let pr_url = "https://github.com/acme/storefront/pull/44"
+  let branch = "open-loop/checkout-c1"
+  let chat_ref = "https://monoid.example.com/c/pr-conflict"
+  let pr_response = fn(sha, mergeable, state) {
+    "{\"state\":\"open\",\"head\":{\"sha\":\""
+    <> sha
+    <> "\",\"ref\":\""
+    <> branch
+    <> "\",\"repo\":{\"full_name\":\"acme/storefront\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/storefront\"}},\"mergeable\":"
+    <> mergeable
+    <> ",\"mergeable_state\":\""
+    <> state
+    <> "\"}"
+  }
+  let dirty = pr_response(initial_sha, "false", "dirty")
+  let unexpected_merge = #(500, "Unexpected merge request")
+  let assert Ok(actor.Started(data: github_state, ..)) =
+    actor.new(#(dirty, unexpected_merge))
+    |> actor.on_message(fn(current, message) {
+      let #(update, reply) = message
+      let next = option.unwrap(update, current)
+      process.send(reply, next)
+      actor.continue(next)
+    })
+    |> actor.start
+  let set_github = fn(pr, merge) {
+    let _ =
+      process.call(github_state, 1000, fn(reply) {
+        #(Some(#(pr, merge)), reply)
+      })
+    Nil
+  }
+  let merges = process.new_subject()
+  let github_handler = fn(req: request.Request(mist.Connection)) {
+    let #(status, body) = case req.method, request.path_segments(req) {
+      ghttp.Get, ["repos", "acme", "storefront", "pulls", "44"] -> {
+        let #(body, _) =
+          process.call(github_state, 1000, fn(reply) { #(None, reply) })
+        #(200, body)
+      }
+      ghttp.Get, ["repos", "acme", "storefront", "commits", _, "check-runs"] -> #(
+        200,
+        "{\"total_count\":1,\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}",
+      )
+      ghttp.Get, ["repos", "acme", "storefront", "commits", _, "status"] -> #(
+        200,
+        "{\"state\":\"success\",\"total_count\":1}",
+      )
+      ghttp.Put, ["repos", "acme", "storefront", "pulls", "44", "merge"] -> {
+        let assert Ok(req) = mist.read_body(req, 65_536)
+        let assert Ok(body) = bit_array_to_string(req.body)
+        process.send(merges, body)
+        let #(_, #(status, message)) =
+          process.call(github_state, 1000, fn(reply) { #(None, reply) })
+        #(
+          status,
+          json.object([#("message", json.string(message))]) |> json.to_string,
+        )
+      }
+      _, _ -> #(404, "{}")
+    }
+    response.new(status)
+    |> response.set_header("content-type", "application/json")
+    |> response.set_body(mist.Bytes(bytes_tree.from_string(body)))
+  }
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(github_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let github =
+    vcs.github_provider(
+      "test-token",
+      "http://127.0.0.1:" <> int.to_string(port),
+    )
+
+  let attempts = process.new_subject()
+  let monoid_client =
+    monoid.MonoidClient(..monoid.local_client(), send_turn: fn(ref, prompt) {
+      process.call(attempts, 2000, fn(reply) {
+        #(ref, prompt, process.self(), reply)
+      })
+    })
+  let receive_feedback = fn(detail, outcome) {
+    let assert Ok(#(ref, prompt, pid, reply)) = process.receive(attempts, 1000)
+    assert ref == chat_ref
+    assert string.contains(prompt, "PR FEEDBACK")
+    assert string.contains(prompt, "Issue (merge_conflict)")
+    assert string.contains(prompt, detail)
+    assert string.contains(
+      prompt,
+      "rebase `"
+        <> branch
+        <> "` onto the latest `origin/main` without creating a merge commit",
+    )
+    assert string.contains(prompt, "`git push --force-with-lease`")
+    assert string.contains(
+      prompt,
+      "`run_report_pr` with the new verified `head_sha`",
+    )
+    let selector =
+      process.new_selector()
+      |> process.select_specific_monitor(process.monitor(pid), fn(down) { down })
+    process.send(reply, outcome)
+    // The sender posts PromptFinished to the worker before exiting.
+    let assert Ok(_) = process.selector_receive(selector, 1000)
+    Nil
+  }
+
+  let #(ctx, _) = start_test_ctx_custom(None, monoid_client, github)
+  let loop =
+    Loop(
+      ..sample_loop(),
+      stage: Building,
+      merge_policy: ManualReview,
+      merge_method: model.Rebase,
+      cadence_ms: 0,
+      monoid_chat: Some(chat_ref),
+      monoid_chat_url: Some(chat_ref),
+    )
+  let run_id = "run_pr_conflict"
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+  let assert Ok(_) =
+    store.put_run(
+      ctx.store,
+      model.BuildRun(
+        id: run_id,
+        loop_id: loop.id,
+        solution_id: "sol_pr_conflict",
+        cycle: loop.cycle,
+        branch:,
+        status: "running",
+        monoid_chat: loop.monoid_chat,
+        head_sha: None,
+        pr_url: None,
+        pr_number: None,
+        merge_commit_sha: None,
+        test_summary: "",
+        metric_before: loop.current_value,
+        metrics_before: dict.new(),
+        log_excerpt: "",
+        started_at_ms: auth.now_ms(),
+        finished_at_ms: None,
+      ),
+    )
+  let path = "/api/v1/loops/" <> loop.id
+  let post = fn(suffix, body) {
+    http_req(ctx, ghttp.Post, path <> suffix, body, json_headers())
+  }
+  let report = fn(sha) {
+    post(
+      "/runs/" <> run_id <> "/pr",
+      "{\"pr_url\":\""
+        <> pr_url
+        <> "\",\"pr_number\":44,\"head_sha\":\""
+        <> sha
+        <> "\",\"test_summary\":\"verified\"}",
+    )
+  }
+  let check_wait = fn(code) {
+    let assert Ok(saved) = store.get_loop(ctx.store, loop.id)
+    let assert Some(wait) = saved.wait
+    assert wait.code == code
+  }
+  let offline = process.new_subject()
+  events.subscribe(ctx.hub, process.self(), fn(delivery) {
+    let event = delivery.event
+    case event.loop_id == loop.id && event.kind == "loop.updated" {
+      True ->
+        case
+          json.parse(
+            json.to_string(event.payload),
+            decode.at(["wait", "code"], decode.string),
+          )
+        {
+          Ok("station_offline") -> process.send(offline, Nil)
+          _ -> Nil
+        }
+      False -> Nil
+    }
+  })
+
+  assert report(initial_sha).status == 200
+  assert post("/advance", "").status == 409
+  check_wait("pr_merge_conflict")
+  receive_feedback(
+    "has a merge conflict against 'main'",
+    Error("No Monoid Station connected"),
+  )
+  let assert Ok(Nil) = process.receive(offline, 1000)
+  assert process.receive(merges, 0) == Error(Nil)
+
+  // Enabling auto-merge schedules a real Tick immediately. It retries the same
+  // conflict feedback, while the dirty PR still never reaches the merge endpoint.
+  let switched =
+    http_req(
+      ctx,
+      ghttp.Patch,
+      path,
+      "{\"merge_policy\":\"auto\"}",
+      json_headers(),
+    )
+  assert switched.status == 200
+  receive_feedback("has a merge conflict against 'main'", Ok(Nil))
+  check_wait("pr_merge_conflict")
+  assert process.receive(merges, 0) == Error(Nil)
+
+  // Two more distinct conflicts exhaust the successful-feedback budget for this SHA.
+  list.each(
+    [
+      #(405, "Pull Request is not mergeable"),
+      #(422, "This branch cannot be rebased due to conflicts"),
+    ],
+    fn(merge_result) {
+      set_github(pr_response(initial_sha, "true", "behind"), merge_result)
+      let poll = post("/advance", "")
+      assert poll.status == 409
+      assert string.contains(simulate.read_body(poll), merge_result.1)
+      check_wait("pr_merge_conflict")
+      let assert Ok(payload) = process.receive(merges, 1000)
+      assert json.parse(payload, decode.at(["sha"], decode.string))
+        == Ok(initial_sha)
+      receive_feedback(merge_result.1, Ok(Nil))
+    },
+  )
+  assert post("/advance", "").status == 409
+  let assert Ok(_) = process.receive(merges, 1000)
+  assert process.receive(attempts, 50) == Error(Nil)
+
+  set_github(pr_response(updated_sha, "null", "unknown"), unexpected_merge)
+  assert report(updated_sha).status == 200
+  let pending = post("/advance", "")
+  assert pending.status == 200
+  check_wait("awaiting_pr_checks")
+  assert process.receive(merges, 0) == Error(Nil)
+
+  // A 409 reporting ref movement requests another GET rather than prompting
+  // from a stale snapshot. When the base has moved, that GET can report a conflict.
+  list.each(
+    ["Head branch was modified", "Base branch was modified"],
+    fn(message) {
+      set_github(pr_response(updated_sha, "true", "behind"), #(409, message))
+      assert post("/advance", "").status == 200
+      check_wait("awaiting_pr_checks")
+      let assert Ok(_) = process.receive(merges, 1000)
+    },
+  )
+
+  set_github(pr_response(updated_sha, "false", "dirty"), unexpected_merge)
+  assert post("/advance", "").status == 409
+  check_wait("pr_merge_conflict")
+  receive_feedback("has a merge conflict against 'main'", Ok(Nil))
+  assert process.receive(merges, 0) == Error(Nil)
 }
 
 pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
