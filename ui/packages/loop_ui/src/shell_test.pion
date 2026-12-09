@@ -119,8 +119,17 @@ test "loop switching clears stale detail immediately, tabs render cleanly, and c
   )
   app.open_monoid()
   t.frames(12)
-  debug_assert(has_text(t, "Monoid Station Connector"), "expected Monoid sheet rendered")
-  lg::assert_apple_ui(t, label="open_loop_monoid_sheet")
+  debug_assert(has_text(t, "Workspace & Stations"), "expected Workspace & Stations sheet rendered")
+  debug_assert(has_text(t, "Station Connect Token"), "expected per-workspace connector token CTA")
+  lg::assert_apple_ui(t, label="open_loop_workspace_stations_sheet")
+  app.workspace_tab.set(0)
+  t.frames(10)
+  debug_assert(has_text(t, "Create Workspace"), "expected Workspaces tab rendered")
+  lg::assert_apple_ui(t, label="open_loop_workspace_general_sheet")
+  app.workspace_tab.set(1)
+  t.frames(10)
+  debug_assert(has_text(t, "Create Invite Link"), "expected Members & Invites tab rendered")
+  lg::assert_apple_ui(t, label="open_loop_workspace_members_sheet")
   app.close_monoid()
   t.dispose()
 }
@@ -135,8 +144,11 @@ test "synchronous boot drain populates loops and detail before Frame 1 build_app
           auth_required: false,
           authenticated: true,
           user: "",
+          user_id: "local",
           has_github: false,
           has_token: false,
+          workspaces: [{ id: "ws_local", name: "Local", member_count: 1L }],
+          active_workspace: "ws_local",
         }),
       )
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
@@ -167,8 +179,11 @@ test "sign-in gate renders cleanly on desktop and mobile in light and dark modes
         auth_required: true,
         authenticated: false,
         user: "",
+        user_id: "",
         has_github: true,
         has_token: true,
+        workspaces: [],
+        active_workspace: "",
       }),
     )
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=size.0, h=size.1, theme=lg::ui_theme)
@@ -190,8 +205,11 @@ test "sign-in gate renders cleanly on desktop and mobile in light and dark modes
       auth_required: true,
       authenticated: true,
       user: "alice",
+      user_id: "gh:1001",
       has_github: true,
       has_token: true,
+      workspaces: [{ id: "ws_1", name: "Alice", member_count: 1L }],
+      active_workspace: "ws_1",
     }),
   )
   app.on_event(ApiEvent::AuthExpired)

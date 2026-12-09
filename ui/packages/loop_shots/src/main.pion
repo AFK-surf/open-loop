@@ -49,8 +49,11 @@ fn render_signin(path : String, dark : Bool) -> Unit {
       auth_required: true,
       authenticated: false,
       user: "",
+      user_id: "",
       has_github: true,
       has_token: true,
+      workspaces: [],
+      active_workspace: "",
     }),
   )
   let _ = film::picture(

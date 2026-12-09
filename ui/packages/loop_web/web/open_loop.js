@@ -1,11 +1,11 @@
-// Open Loop browser bridge: handles /api/v1/* fetch (with HttpOnly session cookie),
-// parallel boot prefetch for /api/v1/auth/status -> /api/v1/loops (+ first loop detail) with synchronous
-// Frame-1 handoff when already settled, initial theme sync matching web/index.html,
-// OAuth redirect/error handling, and authenticated /api/v1/events SSE streaming.
+// Open Loop browser bridge: handles /api/v1/* fetch (with HttpOnly session cookie
+// and active X-Open-Loop-Workspace scoping), parallel boot prefetch, invite URL
+// handoff (`/?invite=ol_inv_...`), clipboard copy, and workspace-scoped SSE.
 (() => {
   const H = window.__mbhost;
   if (!H) return;
   const LEGACY_TOKEN_KEY = 'open_loop_token';
+  const WS_STORAGE_KEY = 'open_loop_workspace';
   try {
     if (window.sessionStorage) window.sessionStorage.removeItem(LEGACY_TOKEN_KEY);
   } catch (_) {}
@@ -15,6 +15,65 @@
   let bootPrefetchUsed = false;
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const push = (msg) => { answers.push(msg); ready(); };
+
+  const loadStoredWorkspace = () => {
+    try {
+      return (window.localStorage && window.localStorage.getItem(WS_STORAGE_KEY)) || '';
+    } catch (_) {
+      return '';
+    }
+  };
+  const saveStoredWorkspace = (wsId) => {
+    try {
+      if (!window.localStorage) return;
+      if (wsId) window.localStorage.setItem(WS_STORAGE_KEY, wsId);
+      else window.localStorage.removeItem(WS_STORAGE_KEY);
+    } catch (_) {}
+  };
+
+  let activeWorkspace = loadStoredWorkspace();
+  let pendingInvite = '';
+  let initialAuthError = '';
+
+  const readBootQueryParams = () => {
+    try {
+      const params = new URLSearchParams(location.search || '');
+      let dirty = false;
+      const wsParam = (params.get('workspace') || '').trim();
+      if (wsParam) {
+        activeWorkspace = wsParam;
+        saveStoredWorkspace(wsParam);
+        params.delete('workspace');
+        dirty = true;
+      }
+      const invParam = (params.get('invite') || '').trim();
+      if (invParam) {
+        pendingInvite = invParam;
+        params.delete('invite');
+        dirty = true;
+      }
+      const invErr = (params.get('invite_error') || '').trim();
+      if (invErr) {
+        initialAuthError = 'This workspace invite link is invalid, expired, or already used.';
+        params.delete('invite_error');
+        dirty = true;
+      }
+      const code = (params.get('auth_error') || '').trim();
+      if (code) {
+        params.delete('auth_error');
+        dirty = true;
+        if (code === 'not_allowed') initialAuthError = 'Your GitHub account is not authorized for this instance.';
+        else if (code === 'invite_invalid') initialAuthError = 'This workspace invite link is invalid, expired, or already used.';
+        else if (code === 'invalid_state') initialAuthError = 'Sign-in session expired. Please try again.';
+        else initialAuthError = 'GitHub sign-in failed. Please try again.';
+      }
+      if (dirty && history && history.replaceState) {
+        const next = location.pathname + (params.toString() ? `?${params.toString()}` : '') + location.hash;
+        history.replaceState(null, '', next);
+      }
+    } catch (_) {}
+  };
+  readBootQueryParams();
 
   const initialDark = () => {
     try {
@@ -27,26 +86,10 @@
     }
   };
 
-  const readAuthError = () => {
-    try {
-      const params = new URLSearchParams(location.search || '');
-      const code = params.get('auth_error');
-      if (!code) return '';
-      params.delete('auth_error');
-      const next = location.pathname + (params.toString() ? `?${params.toString()}` : '') + location.hash;
-      if (history && history.replaceState) history.replaceState(null, '', next);
-      if (code === 'not_allowed') return 'Your GitHub account is not authorized for this instance.';
-      if (code === 'invalid_state') return 'Sign-in session expired. Please try again.';
-      return 'GitHub sign-in failed. Please try again.';
-    } catch (_) {
-      return '';
-    }
-  };
-  const initialAuthError = readAuthError();
-
   const authHeaders = (hasBody) => {
     const headers = {};
     if (hasBody) headers['content-type'] = 'application/json';
+    if (activeWorkspace) headers['x-open-loop-workspace'] = activeWorkspace;
     return headers;
   };
 
@@ -73,9 +116,6 @@
     return entry;
   };
 
-  // Prefetch /api/v1/auth/status immediately in parallel with WASM compilation;
-  // only prefetch /api/v1/loops (+ first loop detail) when already authenticated
-  // so unauthenticated visitors see the clean Sign-In Gate with zero 401 noise.
   const startBootPrefetch = () => {
     if (typeof fetch !== 'function' || location.protocol === 'file:') return;
     const authEntry = trackPrefetch('/api/v1/auth/status');
@@ -84,9 +124,14 @@
       try {
         const st = JSON.parse(authRes.body);
         if (st && st.auth_required && !st.authenticated) return;
+        if (st && typeof st.active_workspace === 'string' && st.active_workspace) {
+          activeWorkspace = st.active_workspace;
+          saveStoredWorkspace(activeWorkspace);
+        }
       } catch (_) {
         return;
       }
+      if (pendingInvite) return;
       const loopsEntry = trackPrefetch('/api/v1/loops');
       loopsEntry.promise.then((res) => {
         if (res.status !== 200) return;
@@ -116,6 +161,32 @@
     }
   };
 
+  const copyFallback = (text) => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (_) {}
+  };
+
+  const copyText = (raw) => {
+    const text = String(raw || '');
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => copyFallback(text));
+        return;
+      }
+    } catch (_) {}
+    copyFallback(text);
+  };
+
   const request = ({ id, method, path, body }) => {
     const verb = (method || 'GET').toUpperCase();
     if (verb !== 'GET') {
@@ -140,8 +211,10 @@
   let sseTimer = null;
   let sseGen = 0;
   let hasConnectedOnce = false;
+  let sseRunning = false;
 
   const stopSse = () => {
+    sseRunning = false;
     sseGen += 1;
     if (sseTimer) { clearTimeout(sseTimer); sseTimer = null; }
     if (sseAbort) { sseAbort.abort(); sseAbort = null; }
@@ -149,6 +222,7 @@
 
   const subscribe = () => {
     stopSse();
+    sseRunning = true;
     const myGen = sseGen;
     const ctrl = new AbortController();
     sseAbort = ctrl;
@@ -156,7 +230,10 @@
       if (myGen !== sseGen) return;
       sseTimer = setTimeout(() => { if (myGen === sseGen) subscribe(); }, 2500);
     };
-    fetch('/api/v1/events', {
+    const ssePath = activeWorkspace
+      ? `/api/v1/events?workspace=${encodeURIComponent(activeWorkspace)}`
+      : '/api/v1/events';
+    fetch(ssePath, {
       method: 'GET',
       credentials: 'same-origin',
       headers: Object.assign({ accept: 'text/event-stream' }, authHeaders(false)),
@@ -207,6 +284,20 @@
     });
   };
 
+  const setActiveWorkspace = (raw) => {
+    const next = String(raw || '').trim();
+    const changed = next !== activeWorkspace;
+    activeWorkspace = next;
+    saveStoredWorkspace(next);
+    if (changed) {
+      prefetched.clear();
+      if (sseRunning) {
+        hasConnectedOnce = false;
+        subscribe();
+      }
+    }
+  };
+
   const prior = H.appCalls || {};
   H.appCalls = {
     said(name) {
@@ -214,12 +305,16 @@
       if (name === 'open_loop.origin') return location.origin;
       if (name === 'open_loop.initial_dark') return initialDark();
       if (name === 'open_loop.auth_error') return initialAuthError;
+      if (name === 'open_loop.pending_invite') return pendingInvite;
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
       if (name === 'open_loop.request') { request(JSON.parse(arg)); return; }
       if (name === 'open_loop.subscribe') { subscribe(); return; }
       if (name === 'open_loop.unsubscribe') { stopSse(); hasConnectedOnce = false; return; }
+      if (name === 'open_loop.set_workspace') { setActiveWorkspace(arg); return; }
+      if (name === 'open_loop.clear_invite') { pendingInvite = ''; return; }
+      if (name === 'open_loop.copy') { copyText(arg); return; }
       if (name === 'open_loop.open_url') { openExternal(arg); return; }
       if (name === 'open_loop.navigate') { navigateSameOrigin(arg); return; }
       if (prior.tell) prior.tell(name, arg);

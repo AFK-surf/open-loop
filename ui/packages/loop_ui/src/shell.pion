@@ -72,7 +72,7 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   })
 
   build_create_dialog(root, app)
-  build_monoid_dialog(root, app)
+  build_workspace_dialog(root, app)
 }
 
 // ── Shared Action Predicates ──
@@ -355,6 +355,26 @@ fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
               })
               <DsIconButton in={btns} app={app} label="Toggle Theme" icon={theme_toggle_icon(app)} size={26.0} icon_size={14.0} on_press=>{app.toggle_dark()} />
             }}
+          />
+        }}
+      />
+
+      <ui::Row
+        in={col}
+        pad_x={s8}
+        height={30.0}
+        gap={s8}
+        align={.Middle}
+        rigid
+        children={fn(ws_row : view::View) -> Unit {
+          <DsButton
+            in={ws_row}
+            app={app}
+            label=>{app.active_workspace_name()}
+            size={.Xs}
+            tone={.Secondary}
+            full_width
+            on_press=>{app.open_workspace(0)}
           />
         }}
       />
@@ -799,6 +819,9 @@ fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
           <lg::Button in={pg} flat ghost height={32.0} pad_x={8.0} label="New Loop" on_press=>{app.open_create()}>
             <lg::Icon kind={.Plus} size={16.0} color_by=>{pal(app).text_primary} />
           </lg::Button>
+          <lg::Button in={pg} flat ghost height={32.0} pad_x={8.0} label="Workspaces" on_press=>{app.open_workspace(0)}>
+            <lg::Icon kind={.Layers} size={15.0} color_by=>{pal(app).text_secondary} />
+          </lg::Button>
           let _ = pg.box(fn(auth_slot : view::View) -> Unit {
             auth_slot.pick(
               fn() { app.auth_required.get() && app.authenticated.get() },
@@ -837,7 +860,7 @@ fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
               }}
             />
             <ui::Row gap={s8} align={.Middle} rigid>
-              <Words text=>{"Monoid · Auto-merge"} size={tm_sm} ink=>{pal(app).text_tertiary} />
+              <Words text=>{"\{app.active_workspace_name()} · \{app.monoid_footer_label()}"} size={tm_sm} ink=>{pal(app).text_tertiary} />
               <ui::Spacer />
               <Words text=>{app.status_line.get()} size={tm_sm} ink=>{pal(app).text_quaternary} tabular />
             </ui::Row>
@@ -1700,69 +1723,253 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
   />
 }
 
-fn build_monoid_dialog(root : view::View, app : App) -> Unit {
+fn build_workspace_dialog(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
-    open_by=>{app.monoid_open.get()}
-    on_close=>{app.close_monoid()}
-    title="Monoid Station Connector"
-    subtitle="1 Loop = 1 persistent Monoid Agent Chat over outbound WebSocket"
+    open_by=>{app.workspace_open.get()}
+    on_close=>{app.close_workspace()}
+    title="Workspace & Stations"
+    subtitle="Equal-member workspaces · Per-workspace stations & MCP tokens"
     children={fn(body : view::View) -> Unit {
       <ui::Col
         in={body}
         pad={s16}
         gap={s12}
         children={fn(d : view::View) -> Unit {
-          let _ = d.box(fn(stat_slot : view::View) -> Unit {
-            stat_slot.pick(
+          DsSegmentedFilter(
+            d,
+            app,
+            ["Workspaces", "Members", "Stations"],
+            selected_idx=fn() { app.workspace_tab.get() },
+            on_select=fn(idx : Int) { app.workspace_tab.set(idx) },
+          )
+
+          let _ = d.box(fn(err_slot : view::View) -> Unit {
+            err_slot.pick(
+              fn() { app.workspace_error.get() != "" },
+              fn(ev : view::View, has_err : Bool) -> Unit {
+                if has_err {
+                  let _ = ev.box(fn(b : view::View) -> Unit {
+                    let _ = b
+                    .padding(view::Live::Is((s12, s8, s12, s8)))
+                    .radius(view::Live::Is(r_sm))
+                    .ground(view::Live::By(fn() { pal(app).error_bg }))
+                    .edge(view::Live::By(fn() { (border_w, pal(app).error_border) }))
+                    <Words in={b} text=>{app.workspace_error.get()} size={t_sm} weight={500} ink=>{pal(app).error} wrap />
+                  })
+                }
+              },
+              at_once=true,
+            )
+          })
+
+          let _ = d.box(fn(sec_slot : view::View) -> Unit {
+            sec_slot.pick(
               fn() {
-                "\{app.monoid_mode.get()}|"
+                let rev = app.minted_secret_rev.get()
+                match app.minted_secret_data.v {
+                  Some(s) => "1|\{rev}|\{s.kind}|\{app.copied_hint.get()}"
+                  None => "0"
+                }
+              },
+              fn(sv : view::View, key : String) -> Unit {
+                if key == "0" {
+                  return
+                }
+                match app.minted_secret_data.v {
+                  None => ()
+                  Some(sec) => {
+                    let _ = sv.box(fn(card : view::View) -> Unit {
+                      let _ = card
+                      .padding(view::Live::Is((s12, s10, s12, s10)))
+                      .gap(view::Live::Is(s8))
+                      .radius(view::Live::Is(r_sm))
+                      .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+                      .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+                      <Words in={card} text=>{"One-time secret — \{sec.label} (shown once):"} size={t_sm} weight={500} ink=>{pal(app).text_primary} wrap />
+                      DsCodeChip(card, app, sec.command_or_url)
+                      <ui::Row in={card} gap={s8} align={.Middle} rigid>
+                        <DsButton app={app} label=>{if app.copied_hint.get() != "" { app.copied_hint.get() } else { "Copy" }} size={.Xs} tone={.Primary} on_press=>{app.copy_minted_secret()} />
+                        <DsButton app={app} label=>{"Dismiss"} size={.Xs} tone={.Secondary} on_press=>{app.dismiss_minted_secret()} />
+                      </ui::Row>
+                    })
+                  }
+                }
+              },
+              at_once=true,
+            )
+          })
+
+          let _ = d.box(fn(tab_slot : view::View) -> Unit {
+            tab_slot.pick(
+              fn() {
+                let tab = app.workspace_tab.get()
+                let ws_rev = app.workspaces_rev.get()
+                let det_rev = app.workspace_detail_rev.get()
+                let cur = app.active_workspace_id.get()
+                let mkey = "\{app.monoid_mode.get()}|"
                 + (if app.monoid_connected.get() { "1" } else { "0" })
                 + "|\{app.monoid_station.get()}|\{app.monoid_station_count.get()}|\{app.monoid_public_url.get()}"
+                "\{tab}|\{ws_rev}|\{det_rev}|\{cur}|\{mkey}"
               },
-              fn(sv : view::View, _key : String) -> Unit {
-                let mode = app.monoid_mode.untracked()
-                let connected = app.monoid_connected.untracked()
-                let station = app.monoid_station.untracked()
-                let count = app.monoid_station_count.untracked()
-                let url = app.monoid_public_url.untracked()
-                let status_val = if connected {
-                  "\{station} (\{count} online)"
+              fn(tv : view::View, _k : String) -> Unit {
+                let tab = app.workspace_tab.untracked()
+                if tab == 0 {
+                  build_ws_tab_general(tv, app)
+                } else if tab == 1 {
+                  build_ws_tab_members(tv, app)
                 } else {
-                  "No station connected"
+                  build_ws_tab_stations(tv, app)
                 }
-                let target = if url != "" { url } else { "https://your-open-loop-host" }
-                <ui::Col
-                  in={sv}
-                  gap={s12}
-                  children={fn(inner : view::View) -> Unit {
-                    DsPropRow(inner, app, "Mode", mode)
-                    DsPropRow(inner, app, "Stations", status_val, positive=connected)
-                    HLine(inner, app)
-                    <Words
-                      in={inner}
-                      text=>{"1. Connect station (Monoid Settings -> Connects -> Comma):"}
-                      size={t_sm}
-                      ink=>{pal(app).text_secondary}
-                      wrap
-                    />
-                    DsCodeChip(inner, app, "comma \{target} <OPEN_LOOP_CONNECTOR_TOKEN>")
-                    <Words
-                      in={inner}
-                      text=>{"2. Enable MCP write-back on station (Streamable HTTP + Bearer OPEN_LOOP_TOKEN):"}
-                      size={t_sm}
-                      ink=>{pal(app).text_secondary}
-                      wrap
-                    />
-                    DsCodeChip(inner, app, "\{target}/mcp")
-                  }}
-                />
               },
               at_once=true,
             )
           })
         }}
       />
+    }}
+  />
+}
+
+fn build_ws_tab_general(parent : view::View, app : App) -> Unit {
+  let cur = app.active_workspace_id.untracked()
+  <ui::Col
+    in={parent}
+    gap={s12}
+    children={fn(col : view::View) -> Unit {
+      <SectionLabel in={col} app={app} text="Your Workspaces" />
+      if app.workspaces_data.v.length() == 0 {
+        let _ = Words(col, text=fn() { "No workspaces yet. Create one below." }, size=t_sm, ink=fn() { pal(app).text_tertiary }, wrap=true)
+      } else {
+        for w in app.workspaces_data.v {
+          let wid = w.id
+          let is_cur = wid == cur
+          let members_lbl = if w.member_count == 1L { "1 member" } else { "\{w.member_count} members" }
+          <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
+            <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
+              <Words text=>{w.name} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
+              <Words text=>{"\{wid} · \{members_lbl}"} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+            </ui::Col>
+            if is_cur {
+              <Words text=>{"Active"} size={t_sm} weight={500} ink=>{pal(app).success} />
+            } else {
+              <DsButton app={app} label=>{"Switch"} size={.Xs} tone={.Secondary} on_press=>{app.switch_workspace(wid)} />
+            }
+          </ui::Row>
+        }
+      }
+      HLine(col, app)
+      let _ = DsField(col, app, app.field_ws_create, placeholder="New workspace name", label="Create workspace")
+      <ui::Row in={col} gap={s8} align={.Middle} rigid>
+        <DsButton app={app} label=>{"Create Workspace"} size={.Xs} tone={.Primary} on_press=>{app.submit_create_workspace()} />
+      </ui::Row>
+      if cur != "" {
+        HLine(col, app)
+        let _ = DsField(col, app, app.field_ws_rename, placeholder="Workspace name", label="Rename active workspace")
+        <ui::Row in={col} gap={s8} align={.Middle} rigid>
+          <DsButton app={app} label=>{"Rename"} size={.Xs} tone={.Secondary} on_press=>{app.submit_rename_workspace()} />
+        </ui::Row>
+      }
+    }}
+  />
+}
+
+fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
+  <ui::Col
+    in={parent}
+    gap={s12}
+    children={fn(col : view::View) -> Unit {
+      <Words
+        in={col}
+        text=>{"All workspace members have equal permissions. Removing a member revokes their tokens and unused invites."}
+        size={t_sm}
+        ink=>{pal(app).text_tertiary}
+        wrap
+      />
+      <ui::Row in={col} gap={s8} align={.Middle} rigid>
+        <DsButton app={app} label=>{"Create Invite Link"} size={.Xs} tone={.Primary} on_press=>{app.create_workspace_invite()} />
+      </ui::Row>
+      HLine(col, app)
+      match app.workspace_detail_data.v {
+        None => {
+          let _ = Words(col, text=fn() { "Loading workspace members…" }, size=t_sm, ink=fn() { pal(app).text_tertiary })
+        }
+        Some(detail) => {
+          <SectionLabel in={col} app={app} text="Members" />
+          if detail.members.length() == 0 {
+            let _ = Words(col, text=fn() { "Local / admin workspace (no GitHub members yet)." }, size=t_sm, ink=fn() { pal(app).text_tertiary }, wrap=true)
+          } else {
+            let can_remove = detail.members.length() > 1
+            for m in detail.members {
+              let uid = m.user_id
+              let is_me = uid == app.auth_user_id.untracked()
+              let btn_lbl = if is_me { "Leave" } else { "Remove" }
+              <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
+                <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
+                  <Words text=>{m.login} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
+                  <Words text=>{uid} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+                </ui::Col>
+                <DsButton app={app} label=>{btn_lbl} size={.Xs} tone={.Secondary} disabled=>{!can_remove} on_press=>{app.remove_workspace_member(uid)} />
+              </ui::Row>
+            }
+          }
+          if detail.invites.length() > 0 {
+            HLine(col, app)
+            <SectionLabel in={col} app={app} text="Pending Invites" />
+            for inv in detail.invites {
+              let inv_id = inv.id
+              <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
+                <Words text=>{inv_id} size={t_sm} ink=>{pal(app).text_secondary} shrinks />
+                <ui::Spacer />
+                <DsButton app={app} label=>{"Revoke"} size={.Xs} tone={.Secondary} on_press=>{app.revoke_workspace_invite(inv_id)} />
+              </ui::Row>
+            }
+          }
+        }
+      }
+    }}
+  />
+}
+
+fn build_ws_tab_stations(parent : view::View, app : App) -> Unit {
+  let mode = app.monoid_mode.untracked()
+  let connected = app.monoid_connected.untracked()
+  let station = app.monoid_station.untracked()
+  let count = app.monoid_station_count.untracked()
+  let url = app.monoid_public_url.untracked()
+  let status_val = if connected { "\{station} (\{count} online)" } else { "No station connected" }
+  let target = if url != "" { url } else { "https://your-open-loop-host" }
+  <ui::Col
+    in={parent}
+    gap={s12}
+    children={fn(col : view::View) -> Unit {
+      DsPropRow(col, app, "Mode", mode)
+      DsPropRow(col, app, "Stations", status_val, positive=connected)
+      DsPropRow(col, app, "MCP URL", "\{target}/mcp")
+      HLine(col, app)
+      let _ = DsField(col, app, app.field_token_label, placeholder="Label (e.g. Office Mac)", label="Mint workspace token")
+      <ui::Row in={col} gap={s8} align={.Middle} rigid>
+        <DsButton app={app} label=>{"Station Connect Token"} size={.Xs} tone={.Primary} on_press=>{app.create_workspace_token("connector")} />
+        <DsButton app={app} label=>{"Scoped MCP Token"} size={.Xs} tone={.Secondary} on_press=>{app.create_workspace_token("mcp")} />
+      </ui::Row>
+      match app.workspace_detail_data.v {
+        None => ()
+        Some(detail) =>
+        if detail.tokens.length() > 0 {
+          HLine(col, app)
+          <SectionLabel in={col} app={app} text="Active Tokens" />
+          for tok in detail.tokens {
+            let tid = tok.id
+            <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
+              <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
+                <Words text=>{"\{tok.label} (\{tok.kind})"} size={t_sm} weight={500} ink=>{pal(app).text_primary} shrinks />
+                <Words text=>{"\{tok.prefix}…"} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+              </ui::Col>
+              <DsButton app={app} label=>{"Revoke"} size={.Xs} tone={.Secondary} on_press=>{app.revoke_workspace_token(tid)} />
+            </ui::Row>
+          }
+        }
+      }
     }}
   />
 }

@@ -26,6 +26,17 @@ pub enum ApiCmd {
   FetchMonoidStatus
   SignInToken(String)
   SignOut
+  FetchWorkspaces
+  FetchWorkspaceDetail(String)
+  CreateWorkspace(String)
+  RenameWorkspace(String, String)
+  DeleteWorkspace(String)
+  RemoveMember(String, String)
+  CreateInvite(String)
+  AcceptInvite(String)
+  RevokeInvite(String, String)
+  CreateToken(String, String, String)
+  RevokeToken(String, String)
   FetchLoops
   FetchDetail(String)
   CreateLoop(CreateLoopInput)
@@ -40,6 +51,14 @@ pub enum ApiCmd {
 pub enum ApiEvent {
   AuthLoaded(loop_core::AuthStatus)
   MonoidLoaded(loop_core::MonoidStatus)
+  WorkspacesLoaded(Array[loop_core::WorkspaceSummary])
+  WorkspaceDetailLoaded(loop_core::WorkspaceDetail)
+  WorkspaceCreated(loop_core::WorkspaceDetail)
+  WorkspaceDeleted(String)
+  InviteAccepted(loop_core::WorkspaceDetail)
+  SecretMinted(loop_core::MintedSecret)
+  WorkspaceMutationOk(String)
+  WorkspaceError(String)
   SignedIn(String)
   SignedOut
   AuthStatusFailed(String)
@@ -55,6 +74,14 @@ pub enum ApiEvent {
 enum PendingKind {
   ExpectAuthStatus
   ExpectMonoidStatus
+  ExpectWorkspaces
+  ExpectWorkspaceDetail
+  ExpectWorkspaceCreate
+  ExpectWorkspaceDelete(String)
+  ExpectInviteAccept
+  ExpectInviteCreate
+  ExpectTokenCreate
+  ExpectWorkspaceMutation(String)
   ExpectSignIn
   ExpectSignOut
   ExpectLoops
@@ -180,6 +207,17 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::FetchMonoidStatus => ("GET", "/api/v1/monoid", "", PendingKind::ExpectMonoidStatus)
     ApiCmd::SignInToken(tok) => ("POST", "/api/v1/auth/session", "{\"token\":\{json_quote(tok)}}", PendingKind::ExpectSignIn)
     ApiCmd::SignOut => ("POST", "/api/v1/auth/logout", "{}", PendingKind::ExpectSignOut)
+    ApiCmd::FetchWorkspaces => ("GET", "/api/v1/workspaces", "", PendingKind::ExpectWorkspaces)
+    ApiCmd::FetchWorkspaceDetail(ws_id) => ("GET", "/api/v1/workspaces/\{url_encode_segment(ws_id)}", "", PendingKind::ExpectWorkspaceDetail)
+    ApiCmd::CreateWorkspace(name) => ("POST", "/api/v1/workspaces", "{\"name\":\{json_quote(name)}}", PendingKind::ExpectWorkspaceCreate)
+    ApiCmd::RenameWorkspace(ws_id, name) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/rename", "{\"name\":\{json_quote(name)}}", PendingKind::ExpectWorkspaceMutation("Workspace renamed"))
+    ApiCmd::DeleteWorkspace(ws_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/delete", "{}", PendingKind::ExpectWorkspaceDelete(ws_id))
+    ApiCmd::RemoveMember(ws_id, uid) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/members/remove", "{\"user_id\":\{json_quote(uid)}}", PendingKind::ExpectWorkspaceMutation("Member removed"))
+    ApiCmd::CreateInvite(ws_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/invites", "{}", PendingKind::ExpectInviteCreate)
+    ApiCmd::AcceptInvite(tok) => ("POST", "/api/v1/workspaces/invites/accept", "{\"token\":\{json_quote(tok)}}", PendingKind::ExpectInviteAccept)
+    ApiCmd::RevokeInvite(ws_id, inv_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/invites/\{url_encode_segment(inv_id)}/revoke", "{}", PendingKind::ExpectWorkspaceMutation("Invite revoked"))
+    ApiCmd::CreateToken(ws_id, kind, label) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/tokens", "{\"kind\":\{json_quote(kind)},\"label\":\{json_quote(label)}}", PendingKind::ExpectTokenCreate)
+    ApiCmd::RevokeToken(ws_id, tok_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/tokens/\{url_encode_segment(tok_id)}/revoke", "{}", PendingKind::ExpectWorkspaceMutation("Token revoked"))
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
     ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{url_encode_segment(loop_id)}", "", PendingKind::ExpectDetail)
     ApiCmd::CreateLoop(inp) => {
@@ -249,6 +287,42 @@ pub fn Transport::poll(self : Transport) -> Bool {
                             Ok(st) => (req.emit)(ApiEvent::MonoidLoaded(st))
                             Err(_) => ()
                           }
+                          PendingKind::ExpectWorkspaces =>
+                          match loop_core::decode_workspaces_list(body) {
+                            Ok(items) => (req.emit)(ApiEvent::WorkspacesLoaded(items))
+                            Err(_) => ()
+                          }
+                          PendingKind::ExpectWorkspaceDetail =>
+                          match loop_core::decode_workspace_detail(body) {
+                            Ok(d) => (req.emit)(ApiEvent::WorkspaceDetailLoaded(d))
+                            Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+                          }
+                          PendingKind::ExpectWorkspaceCreate =>
+                          match loop_core::decode_workspace_detail(body) {
+                            Ok(d) => (req.emit)(ApiEvent::WorkspaceCreated(d))
+                            Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+                          }
+                          PendingKind::ExpectWorkspaceDelete(ws_id) => (req.emit)(ApiEvent::WorkspaceDeleted(ws_id))
+                          PendingKind::ExpectInviteAccept =>
+                          match loop_core::decode_workspace_detail(body) {
+                            Ok(d) => (req.emit)(ApiEvent::InviteAccepted(d))
+                            Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+                          }
+                          PendingKind::ExpectInviteCreate => {
+                            let origin = hostapi::app_said("open_loop.origin")
+                            match loop_core::decode_invite_created(body, origin) {
+                              Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+                              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+                            }
+                          }
+                          PendingKind::ExpectTokenCreate => {
+                            let origin = hostapi::app_said("open_loop.origin")
+                            match loop_core::decode_token_created(body, origin) {
+                              Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+                              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+                            }
+                          }
+                          PendingKind::ExpectWorkspaceMutation(ok_msg) => (req.emit)(ApiEvent::WorkspaceMutationOk(ok_msg))
                           PendingKind::ExpectSignIn => {
                             let user = match json::parse(body) {
                               Ok(d) => match d.get_str("user") { Some(u) => u None => "token" }
@@ -282,6 +356,13 @@ pub fn Transport::poll(self : Transport) -> Bool {
                           PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
                           PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
                           PendingKind::ExpectMonoidStatus => ()
+                          PendingKind::ExpectWorkspaces => ()
+                          PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceCreate | PendingKind::ExpectWorkspaceDelete(_) | PendingKind::ExpectInviteAccept | PendingKind::ExpectInviteCreate | PendingKind::ExpectTokenCreate | PendingKind::ExpectWorkspaceMutation(_) =>
+                          if status == 401 {
+                            (req.emit)(ApiEvent::AuthExpired)
+                          } else {
+                            (req.emit)(ApiEvent::WorkspaceError(msg))
+                          }
                           PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
                           PendingKind::ExpectMutation(_, _) =>
                           if status == 401 {
@@ -335,7 +416,18 @@ pub struct App {
   pub show_detail : signals::Signal[Bool]
   pub stage_tab : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
-  pub monoid_open : signals::Signal[Bool]
+  pub workspace_open : signals::Signal[Bool]
+  pub workspace_tab : signals::Signal[Int]
+  pub workspace_error : signals::Signal[String]
+  pub workspaces_data : signals::Ref[Array[loop_core::WorkspaceSummary]]
+  pub workspaces_rev : signals::Signal[Int]
+  pub active_workspace_id : signals::Signal[String]
+  pub workspace_detail_data : signals::Ref[Option[loop_core::WorkspaceDetail]]
+  pub workspace_detail_rev : signals::Signal[Int]
+  pub minted_secret_data : signals::Ref[Option[loop_core::MintedSecret]]
+  pub minted_secret_rev : signals::Signal[Int]
+  pub copied_hint : signals::Signal[String]
+  pub pending_invite : signals::Signal[String]
   pub monoid_mode : signals::Signal[String]
   pub monoid_connected : signals::Signal[Bool]
   pub monoid_station : signals::Signal[String]
@@ -346,6 +438,7 @@ pub struct App {
   pub auth_required : signals::Signal[Bool]
   pub authenticated : signals::Signal[Bool]
   pub auth_user : signals::Signal[String]
+  pub auth_user_id : signals::Signal[String]
   pub auth_has_github : signals::Signal[Bool]
   pub auth_has_token : signals::Signal[Bool]
   pub auth_error : signals::Signal[String]
@@ -361,6 +454,9 @@ pub struct App {
   pub field_cadence : ui::Field
   pub field_merge_policy : ui::Field
   pub field_token : ui::Field
+  pub field_ws_create : ui::Field
+  pub field_ws_rename : ui::Field
+  pub field_token_label : ui::Field
 }
 
 fn loop_count_label(n : Int) -> String {
@@ -396,7 +492,18 @@ pub fn App::new(
     show_detail: signals::signal(false),
     stage_tab: signals::signal(0),
     create_open: signals::signal(false),
-    monoid_open: signals::signal(false),
+    workspace_open: signals::signal(false),
+    workspace_tab: signals::signal(0),
+    workspace_error: signals::signal(""),
+    workspaces_data: signals::ref_new(if live_mode { [] } else { [{ id: "ws_local", name: "Local", member_count: 1L }] }),
+    workspaces_rev: signals::signal(1),
+    active_workspace_id: signals::signal(if live_mode { "" } else { "ws_local" }),
+    workspace_detail_data: signals::ref_new(None),
+    workspace_detail_rev: signals::signal(1),
+    minted_secret_data: signals::ref_new(None),
+    minted_secret_rev: signals::signal(1),
+    copied_hint: signals::signal(""),
+    pending_invite: signals::signal(""),
     monoid_mode: signals::signal("local"),
     monoid_connected: signals::signal(false),
     monoid_station: signals::signal(""),
@@ -407,6 +514,7 @@ pub fn App::new(
     auth_required: signals::signal(false),
     authenticated: signals::signal(!live_mode),
     auth_user: signals::signal(""),
+    auth_user_id: signals::signal(""),
     auth_has_github: signals::signal(false),
     auth_has_token: signals::signal(false),
     auth_error: signals::signal(""),
@@ -422,6 +530,9 @@ pub fn App::new(
     field_cadence: ui::Field::new(text="5"),
     field_merge_policy: ui::Field::new(text="auto"),
     field_token: ui::Field::new(text=""),
+    field_ws_create: ui::Field::new(text=""),
+    field_ws_rename: ui::Field::new(text=""),
+    field_token_label: ui::Field::new(text=""),
   }
   worker.bind(fn(ev : ApiEvent) -> Unit { app.on_event(ev) })
   app
@@ -501,6 +612,10 @@ pub fn App::start(self : App) -> Unit {
     if init_err != "" {
       self.auth_error.set(init_err)
     }
+    let init_inv = hostapi::app_said("open_loop.pending_invite")
+    if init_inv != "" {
+      self.pending_invite.set(init_inv)
+    }
     self.worker.send(ApiCmd::FetchAuthStatus)
   }
 }
@@ -508,7 +623,13 @@ pub fn App::start(self : App) -> Unit {
 pub fn App::signin_github(self : App) -> Unit {
   self.auth_error.set("")
   if self.live_mode {
-    hostapi::app_tell("open_loop.navigate", "/api/v1/auth/github")
+    let inv = self.pending_invite.untracked()
+    let target = if inv != "" {
+      "/api/v1/auth/github?invite=\{url_encode_segment(inv)}"
+    } else {
+      "/api/v1/auth/github"
+    }
+    hostapi::app_tell("open_loop.navigate", target)
   }
 }
 
@@ -594,13 +715,155 @@ pub fn App::close_create(self : App) -> Unit {
   self.create_open.set(false)
 }
 
-pub fn App::open_monoid(self : App) -> Unit {
-  self.monoid_open.set(true)
+pub fn App::open_workspace(self : App, tab : Int) -> Unit {
+  self.workspace_error.set("")
+  self.copied_hint.set("")
+  self.workspace_tab.set(tab)
+  self.workspace_open.set(true)
+  self.worker.send(ApiCmd::FetchWorkspaces)
   self.worker.send(ApiCmd::FetchMonoidStatus)
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" {
+    self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
+  }
+}
+
+fn App::set_minted_secret(self : App, sec : Option[loop_core::MintedSecret]) -> Unit {
+  self.minted_secret_data.v = sec
+  self.minted_secret_rev.set(self.minted_secret_rev.untracked() + 1)
+}
+
+pub fn App::close_workspace(self : App) -> Unit {
+  self.workspace_open.set(false)
+  self.workspace_error.set("")
+  self.set_minted_secret(None)
+  self.copied_hint.set("")
+}
+
+pub fn App::open_monoid(self : App) -> Unit {
+  self.open_workspace(2)
 }
 
 pub fn App::close_monoid(self : App) -> Unit {
-  self.monoid_open.set(false)
+  self.close_workspace()
+}
+
+pub fn App::active_workspace_name(self : App) -> String {
+  let _ = self.workspaces_rev.get()
+  let cur = self.active_workspace_id.get()
+  for w in self.workspaces_data.v {
+    if w.id == cur {
+      return w.name
+    }
+  }
+  if self.workspaces_data.v.length() > 0 {
+    self.workspaces_data.v[0].name
+  } else {
+    "Workspace"
+  }
+}
+
+pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
+  if ws_id == "" {
+    return
+  }
+  self.active_workspace_id.set(ws_id)
+  self.workspace_error.set("")
+  self.set_minted_secret(None)
+  self.copied_hint.set("")
+  self.loops_data.v = []
+  self.loops_rev.set(self.loops_rev.untracked() + 1)
+  self.selected_id.set("")
+  self.detail_data.v = None
+  self.detail_rev.set(self.detail_rev.untracked() + 1)
+  self.workspace_detail_data.v = None
+  self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
+  if self.live_mode {
+    hostapi::app_tell("open_loop.set_workspace", ws_id)
+  }
+  self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
+  self.refresh()
+}
+
+pub fn App::submit_create_workspace(self : App) -> Unit {
+  let name = self.field_ws_create.text().trim()
+  if name == "" {
+    self.workspace_error.set("Enter a workspace name.")
+    return
+  }
+  self.workspace_error.set("")
+  self.worker.send(ApiCmd::CreateWorkspace(name))
+}
+
+pub fn App::submit_rename_workspace(self : App) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  let name = self.field_ws_rename.text().trim()
+  if ws_id == "" || name == "" {
+    self.workspace_error.set("Enter a new workspace name.")
+    return
+  }
+  self.workspace_error.set("")
+  self.worker.send(ApiCmd::RenameWorkspace(ws_id, name))
+}
+
+pub fn App::remove_workspace_member(self : App, user_id : String) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" && user_id != "" {
+    self.workspace_error.set("")
+    self.worker.send(ApiCmd::RemoveMember(ws_id, user_id))
+  }
+}
+
+pub fn App::create_workspace_invite(self : App) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" {
+    self.workspace_error.set("")
+    self.copied_hint.set("")
+    self.worker.send(ApiCmd::CreateInvite(ws_id))
+  }
+}
+
+pub fn App::revoke_workspace_invite(self : App, inv_id : String) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" && inv_id != "" {
+    self.workspace_error.set("")
+    self.worker.send(ApiCmd::RevokeInvite(ws_id, inv_id))
+  }
+}
+
+pub fn App::create_workspace_token(self : App, kind : String) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" {
+    let label = self.field_token_label.text().trim()
+    self.workspace_error.set("")
+    self.copied_hint.set("")
+    self.worker.send(ApiCmd::CreateToken(ws_id, kind, label))
+  }
+}
+
+pub fn App::revoke_workspace_token(self : App, tok_id : String) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" && tok_id != "" {
+    self.workspace_error.set("")
+    self.worker.send(ApiCmd::RevokeToken(ws_id, tok_id))
+  }
+}
+
+pub fn App::copy_minted_secret(self : App) -> Unit {
+  match self.minted_secret_data.v {
+    Some(sec) => {
+      if self.live_mode {
+        hostapi::app_tell("open_loop.copy", sec.command_or_url)
+      }
+      self.copied_hint.set("Copied to clipboard")
+    }
+    None => ()
+  }
+}
+
+pub fn App::dismiss_minted_secret(self : App) -> Unit {
+  self.set_minted_secret(None)
+  self.copied_hint.set("")
 }
 
 pub fn App::monoid_footer_label(self : App) -> String {
@@ -731,11 +994,33 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.auth_required.set(st.auth_required)
       self.authenticated.set(st.authenticated)
       self.auth_user.set(st.user)
+      self.auth_user_id.set(st.user_id)
       self.auth_has_github.set(st.has_github)
       self.auth_has_token.set(st.has_token)
       self.auth_busy.set(false)
+      self.workspaces_data.v = st.workspaces
+      self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
+      if st.active_workspace != "" {
+        self.active_workspace_id.set(st.active_workspace)
+        if self.live_mode {
+          hostapi::app_tell("open_loop.set_workspace", st.active_workspace)
+        }
+      } else {
+        self.active_workspace_id.set("")
+        if self.live_mode {
+          hostapi::app_tell("open_loop.set_workspace", "")
+        }
+      }
       if !st.auth_required || st.authenticated {
         self.error_banner.set("")
+        let inv = self.pending_invite.untracked()
+        if inv != "" {
+          self.pending_invite.set("")
+          if self.live_mode {
+            hostapi::app_tell("open_loop.clear_invite", "1")
+          }
+          self.worker.send(ApiCmd::AcceptInvite(inv))
+        }
         if self.live_mode {
           hostapi::app_tell("open_loop.subscribe", "1")
         }
@@ -749,6 +1034,83 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.monoid_station_count.set(st.station_count)
       self.monoid_public_url.set(st.public_url)
     }
+    ApiEvent::WorkspacesLoaded(items) => {
+      self.workspaces_data.v = items
+      self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
+      let cur = self.active_workspace_id.untracked()
+      let mut found = false
+      for w in items {
+        if w.id == cur {
+          found = true
+        }
+      }
+      if !found && items.length() > 0 {
+        self.switch_workspace(items[0].id)
+      } else if found && self.workspace_open.untracked() && cur != "" {
+        self.worker.send(ApiCmd::FetchWorkspaceDetail(cur))
+      }
+    }
+    ApiEvent::WorkspaceDetailLoaded(detail) => {
+      if detail.id == self.active_workspace_id.untracked() || self.active_workspace_id.untracked() == "" {
+        let prev_id = match self.workspace_detail_data.v {
+          Some(d) => d.id
+          None => ""
+        }
+        self.workspace_detail_data.v = Some(detail)
+        self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
+        if prev_id != detail.id || self.field_ws_rename.text().trim() == "" {
+          self.field_ws_rename.set(detail.name)
+        }
+      }
+    }
+    ApiEvent::WorkspaceCreated(detail) => {
+      self.field_ws_create.set("")
+      self.workspace_error.set("")
+      self.workspace_detail_data.v = Some(detail)
+      self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
+      self.worker.send(ApiCmd::FetchWorkspaces)
+      self.switch_workspace(detail.id)
+    }
+    ApiEvent::WorkspaceDeleted(_ws_id) => {
+      self.workspace_error.set("")
+      self.workspace_detail_data.v = None
+      self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
+      self.worker.send(ApiCmd::FetchWorkspaces)
+    }
+    ApiEvent::InviteAccepted(detail) => {
+      self.workspace_error.set("")
+      self.workspace_detail_data.v = Some(detail)
+      self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
+      self.worker.send(ApiCmd::FetchWorkspaces)
+      self.switch_workspace(detail.id)
+    }
+    ApiEvent::SecretMinted(sec) => {
+      self.workspace_error.set("")
+      self.copied_hint.set("")
+      self.field_token_label.set("")
+      self.set_minted_secret(Some(sec))
+      let ws_id = self.active_workspace_id.untracked()
+      if ws_id != "" {
+        self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
+      }
+    }
+    ApiEvent::WorkspaceMutationOk(msg) => {
+      self.workspace_error.set("")
+      self.status_line.set(msg)
+      self.worker.send(ApiCmd::FetchWorkspaces)
+      self.worker.send(ApiCmd::FetchMonoidStatus)
+      let ws_id = self.active_workspace_id.untracked()
+      if ws_id != "" && msg != "Member removed" {
+        self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
+      }
+    }
+    ApiEvent::WorkspaceError(msg) => {
+      if self.workspace_open.untracked() {
+        self.workspace_error.set(msg)
+      } else {
+        self.error_banner.set(msg)
+      }
+    }
     ApiEvent::SignedIn(user) => {
       self.auth_checked.set(true)
       self.auth_failed.set(false)
@@ -758,20 +1120,27 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.auth_busy.set(false)
       self.field_token.set("")
       self.error_banner.set("")
-      if self.live_mode {
-        hostapi::app_tell("open_loop.subscribe", "1")
-      }
-      self.refresh()
+      self.worker.send(ApiCmd::FetchAuthStatus)
     }
     ApiEvent::SignedOut => {
       self.auth_busy.set(false)
       self.auth_failed.set(false)
       self.authenticated.set(false)
       self.auth_user.set("")
+      self.auth_user_id.set("")
       self.auth_error.set("")
       self.error_banner.set("")
       self.create_open.set(false)
-      self.monoid_open.set(false)
+      self.workspace_open.set(false)
+      self.set_minted_secret(None)
+      self.workspaces_data.v = []
+      self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
+      self.active_workspace_id.set("")
+      if self.live_mode {
+        hostapi::app_tell("open_loop.set_workspace", "")
+      }
+      self.workspace_detail_data.v = None
+      self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
       self.loops_data.v = []
       self.loops_rev.set(self.loops_rev.untracked() + 1)
       self.selected_id.set("")
@@ -798,6 +1167,8 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.in_flight.set(0)
       self.error_banner.set("")
       self.create_open.set(false)
+      self.workspace_open.set(false)
+      self.set_minted_secret(None)
       if self.auth_error.untracked() == "" {
         self.auth_error.set("Your session has expired. Please sign in again.")
       }
@@ -879,8 +1250,11 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           auth_required: false,
           authenticated: true,
           user: "",
+          user_id: "local",
           has_github: false,
           has_token: false,
+          workspaces: [{ id: "ws_local", name: "Local", member_count: 1L }],
+          active_workspace: "ws_local",
         }),
       )
       ApiCmd::FetchMonoidStatus =>
@@ -893,6 +1267,61 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           public_url: "",
         }),
       )
+      ApiCmd::FetchWorkspaces =>
+      emit(ApiEvent::WorkspacesLoaded([{ id: "ws_local", name: "Local", member_count: 1L }]))
+      ApiCmd::FetchWorkspaceDetail(ws_id) =>
+      emit(
+        ApiEvent::WorkspaceDetailLoaded({
+          id: ws_id,
+          name: "Local",
+          members: [{ user_id: "gh:1001", login: "alice", added_at_ms: 1L }],
+          invites: [],
+          tokens: [],
+        }),
+      )
+      ApiCmd::CreateWorkspace(name) =>
+      emit(
+        ApiEvent::WorkspaceCreated({
+          id: "ws_new",
+          name: name,
+          members: [{ user_id: "gh:1001", login: "alice", added_at_ms: 1L }],
+          invites: [],
+          tokens: [],
+        }),
+      )
+      ApiCmd::RenameWorkspace(_, _) => emit(ApiEvent::WorkspaceMutationOk("Workspace renamed"))
+      ApiCmd::DeleteWorkspace(ws_id) => emit(ApiEvent::WorkspaceDeleted(ws_id))
+      ApiCmd::RemoveMember(_, _) => emit(ApiEvent::WorkspaceMutationOk("Member removed"))
+      ApiCmd::CreateInvite(_) =>
+      emit(
+        ApiEvent::SecretMinted({
+          kind: "invite",
+          label: "Single-use invite link (7 days)",
+          secret: "ol_inv_demo",
+          command_or_url: "https://loop.example.com/?invite=ol_inv_demo",
+        }),
+      )
+      ApiCmd::AcceptInvite(_) =>
+      emit(
+        ApiEvent::InviteAccepted({
+          id: "ws_team",
+          name: "Core Team",
+          members: [{ user_id: "gh:1001", login: "alice", added_at_ms: 1L }],
+          invites: [],
+          tokens: [],
+        }),
+      )
+      ApiCmd::RevokeInvite(_, _) => emit(ApiEvent::WorkspaceMutationOk("Invite revoked"))
+      ApiCmd::CreateToken(_, kind, label) =>
+      emit(
+        ApiEvent::SecretMinted({
+          kind: kind,
+          label: if label == "" { "Station connector" } else { label },
+          secret: "ol_conn_demo",
+          command_or_url: if kind == "connector" { "comma https://loop.example.com ol_conn_demo" } else { "ol_mcp_demo" },
+        }),
+      )
+      ApiCmd::RevokeToken(_, _) => emit(ApiEvent::WorkspaceMutationOk("Token revoked"))
       ApiCmd::SignInToken(_) => emit(ApiEvent::SignedIn("token"))
       ApiCmd::SignOut => emit(ApiEvent::SignedOut)
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
