@@ -1899,13 +1899,53 @@ fn wait_for_internal(msg: String, now: Int) -> LoopWait {
         since_ms: now,
         detail: "GitHub authorization for this workspace is missing or inactive. Reconnect in Workspace Settings.",
       )
-    None, _, _, _ ->
-      LoopWait(
-        code: "external_error",
-        since_ms: now,
-        detail: "Temporary issue reaching an external service; retrying automatically.",
-      )
+    None, _, _, _ -> {
+      let detail = case sanitize_wait_detail(msg) {
+        "" ->
+          "Temporary issue reaching an external service; retrying automatically."
+        summary ->
+          "External service issue (" <> summary <> "); retrying automatically."
+      }
+      LoopWait(code: "external_error", since_ms: now, detail:)
+    }
   }
+}
+
+fn sanitize_wait_detail(msg: String) -> String {
+  let line =
+    string.to_utf_codepoints(msg)
+    |> list.map(fn(cp) {
+      case string.utf_codepoint_to_int(cp) {
+        n if n < 32 || { n >= 127 && n <= 159 } || n == 8232 || n == 8233 -> " "
+        _ -> string.from_utf_codepoints([cp])
+      }
+    })
+    |> string.concat
+  // Remote RPC errors can include upstream text. Keep the summary before any
+  // credential marker, request header, or URL that could carry a secret.
+  let lower = string.lowercase(line)
+  let safe_length =
+    list.fold(
+      [
+        "authorization:", "authorization\":", "bearer ", "cookie:", "cookie\":",
+        "x-auth-", "x-amz-security-", "token:", "token=", "token\":", "--token",
+        "secret:", "secret=", "secret\":", "password:", "password=",
+        "password\":", "api-key", "api_key", "private key", "ghp_", "gho_",
+        "ghu_", "ghs_", "ghr_", "github_pat_", "ol_conn_", "ol_mcp_", "://",
+      ],
+      string.length(line),
+      fn(length, marker) {
+        case string.split_once(lower, marker) {
+          Ok(#(prefix, _)) -> int.min(length, string.length(prefix))
+          Error(_) -> length
+        }
+      },
+    )
+  string.slice(line, 0, safe_length)
+  |> string.trim
+  |> string.to_utf_codepoints
+  |> list.take(160)
+  |> string.from_utf_codepoints
 }
 
 fn wait_equal(a: Option(LoopWait), b: Option(LoopWait)) -> Bool {

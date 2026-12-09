@@ -1,8 +1,10 @@
-//// Bounded, in-memory drafts. A Station can submit before its task.put reply
+//// Bounded, durable recommendation drafts. A Station can submit before its task.put reply
 //// arrives, so updating the result and attaching the chat are separate
 //// atomic operations over the same record.
 
+import gleam/bit_array
 import gleam/dict.{type Dict}
+import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/json.{type Json}
@@ -10,8 +12,16 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
+import gleam/result
+import gleam/string
 import logging
 import open_loop/model
+import open_loop/storage/port.{type Storage, type StorageError}
+import open_loop/store
+
+const directory = "recommendations"
+
+const archive_directory = "recommendation_archives"
 
 const ttl_ms = 1_800_000
 
@@ -53,21 +63,35 @@ pub opaque type RecommendationsStore {
   RecommendationsStore(Subject(Message))
 }
 
+pub type StoreError {
+  QuotaReached
+  StorageUnavailable
+}
+
+type DraftEdit =
+  #(Option(Recommendation), Option(Recommendation))
+
 pub opaque type Message {
-  Insert(Recommendation, Subject(Result(Nil, Nil)))
+  Insert(Recommendation, Subject(Result(Nil, StoreError)))
   Edit(
     id: String,
     update: fn(Recommendation) -> Option(Recommendation),
-    reply: Subject(#(Option(Recommendation), Option(Recommendation))),
+    reply: Subject(Result(DraftEdit, StoreError)),
   )
   Sweep
   ChatArchived(String)
+  ArchiveJobCompleted(String)
   ArchiveDetachedChat(String)
+}
+
+type StoredDraft {
+  StoredDraft(rec: Recommendation, etag: String)
 }
 
 type State {
   State(
-    drafts: Dict(String, Recommendation),
+    drafts: Dict(String, StoredDraft),
+    storage: Storage,
     self: Subject(Message),
     archive_chat: fn(String) -> Result(Nil, String),
   )
@@ -79,18 +103,25 @@ pub fn from_name(name: process.Name(Message)) -> RecommendationsStore {
 
 pub fn supervised(
   name: process.Name(Message),
+  storage: Storage,
   archive_chat: fn(String) -> Result(Nil, String),
 ) -> supervision.ChildSpecification(RecommendationsStore) {
   supervision.worker(fn() {
-    actor.new_with_initialiser(1000, fn(named) {
+    actor.new_with_initialiser(port.operation_timeout_ms + 15_000, fn(named) {
       // Timer and archive replies belong to this process, even after a restart
       // registers the same name again.
       let self = process.new_subject()
       let selector =
         process.new_selector() |> process.select(named) |> process.select(self)
+      use drafts <- result.try(load_drafts(storage))
+      let state = State(drafts:, storage:, self:, archive_chat:)
+      retry_archive_jobs(state)
+      let state = expire(state)
+      // Resume cleanup if the previous process stopped after persisting Ready.
+      archive_ready_chats(state)
       let _ = process.send_after(self, sweep_interval_ms, Sweep)
       Ok(
-        actor.initialised(State(dict.new(), self, archive_chat))
+        actor.initialised(state)
         |> actor.selecting(selector)
         |> actor.returning(from_name(name)),
       )
@@ -106,23 +137,36 @@ pub fn supervised(
 pub fn insert(
   store: RecommendationsStore,
   draft: Recommendation,
-) -> Result(Nil, Nil) {
-  let RecommendationsStore(subject) = store
-  process.call(subject, 5000, fn(reply) { Insert(draft, reply) })
+) -> Result(Nil, StoreError) {
+  call(store, fn(reply) { Insert(draft, reply) })
 }
 
 pub fn edit(
   store: RecommendationsStore,
   id: String,
   update: fn(Recommendation) -> Option(Recommendation),
-) -> #(Option(Recommendation), Option(Recommendation)) {
-  let RecommendationsStore(subject) = store
-  process.call(subject, 5000, fn(reply) { Edit(id:, update:, reply:) })
+) -> Result(DraftEdit, StoreError) {
+  call(store, fn(reply) { Edit(id:, update:, reply:) })
 }
 
-pub fn get(store: RecommendationsStore, id: String) -> Option(Recommendation) {
-  let #(rec, _) = edit(store, id, Some)
-  rec
+pub fn get(
+  store: RecommendationsStore,
+  id: String,
+) -> Result(Option(Recommendation), StoreError) {
+  edit(store, id, Some) |> result.map(fn(edit) { edit.0 })
+}
+
+fn call(
+  store: RecommendationsStore,
+  build: fn(Subject(Result(a, StoreError))) -> Message,
+) -> Result(a, StoreError) {
+  let RecommendationsStore(subject) = store
+  let reply = process.new_subject()
+  process.send(subject, build(reply))
+  case process.receive(reply, port.operation_timeout_ms * 3) {
+    Ok(result) -> result
+    Error(_) -> Error(StorageUnavailable)
+  }
 }
 
 /// A Station may acknowledge dispatch after the draft has expired.
@@ -134,120 +178,427 @@ pub fn archive_detached_chat(store: RecommendationsStore, chat: String) -> Nil {
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   case message {
     Insert(draft, reply) -> {
-      let state = expire(state)
-      let drafts =
-        state.drafts
-        |> dict.values
-        |> list.filter(fn(rec) { rec.workspace_id == draft.workspace_id })
-      let pending = list.count(drafts, fn(rec) { rec.status == Pending })
-      case pending >= pending_capacity {
-        True -> {
-          process.send(reply, Error(Nil))
-          actor.continue(state)
-        }
-        False -> {
-          let state = case list.length(drafts) >= workspace_capacity {
-            False -> state
-            True -> {
-              // Keep in-flight analyses. At capacity there are at most four
-              // Pending drafts before admission, so a completed draft exists.
-              let assert [oldest, ..] =
-                drafts
-                |> list.filter(fn(rec) { rec.status != Pending })
-                |> list.sort(fn(a, b) {
-                  int.compare(a.updated_at_ms, b.updated_at_ms)
-                })
-              drop(state, oldest)
-            }
-          }
-          process.send(reply, Ok(Nil))
-          actor.continue(
-            State(..state, drafts: dict.insert(state.drafts, draft.id, draft)),
-          )
-        }
-      }
+      let #(state, outcome) = admit(expire(state), draft)
+      process.send(reply, outcome)
+      actor.continue(state)
     }
     Edit(id, update, reply) -> {
-      let now = now_ms()
-      let #(state, previous) = case dict.get(state.drafts, id) {
-        Ok(rec) if rec.updated_at_ms + ttl_ms <= now -> #(drop(state, rec), None)
-        Ok(rec) -> #(state, Some(rec))
-        Error(_) -> #(state, None)
-      }
-      let current = option.then(previous, update)
-      let next = case previous, current {
-        Some(rec), None -> drop(state, rec)
-        Some(before), Some(after) -> {
-          // Submit and attach can arrive in either order. Archive once both
-          // have happened, and keep failed attempts eligible for TTL cleanup.
-          case after.status, after.monoid_chat {
-            Ready, Some(chat)
-              if before.status != Ready || before.monoid_chat == None
-            -> archive_recommendation_chat(state, Some(id), chat)
-            _, _ -> Nil
-          }
-          State(..state, drafts: dict.insert(state.drafts, id, after))
-        }
-        None, _ -> state
-      }
-      process.send(reply, #(previous, current))
-      actor.continue(next)
+      let #(state, outcome) = edit_draft(state, id, update, 3)
+      process.send(reply, outcome)
+      actor.continue(state)
     }
     Sweep -> {
       let _ = process.send_after(state.self, sweep_interval_ms, Sweep)
-      actor.continue(expire(state))
+      retry_archive_jobs(state)
+      let state = expire(state)
+      archive_ready_chats(state)
+      actor.continue(state)
     }
     ChatArchived(id) -> {
-      case dict.get(state.drafts, id) {
-        Ok(rec) ->
-          actor.continue(
-            State(
-              ..state,
-              drafts: dict.insert(
-                state.drafts,
-                id,
-                Recommendation(..rec, chat_archived: True),
-              ),
-            ),
-          )
-        Error(_) -> actor.continue(state)
-      }
+      let #(state, _) =
+        edit_draft(
+          state,
+          id,
+          fn(rec) { Some(Recommendation(..rec, chat_archived: True)) },
+          3,
+        )
+      actor.continue(state)
+    }
+    ArchiveJobCompleted(path) -> {
+      let _ = delete_object(state.storage, path)
+      actor.continue(state)
     }
     ArchiveDetachedChat(chat) -> {
-      archive_recommendation_chat(state, None, chat)
+      archive_chat_async(state, None, chat)
       actor.continue(state)
     }
   }
 }
 
+fn admit(
+  state: State,
+  rec: Recommendation,
+) -> #(State, Result(Nil, StoreError)) {
+  let drafts =
+    state.drafts
+    |> dict.values
+    |> list.filter(fn(draft) { draft.rec.workspace_id == rec.workspace_id })
+  let pending = list.count(drafts, fn(draft) { draft.rec.status == Pending })
+  case pending >= pending_capacity {
+    True -> #(state, Error(QuotaReached))
+    False -> {
+      let #(state, room) = case list.length(drafts) >= workspace_capacity {
+        False -> #(state, Ok(Nil))
+        True -> {
+          // Keep in-flight analyses. At capacity there are at most four
+          // Pending drafts before admission, so a completed draft exists.
+          let assert [oldest, ..] =
+            drafts
+            |> list.filter(fn(draft) { draft.rec.status != Pending })
+            |> list.sort(fn(a, b) {
+              int.compare(a.rec.updated_at_ms, b.rec.updated_at_ms)
+            })
+          drop(state, oldest.rec)
+        }
+      }
+      let written = {
+        use _ <- result.try(room)
+        state.storage.put_if_none_match(key(rec.id), encode(rec))
+        |> result.map_error(storage_fault)
+      }
+      case written {
+        Ok(etag) -> #(remember(state, StoredDraft(rec, etag)), Ok(Nil))
+        Error(err) -> #(state, Error(err))
+      }
+    }
+  }
+}
+
+fn edit_draft(
+  state: State,
+  id: String,
+  update: fn(Recommendation) -> Option(Recommendation),
+  attempts: Int,
+) -> #(State, Result(DraftEdit, StoreError)) {
+  case find_draft(state, id) {
+    Error(err) -> #(state, Error(err))
+    Ok(None) -> #(forget(state, id), Ok(#(None, None)))
+    Ok(Some(draft)) -> {
+      let state = remember(state, draft)
+      let rec = draft.rec
+      case is_expired(rec, now_ms()) {
+        True -> {
+          let #(state, _) = drop(state, rec)
+          #(state, Ok(#(None, None)))
+        }
+        False ->
+          case update(rec) {
+            None -> {
+              let #(state, outcome) = drop(state, rec)
+              #(state, result.map(outcome, fn(_) { #(Some(rec), None) }))
+            }
+            Some(after) if after == rec -> #(state, Ok(#(Some(rec), Some(rec))))
+            Some(after) ->
+              case
+                state.storage.put_if_match(key(id), draft.etag, encode(after))
+              {
+                Ok(etag) -> {
+                  // Submit and attach can arrive in either order.
+                  case
+                    rec.status,
+                    rec.monoid_chat,
+                    after.status,
+                    after.monoid_chat
+                  {
+                    before, chat_before, Ready, Some(chat)
+                      if before != Ready || chat_before == None
+                    -> archive_chat_async(state, Some(ChatArchived(id)), chat)
+                    _, _, _, _ -> Nil
+                  }
+                  #(
+                    remember(state, StoredDraft(after, etag)),
+                    Ok(#(Some(rec), Some(after))),
+                  )
+                }
+                Error(port.PreconditionFailed) if attempts > 1 ->
+                  edit_draft(forget(state, id), id, update, attempts - 1)
+                Error(err) -> #(state, Error(storage_fault(err)))
+              }
+          }
+      }
+    }
+  }
+}
+
+fn find_draft(
+  state: State,
+  id: String,
+) -> Result(Option(StoredDraft), StoreError) {
+  case store.valid_id(id) {
+    False -> Ok(None)
+    True ->
+      case state.storage.mode, dict.get(state.drafts, id) {
+        // Shared object storage can also receive updates from a replacement
+        // process during a rolling restart.
+        "local", Ok(draft) -> Ok(Some(draft))
+        _, _ -> read_draft(state.storage, key(id), id)
+      }
+  }
+}
+
+fn load_drafts(storage: Storage) -> Result(Dict(String, StoredDraft), String) {
+  use entries <- result.try(
+    storage.list(directory)
+    |> result.map_error(fn(err) {
+      "Recommendation storage: " <> string.inspect(err)
+    }),
+  )
+  list.try_fold(entries, dict.new(), fn(drafts, entry) {
+    let id =
+      entry.path
+      |> string.drop_start(string.length(directory) + 1)
+      |> string.drop_end(5)
+    case
+      !entry.is_dir
+      && string.ends_with(entry.path, ".json")
+      && store.valid_id(id)
+    {
+      False -> Ok(drafts)
+      True ->
+        case read_draft(storage, entry.path, id) {
+          Ok(Some(draft)) -> Ok(dict.insert(drafts, id, draft))
+          Ok(None) -> Ok(drafts)
+          Error(_) -> Error("Could not load persisted recommendations")
+        }
+    }
+  })
+}
+
+fn read_draft(
+  storage: Storage,
+  path: String,
+  id: String,
+) -> Result(Option(StoredDraft), StoreError) {
+  case storage.read_object(path) {
+    Error(port.NotFound) -> Ok(None)
+    Error(err) -> Error(storage_fault(err))
+    Ok(object) -> {
+      let decoded =
+        bit_array.to_string(object.bytes)
+        |> result.try(fn(raw) {
+          json.parse(raw, decoder()) |> result.replace_error(Nil)
+        })
+      case decoded {
+        Ok(rec) if rec.id == id -> Ok(Some(StoredDraft(rec, object.etag)))
+        _ -> {
+          logging.log(logging.Warning, "Removing corrupt recommendation record")
+          let _ = delete_object(storage, path)
+          Ok(None)
+        }
+      }
+    }
+  }
+}
+
+fn remember(state: State, draft: StoredDraft) -> State {
+  State(..state, drafts: dict.insert(state.drafts, draft.rec.id, draft))
+}
+
+fn forget(state: State, id: String) -> State {
+  State(..state, drafts: dict.delete(state.drafts, id))
+}
+
 fn expire(state: State) -> State {
   let now = now_ms()
-  dict.fold(state.drafts, state, fn(state, _, rec) {
-    case rec.updated_at_ms + ttl_ms <= now {
-      True -> drop(state, rec)
+  dict.fold(state.drafts, state, fn(state, id, draft) {
+    case is_expired(draft.rec, now) {
+      True -> edit_draft(state, id, Some, 3).0
       False -> state
     }
   })
 }
 
-fn drop(state: State, rec: Recommendation) -> State {
-  case rec.chat_archived, rec.monoid_chat {
-    False, Some(chat) -> archive_recommendation_chat(state, None, chat)
-    _, _ -> Nil
-  }
-  State(..state, drafts: dict.delete(state.drafts, rec.id))
+fn is_expired(rec: Recommendation, now: Int) -> Bool {
+  rec.updated_at_ms + ttl_ms <= now
 }
 
-fn archive_recommendation_chat(
+fn drop(
   state: State,
-  id: Option(String),
+  rec: Recommendation,
+) -> #(State, Result(Nil, StoreError)) {
+  let path = archive_directory <> "/" <> rec.id <> ".json"
+  let pending_chat = case rec.chat_archived {
+    True -> None
+    False -> rec.monoid_chat
+  }
+  let removed = {
+    // Queue the archive durably before forgetting the draft. On startup a
+    // Station may need to reconnect before task.leave can succeed.
+    use _ <- result.try(case pending_chat {
+      None -> Ok(Nil)
+      Some(chat) -> {
+        let payload = json.to_string(json.string(chat))
+        state.storage.write_atomic(path, <<payload:utf8>>)
+        |> result.map(fn(_) { Nil })
+        |> result.map_error(storage_fault)
+      }
+    })
+    delete_object(state.storage, key(rec.id))
+  }
+  case removed {
+    Ok(_) -> {
+      case pending_chat {
+        Some(chat) ->
+          archive_chat_async(state, Some(ArchiveJobCompleted(path)), chat)
+        None -> Nil
+      }
+      #(forget(state, rec.id), Ok(Nil))
+    }
+    Error(err) -> #(state, Error(err))
+  }
+}
+
+fn retry_archive_jobs(state: State) -> Nil {
+  case state.storage.list(archive_directory) {
+    Ok(entries) ->
+      list.each(entries, fn(entry) {
+        case entry.is_dir {
+          False -> retry_archive_job(state, entry.path)
+          True -> Nil
+        }
+      })
+    Error(err) -> {
+      let _ = storage_fault(err)
+      Nil
+    }
+  }
+}
+
+fn archive_ready_chats(state: State) -> Nil {
+  let now = now_ms()
+  dict.values(state.drafts)
+  |> list.each(fn(draft) {
+    let rec = draft.rec
+    case rec.status, rec.chat_archived, rec.monoid_chat {
+      Ready, False, Some(chat) if rec.updated_at_ms + ttl_ms > now ->
+        archive_chat_async(state, Some(ChatArchived(rec.id)), chat)
+      _, _, _ -> Nil
+    }
+  })
+}
+
+fn retry_archive_job(state: State, path: String) -> Nil {
+  case state.storage.read_object(path) {
+    Ok(object) ->
+      case
+        bit_array.to_string(object.bytes)
+        |> result.try(fn(raw) {
+          json.parse(raw, decode.string) |> result.replace_error(Nil)
+        })
+      {
+        Ok(chat) ->
+          archive_chat_async(state, Some(ArchiveJobCompleted(path)), chat)
+        Error(_) -> {
+          logging.log(
+            logging.Warning,
+            "Removing corrupt recommendation archive job",
+          )
+          let _ = delete_object(state.storage, path)
+          Nil
+        }
+      }
+    Error(port.NotFound) -> Nil
+    Error(err) -> {
+      let _ = storage_fault(err)
+      Nil
+    }
+  }
+}
+
+fn delete_object(storage: Storage, path: String) -> Result(Nil, StoreError) {
+  case storage.delete(path) {
+    Ok(_) | Error(port.NotFound) -> Ok(Nil)
+    Error(err) -> Error(storage_fault(err))
+  }
+}
+
+fn key(id: String) -> String {
+  directory <> "/" <> id <> ".json"
+}
+
+fn storage_fault(err: StorageError) -> StoreError {
+  logging.log(
+    logging.Warning,
+    "Recommendation storage operation failed: " <> string.inspect(err),
+  )
+  StorageUnavailable
+}
+
+fn encode(rec: Recommendation) -> BitArray {
+  let payload =
+    json.object([
+      #("chat_archived", json.bool(rec.chat_archived)),
+      ..json_fields(rec)
+    ])
+    |> json.to_string
+  <<payload:utf8>>
+}
+
+fn decoder() -> Decoder(Recommendation) {
+  use chat_archived <- decode.field("chat_archived", decode.bool)
+  use id <- decode.field("id", decode.string)
+  use workspace_id <- decode.field("workspace_id", decode.string)
+  use repo <- decode.field("repo", decode.string)
+  use base_branch <- decode.field("base_branch", decode.string)
+  use goal <- decode.field("goal", decode.string)
+  use status <- decode.field("status", {
+    use raw <- decode.then(decode.string)
+    case raw {
+      "pending" -> decode.success(Pending)
+      "ready" -> decode.success(Ready)
+      "failed" -> decode.success(Failed)
+      _ -> decode.failure(Pending, "recommendation status")
+    }
+  })
+  use suggested_name <- decode.field("suggested_name", decode.string)
+  use metrics <- decode.field(
+    "metrics",
+    decode.list(model.loop_metric_decoder()),
+  )
+  use cadence_seconds <- decode.field(
+    "cadence_seconds",
+    decode.optional(decode.int),
+  )
+  use merge_method <- decode.field(
+    "merge_method",
+    decode.optional({
+      use raw <- decode.then(decode.string)
+      case model.merge_method_from_string(raw) {
+        Ok(method) -> decode.success(method)
+        Error(_) -> decode.failure(model.Squash, "merge method")
+      }
+    }),
+  )
+  use rationale <- decode.field("rationale", decode.string)
+  use error <- decode.field("error", decode.string)
+  use monoid_chat <- decode.field("monoid_chat", decode.optional(decode.string))
+  use monoid_chat_url <- decode.field(
+    "monoid_chat_url",
+    decode.optional(decode.string),
+  )
+  use created_at_ms <- decode.field("created_at_ms", decode.int)
+  use updated_at_ms <- decode.field("updated_at_ms", decode.int)
+  decode.success(Recommendation(
+    id:,
+    workspace_id:,
+    repo:,
+    base_branch:,
+    goal:,
+    status:,
+    suggested_name:,
+    metrics:,
+    cadence_seconds:,
+    merge_method:,
+    rationale:,
+    error:,
+    monoid_chat:,
+    monoid_chat_url:,
+    chat_archived:,
+    created_at_ms:,
+    updated_at_ms:,
+  ))
+}
+
+fn archive_chat_async(
+  state: State,
+  completion: Option(Message),
   chat: String,
 ) -> Nil {
   let State(self:, archive_chat:, ..) = state
   let _ =
     process.spawn_unlinked(fn() {
-      case archive_chat(chat), id {
-        Ok(_), Some(id) -> process.send(self, ChatArchived(id))
+      case archive_chat(chat), completion {
+        Ok(_), Some(message) -> process.send(self, message)
         Ok(_), None -> Nil
         Error(err), _ ->
           logging.log(
@@ -260,7 +611,11 @@ fn archive_recommendation_chat(
 }
 
 pub fn to_json(rec: Recommendation) -> Json {
-  json.object([
+  json.object(json_fields(rec))
+}
+
+fn json_fields(rec: Recommendation) -> List(#(String, Json)) {
+  [
     #("id", json.string(rec.id)),
     #("workspace_id", json.string(rec.workspace_id)),
     #("repo", json.string(rec.repo)),
@@ -289,7 +644,7 @@ pub fn to_json(rec: Recommendation) -> Json {
     #("monoid_chat_url", json.nullable(rec.monoid_chat_url, json.string)),
     #("created_at_ms", json.int(rec.created_at_ms)),
     #("updated_at_ms", json.int(rec.updated_at_ms)),
-  ])
+  ]
 }
 
 @external(erlang, "open_loop_ffi", "now_ms")
