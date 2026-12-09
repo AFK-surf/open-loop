@@ -19,6 +19,7 @@ pub fn run(version: String) -> Bool {
   let base =
     Loop(
       id: "smoke_1",
+      workspace_id: "ws_local",
       name: "Smoke Loop",
       repo: "acme/web",
       base_branch: "main",

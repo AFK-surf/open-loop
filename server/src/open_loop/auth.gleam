@@ -1,9 +1,6 @@
-//// Authentication, HMAC-signed HttpOnly session cookies, and GitHub OAuth.
-////
-//// Supports three clean deployment modes:
-////   1. Local loopback mode (no OPEN_LOOP_TOKEN, no GitHub OAuth): direct access.
-////   2. Access-token mode (OPEN_LOOP_TOKEN): Bearer header for API/MCP + session cookie via POST /auth/session.
-////   3. GitHub OAuth mode (OPEN_LOOP_GITHUB_CLIENT_ID + SECRET, optional allowlist): browser OAuth + session cookie.
+//// Authentication, HMAC-signed HttpOnly session cookies, GitHub OAuth,
+//// and multi-tenant Principal resolution (LocalAdmin, GlobalToken,
+//// ScopedMcp, and GitHub User identified by immutable `gh:<numeric_id>`).
 
 import gleam/bit_array
 import gleam/crypto
@@ -41,8 +38,19 @@ pub type AuthConfig {
   )
 }
 
+pub type Principal {
+  LocalAdmin
+  GlobalToken
+  ScopedMcp(workspace_id: String, token_id: String)
+  User(user_id: String, login: String)
+}
+
+pub type GithubIdentity {
+  GithubIdentity(user_id: String, login: String)
+}
+
 pub type SessionUser {
-  SessionUser(subject: String, method: String, exp_sec: Int)
+  SessionUser(subject: String, login: String, method: String, exp_sec: Int)
 }
 
 pub fn token_only(token: Option(String)) -> AuthConfig {
@@ -163,6 +171,7 @@ pub fn verify_value(
 pub fn mint_oauth_state_cookie(
   cfg: AuthConfig,
   state: String,
+  invite: Option(String),
   now_sec: Int,
 ) -> String {
   let exp_sec = now_sec + oauth_state_ttl_seconds
@@ -171,6 +180,7 @@ pub fn mint_oauth_state_cookie(
       json.object([
         #("state", json.string(state)),
         #("exp", json.int(exp_sec)),
+        #("invite", json.nullable(invite, json.string)),
       ]),
     )
   sign_value(cfg.session_key, "oauth-state-v1", payload)
@@ -181,22 +191,32 @@ pub fn verify_oauth_state_cookie(
   cookie_val: String,
   given_state: String,
   now_sec: Int,
-) -> Bool {
+) -> Result(Option(String), Nil) {
   case verify_value(cfg.session_key, "oauth-state-v1", cookie_val) {
-    Error(_) -> False
+    Error(_) -> Error(Nil)
     Ok(payload) -> {
       let dec = {
         use expected_state <- decode.field("state", decode.string)
         use exp_sec <- decode.field("exp", decode.int)
-        decode.success(#(expected_state, exp_sec))
+        use invite <- decode.optional_field(
+          "invite",
+          None,
+          decode.optional(decode.string),
+        )
+        decode.success(#(expected_state, exp_sec, invite))
       }
       case json.parse(payload, dec) {
-        Error(_) -> False
-        Ok(#(expected_state, exp_sec)) ->
-          exp_sec > now_sec
-          && crypto.secure_compare(<<given_state:utf8>>, <<
-            expected_state:utf8,
-          >>)
+        Error(_) -> Error(Nil)
+        Ok(#(expected_state, exp_sec, invite)) ->
+          case
+            exp_sec > now_sec
+            && crypto.secure_compare(<<given_state:utf8>>, <<
+              expected_state:utf8,
+            >>)
+          {
+            True -> Ok(invite)
+            False -> Error(Nil)
+          }
       }
     }
   }
@@ -205,12 +225,14 @@ pub fn verify_oauth_state_cookie(
 pub fn mint_session_cookie(
   cfg: AuthConfig,
   subject: String,
+  login: String,
   method: String,
   now_sec: Int,
 ) -> String {
   let exp_sec = now_sec + session_ttl_seconds
   let base_fields = [
     #("sub", json.string(subject)),
+    #("login", json.string(login)),
     #("method", json.string(method)),
     #("exp", json.int(exp_sec)),
   ]
@@ -226,12 +248,14 @@ pub fn verify_session_cookie_value(
   cfg: AuthConfig,
   cookie_val: String,
   now_sec: Int,
+  is_known_member: fn(String) -> Bool,
 ) -> Option(SessionUser) {
   case verify_value(cfg.session_key, "session-v1", cookie_val) {
     Error(_) -> None
     Ok(payload) -> {
       let dec = {
         use subject <- decode.field("sub", decode.string)
+        use login <- decode.field("login", decode.string)
         use method <- decode.field("method", decode.string)
         use exp_sec <- decode.field("exp", decode.int)
         use tfp <- decode.optional_field(
@@ -239,7 +263,7 @@ pub fn verify_session_cookie_value(
           None,
           decode.optional(decode.string),
         )
-        decode.success(#(SessionUser(subject:, method:, exp_sec:), tfp))
+        decode.success(#(SessionUser(subject:, login:, method:, exp_sec:), tfp))
       }
       case json.parse(payload, dec) {
         Error(_) -> None
@@ -263,7 +287,11 @@ pub fn verify_session_cookie_value(
                   }
                 "github" ->
                   case
-                    has_github(cfg) && is_github_user_allowed(cfg, user.subject)
+                    has_github(cfg)
+                    && {
+                      is_github_user_allowed(cfg, user.login)
+                      || is_known_member(user.subject)
+                    }
                   {
                     True -> Some(user)
                     False -> None
@@ -296,37 +324,51 @@ pub fn extract_cookie(cookie_header: String, name: String) -> Option(String) {
   |> option.from_result
 }
 
-pub fn authenticate_request(
+pub fn authenticate_principal(
   req: Request(body),
   cfg: AuthConfig,
-) -> Result(Option(SessionUser), String) {
-  case is_required(cfg) {
-    False -> Ok(None)
-    True ->
-      case request.get_header(req, "authorization") {
-        Ok(header) -> {
-          let trimmed = string.trim(header)
-          case string.starts_with(trimmed, "Bearer ") {
-            True -> {
-              let given = string.drop_start(trimmed, 7)
-              case verify_token_secret(cfg, given) {
-                True -> Ok(Some(SessionUser("token", "token", 0)))
-                False -> Error("invalid bearer token")
+  verify_mcp_token: fn(String) -> Option(#(String, String)),
+  is_known_member: fn(String) -> Bool,
+) -> Result(Principal, String) {
+  case request.get_header(req, "authorization") {
+    Ok(header) -> {
+      let trimmed = string.trim(header)
+      case string.starts_with(trimmed, "Bearer ") {
+        True -> {
+          let given = string.drop_start(trimmed, 7)
+          case verify_token_secret(cfg, given) {
+            True -> Ok(GlobalToken)
+            False ->
+              case verify_mcp_token(given) {
+                Some(#(ws_id, tok_id)) ->
+                  Ok(ScopedMcp(workspace_id: ws_id, token_id: tok_id))
+                None -> Error("invalid bearer token")
               }
-            }
-            False -> Error("expected Authorization: Bearer <token>")
           }
         }
-        Error(_) ->
+        False -> Error("expected Authorization: Bearer <token>")
+      }
+    }
+    Error(_) ->
+      case is_required(cfg) {
+        False -> Ok(LocalAdmin)
+        True ->
           case request.get_header(req, "cookie") {
             Ok(cookie_hdr) ->
               case extract_cookie(cookie_hdr, session_cookie_name) {
                 Some(raw_val) ->
                   case
-                    verify_session_cookie_value(cfg, raw_val, now_ms() / 1000)
+                    verify_session_cookie_value(
+                      cfg,
+                      raw_val,
+                      now_ms() / 1000,
+                      is_known_member,
+                    )
                   {
-                    Some(user) -> Ok(Some(user))
-                    None -> Error("session expired or invalid")
+                    Some(SessionUser(method: "token", ..)) -> Ok(GlobalToken)
+                    Some(SessionUser(subject:, login:, method: "github", ..)) ->
+                      Ok(User(user_id: subject, login:))
+                    _ -> Error("session expired or invalid")
                   }
                 None -> Error("authentication required")
               }
@@ -425,7 +467,7 @@ pub fn exchange_github_code(
   cfg: AuthConfig,
   code: String,
   redirect_uri: String,
-) -> Result(String, String) {
+) -> Result(GithubIdentity, String) {
   case cfg.github_client_id, cfg.github_client_secret {
     Some(client_id), Some(client_secret) -> {
       let token_url =
@@ -463,7 +505,7 @@ pub fn exchange_github_code(
             json.parse(resp.body, decode.at(["access_token"], decode.string))
           {
             Error(_) -> Error("oauth_failed")
-            Ok(gh_token) -> fetch_github_login(cfg, gh_token)
+            Ok(gh_token) -> fetch_github_identity(cfg, gh_token)
           }
       }
     }
@@ -471,10 +513,10 @@ pub fn exchange_github_code(
   }
 }
 
-fn fetch_github_login(
+fn fetch_github_identity(
   cfg: AuthConfig,
   gh_token: String,
-) -> Result(String, String) {
+) -> Result(GithubIdentity, String) {
   let user_url = trim_trailing_slash(cfg.github_api_base) <> "/user"
   use req0 <- result.try(
     request.to(user_url) |> result.replace_error("oauth_failed"),
@@ -493,17 +535,18 @@ fn fetch_github_login(
   )
   case resp.status >= 200 && resp.status < 300 {
     False -> Error("oauth_failed")
-    True ->
-      case json.parse(resp.body, decode.at(["login"], decode.string)) {
-        Error(_) -> Error("oauth_failed")
-        Ok(raw_login) -> {
-          let login = string.trim(raw_login)
-          case is_github_user_allowed(cfg, login) {
-            True -> Ok(login)
-            False -> Error("not_allowed")
-          }
-        }
+    True -> {
+      let dec = {
+        use id <- decode.field("id", decode.int)
+        use raw_login <- decode.field("login", decode.string)
+        decode.success(#(id, string.trim(raw_login)))
       }
+      case json.parse(resp.body, dec) {
+        Ok(#(id, login)) if id > 0 && login != "" ->
+          Ok(GithubIdentity(user_id: "gh:" <> int.to_string(id), login:))
+        _ -> Error("oauth_failed")
+      }
+    }
   }
 }
 

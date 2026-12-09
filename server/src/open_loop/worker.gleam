@@ -756,6 +756,7 @@ fn do_ingest_signal(
     state.deps.hub,
     Event(
       kind: "signal.ingested",
+      workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
       payload: model.signal_to_json(saved_sig),
       at_ms: now,
@@ -822,6 +823,7 @@ fn do_create_suggestion(
     state.deps.hub,
     Event(
       kind: "suggestion.created",
+      workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
       payload: model.suggestion_to_json(saved_sug),
       at_ms: now,
@@ -874,6 +876,7 @@ fn do_select_suggestion(
       state.deps.hub,
       Event(
         kind: "suggestion.selected",
+        workspace_id: loop.workspace_id,
         loop_id: state.loop_id,
         payload: model.suggestion_to_json(saved_sug),
         at_ms: now,
@@ -980,6 +983,7 @@ fn do_create_solution(
     state.deps.hub,
     Event(
       kind: "solution.created",
+      workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
       payload: model.solution_to_json(saved_sol),
       at_ms: now,
@@ -1831,6 +1835,7 @@ fn do_report_pr(
         True -> "run.updated"
         False -> "run.opened"
       },
+      workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
       payload: model.build_run_to_json(saved_run),
       at_ms: finished,
@@ -1875,6 +1880,7 @@ fn on_build_dispatch_failed(
                 state.deps.hub,
                 Event(
                   kind: "run.failed",
+                  workspace_id: fresh_loop.workspace_id,
                   loop_id: state.loop_id,
                   payload: model.build_run_to_json(saved_run),
                   at_ms: finished,
@@ -2729,6 +2735,7 @@ fn do_create_reflection(
     state.deps.hub,
     Event(
       kind: "reflection.created",
+      workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
       payload: model.reflection_to_json(saved_ref),
       at_ms: now,
@@ -2791,6 +2798,7 @@ fn publish_loop(state: State, kind: String, loop: Loop, now: Int) -> Nil {
     state.deps.hub,
     Event(
       kind:,
+      workspace_id: loop.workspace_id,
       loop_id: loop.id,
       payload: model.loop_to_json(loop),
       at_ms: now,

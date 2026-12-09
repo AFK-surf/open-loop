@@ -1,4 +1,8 @@
 //// Live SSE event hub backed by an OTP actor.
+////
+//// Design rule: Hub fan-out is strictly non-blocking (never calls other actors
+//// inside `Publish`); workspace access filtering runs inside each subscriber's
+//// own SSE connection process on `Deliver`.
 
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/http/request.{type Request}
@@ -12,7 +16,13 @@ import gleam/otp/supervision
 import mist
 
 pub type Event {
-  Event(kind: String, loop_id: String, payload: Json, at_ms: Int)
+  Event(
+    kind: String,
+    workspace_id: String,
+    loop_id: String,
+    payload: Json,
+    at_ms: Int,
+  )
 }
 
 pub type Delivery {
@@ -116,6 +126,7 @@ pub fn frame(delivery: Delivery) -> String {
   let data =
     json.object([
       #("kind", json.string(delivery.event.kind)),
+      #("workspace_id", json.string(delivery.event.workspace_id)),
       #("loop_id", json.string(delivery.event.loop_id)),
       #("at_ms", json.int(delivery.event.at_ms)),
       #("payload", delivery.event.payload),
@@ -135,13 +146,18 @@ type SseMsg {
 }
 
 type SseState {
-  SseState(self: Subject(SseMsg), keepalive_ms: Int)
+  SseState(
+    self: Subject(SseMsg),
+    keepalive_ms: Int,
+    allow_workspace: fn(String) -> Bool,
+  )
 }
 
 pub fn stream(
   req: Request(mist.Connection),
   hub: Hub,
   keepalive_ms: Int,
+  allow_workspace: fn(String) -> Bool,
 ) -> Response(mist.ResponseData) {
   let headers =
     response.new(200)
@@ -154,11 +170,15 @@ pub fn stream(
     init: fn(self) {
       subscribe(hub, process.self(), fn(d) { process.send(self, Deliver(d)) })
       process.send(self, Tick)
-      SseState(self:, keepalive_ms:)
+      SseState(self:, keepalive_ms:, allow_workspace:)
     },
     loop: fn(state: SseState, msg, conn) {
       let sent = case msg {
-        Deliver(delivery) -> mist.send_chunk(conn, <<frame(delivery):utf8>>)
+        Deliver(delivery) ->
+          case state.allow_workspace(delivery.event.workspace_id) {
+            True -> mist.send_chunk(conn, <<frame(delivery):utf8>>)
+            False -> Ok(Nil)
+          }
         Tick -> {
           process.send_after(state.self, state.keepalive_ms, Tick)
           mist.send_chunk(conn, <<": keepalive\n\n":utf8>>)

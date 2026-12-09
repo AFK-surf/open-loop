@@ -13,15 +13,21 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import open_loop/auth.{type AuthConfig}
+import open_loop/auth.{
+  type AuthConfig, type Principal, GlobalToken, LocalAdmin, ScopedMcp, User,
+}
 import open_loop/connector.{type ConnectorHub}
 import open_loop/events.{type Hub, Event}
-import open_loop/model.{Loop, Observing}
+import open_loop/model.{type Loop, Loop, Observing}
 import open_loop/registry.{type Registry}
 import open_loop/store.{type Store}
 import open_loop/worker.{
   type WorkerError, WorkerConflict, WorkerInternal, WorkerInvalid,
   WorkerNotFound,
+}
+import open_loop/workspace.{
+  type Workspace, type WorkspaceError, type WorkspaceStore, ConnectorToken,
+  WsConflict, WsForbidden, WsInvalid, WsIoError, WsNotFound,
 }
 
 pub type Context {
@@ -30,11 +36,13 @@ pub type Context {
     hub: Hub,
     registry: Registry,
     connector: ConnectorHub,
-    connector_token: Option(String),
+    workspaces: WorkspaceStore,
     version: String,
     auth: AuthConfig,
     allowed_hosts: List(String),
     monoid_mode: String,
+    actor: Principal,
+    active_workspace: Option(String),
   )
 }
 
@@ -64,6 +72,7 @@ pub type Param {
 
 pub type Failure {
   InvalidArgument(String)
+  Forbidden(String)
   NotFound(String)
   Conflict(String)
   InternalError(String)
@@ -109,9 +118,135 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/monoid",
       success_status: 200,
-      summary: "Return connected Monoid stations, models, and outbound connector status",
+      summary: "Return connected Monoid stations, models, and outbound connector status for the active workspace",
       params: [],
       run: run_monoid_status,
+    ),
+    Op(
+      id: "workspace.list",
+      mcp_name: "workspace_list",
+      method: Get,
+      path: "/api/v1/workspaces",
+      success_status: 200,
+      summary: "List workspaces visible to the authenticated principal",
+      params: [],
+      run: run_workspace_list,
+    ),
+    Op(
+      id: "workspace.create",
+      mcp_name: "workspace_create",
+      method: Post,
+      path: "/api/v1/workspaces",
+      success_status: 201,
+      summary: "Create a new equal-member workspace",
+      params: [Param("name", Body, Str, True, "Workspace display name")],
+      run: run_workspace_create,
+    ),
+    Op(
+      id: "workspace.invite_accept",
+      mcp_name: "workspace_invite_accept",
+      method: Post,
+      path: "/api/v1/workspaces/invites/accept",
+      success_status: 200,
+      summary: "Accept a single-use workspace invite token and join as an equal member",
+      params: [Param("token", Body, Str, True, "Plaintext invite token")],
+      run: run_workspace_invite_accept,
+    ),
+    Op(
+      id: "workspace.get",
+      mcp_name: "workspace_get",
+      method: Get,
+      path: "/api/v1/workspaces/{workspace_id}",
+      success_status: 200,
+      summary: "Fetch workspace details, equal members, active invites, and scoped tokens",
+      params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
+      run: run_workspace_get,
+    ),
+    Op(
+      id: "workspace.rename",
+      mcp_name: "workspace_rename",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/rename",
+      success_status: 200,
+      summary: "Rename a workspace (any equal member)",
+      params: [
+        Param("workspace_id", Path, Str, True, "Workspace identifier"),
+        Param("name", Body, Str, True, "New workspace name"),
+      ],
+      run: run_workspace_rename,
+    ),
+    Op(
+      id: "workspace.delete",
+      mcp_name: "workspace_delete",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/delete",
+      success_status: 200,
+      summary: "Delete an empty workspace and disconnect its stations (any equal member)",
+      params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
+      run: run_workspace_delete,
+    ),
+    Op(
+      id: "workspace.member_remove",
+      mcp_name: "workspace_member_remove",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/members/remove",
+      success_status: 200,
+      summary: "Remove a member (or leave) from a workspace; cannot remove the last member",
+      params: [
+        Param("workspace_id", Path, Str, True, "Workspace identifier"),
+        Param("user_id", Body, Str, True, "Member user_id (e.g. gh:12345)"),
+      ],
+      run: run_workspace_member_remove,
+    ),
+    Op(
+      id: "workspace.invite_create",
+      mcp_name: "workspace_invite_create",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/invites",
+      success_status: 201,
+      summary: "Create a single-use 7-day workspace invite token (any equal member)",
+      params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
+      run: run_workspace_invite_create,
+    ),
+    Op(
+      id: "workspace.invite_revoke",
+      mcp_name: "workspace_invite_revoke",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/invites/{invite_id}/revoke",
+      success_status: 200,
+      summary: "Revoke a pending workspace invite (any equal member)",
+      params: [
+        Param("workspace_id", Path, Str, True, "Workspace identifier"),
+        Param("invite_id", Path, Str, True, "Invite identifier"),
+      ],
+      run: run_workspace_invite_revoke,
+    ),
+    Op(
+      id: "workspace.token_create",
+      mcp_name: "workspace_token_create",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/tokens",
+      success_status: 201,
+      summary: "Mint a per-workspace station connector (ol_conn_*) or MCP (ol_mcp_*) token",
+      params: [
+        Param("workspace_id", Path, Str, True, "Workspace identifier"),
+        Param("kind", Body, Str, True, "Token kind: connector or mcp"),
+        Param("label", Body, Str, False, "Optional human-readable label"),
+      ],
+      run: run_workspace_token_create,
+    ),
+    Op(
+      id: "workspace.token_revoke",
+      mcp_name: "workspace_token_revoke",
+      method: Post,
+      path: "/api/v1/workspaces/{workspace_id}/tokens/{token_id}/revoke",
+      success_status: 200,
+      summary: "Revoke a workspace token and immediately disconnect active connector stations",
+      params: [
+        Param("workspace_id", Path, Str, True, "Workspace identifier"),
+        Param("token_id", Path, Str, True, "Token identifier"),
+      ],
+      run: run_workspace_token_revoke,
     ),
     Op(
       id: "template.list",
@@ -567,30 +702,417 @@ fn run_health(
   ))
 }
 
+pub fn can_access_workspace_principal(
+  ws: WorkspaceStore,
+  actor: Principal,
+  ws_id: String,
+) -> Bool {
+  case actor {
+    LocalAdmin | GlobalToken -> True
+    ScopedMcp(scoped_ws, tok_id) ->
+      scoped_ws == ws_id && workspace.is_token_active(ws, scoped_ws, tok_id)
+    User(user_id, _) -> workspace.is_member(ws, ws_id, user_id)
+  }
+}
+
+fn can_access_workspace(ctx: Context, ws_id: String) -> Bool {
+  can_access_workspace_principal(ctx.workspaces, ctx.actor, ws_id)
+}
+
+fn require_not_scoped_mcp(ctx: Context) -> Result(Nil, Failure) {
+  case ctx.actor {
+    ScopedMcp(_, _) ->
+      Error(Forbidden(
+        "scoped MCP tokens cannot manage workspace settings, members, invites, or tokens",
+      ))
+    _ -> Ok(Nil)
+  }
+}
+
+fn actor_creator_id(ctx: Context) -> String {
+  case ctx.actor {
+    User(user_id, _) -> user_id
+    GlobalToken -> "token"
+    LocalAdmin -> "local"
+    ScopedMcp(_, tok_id) -> tok_id
+  }
+}
+
+fn resolve_workspace_id(ctx: Context) -> Result(String, Failure) {
+  case ctx.actor {
+    ScopedMcp(ws_id, _) ->
+      case ctx.active_workspace {
+        Some(req_ws) if req_ws != ws_id ->
+          Error(Forbidden("token is scoped to workspace " <> ws_id))
+        _ -> Ok(ws_id)
+      }
+    User(user_id, _) ->
+      case ctx.active_workspace {
+        Some(ws_id) ->
+          case workspace.is_member(ctx.workspaces, ws_id, user_id) {
+            True -> Ok(ws_id)
+            False -> Error(Forbidden("not a member of workspace " <> ws_id))
+          }
+        None ->
+          case workspace.list_for_user(ctx.workspaces, user_id) {
+            [first, ..] -> Ok(first.id)
+            [] ->
+              Error(Forbidden(
+                "no workspace membership; create or join a workspace",
+              ))
+          }
+      }
+    LocalAdmin | GlobalToken ->
+      case ctx.active_workspace {
+        Some(ws_id) ->
+          case workspace.get(ctx.workspaces, ws_id) {
+            Ok(_) -> Ok(ws_id)
+            Error(e) -> Error(map_ws_error(e))
+          }
+        None ->
+          workspace.ensure_local(ctx.workspaces)
+          |> result.map(fn(w) { w.id })
+          |> result.map_error(map_ws_error)
+      }
+  }
+}
+
+fn authorize_workspace(
+  ctx: Context,
+  ws_id: String,
+) -> Result(Workspace, Failure) {
+  case ctx.actor {
+    ScopedMcp(scoped_ws, _) if scoped_ws != ws_id ->
+      Error(Forbidden("token is scoped to workspace " <> scoped_ws))
+    _ ->
+      case workspace.get(ctx.workspaces, ws_id) {
+        Error(e) -> Error(map_ws_error(e))
+        Ok(w) ->
+          case can_access_workspace(ctx, w.id) {
+            True -> Ok(w)
+            False -> Error(NotFound("workspace not found"))
+          }
+      }
+  }
+}
+
+fn authorize_loop(ctx: Context, loop_id: String) -> Result(Loop, Failure) {
+  use loop <- result.try(
+    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
+  )
+  case can_access_workspace(ctx, loop.workspace_id) {
+    True -> Ok(loop)
+    False -> Error(NotFound("resource not found"))
+  }
+}
+
+fn trim_trailing_slash(s: String) -> String {
+  case string.ends_with(s, "/") {
+    True -> trim_trailing_slash(string.drop_end(s, 1))
+    False -> s
+  }
+}
+
 fn run_monoid_status(
   ctx: Context,
   _args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  let stations = connector.list_stations(ctx.connector)
   let connect_url = case ctx.auth.public_url {
-    Some(url) -> {
-      let clean = case string.ends_with(url, "/") {
-        True -> string.drop_end(url, 1)
-        False -> url
-      }
-      json.string(clean)
-    }
+    Some(url) -> json.string(trim_trailing_slash(url))
     None -> json.null()
+  }
+  case resolve_workspace_id(ctx) {
+    Error(Forbidden(_)) if ctx.active_workspace == None ->
+      Ok(OpResult(
+        status: 200,
+        body: json.object([
+          #("workspace_id", json.null()),
+          #("mode", json.string(ctx.monoid_mode)),
+          #("connected", json.bool(False)),
+          #("station_count", json.int(0)),
+          #("stations", json.array([], connector.station_info_to_json)),
+          #("public_url", connect_url),
+          #("connect_path", json.string("/v1/connect")),
+        ]),
+      ))
+    Error(e) -> Error(e)
+    Ok(ws_id) -> {
+      let stations = connector.list_stations_for_workspace(ctx.connector, ws_id)
+      Ok(OpResult(
+        status: 200,
+        body: json.object([
+          #("workspace_id", json.string(ws_id)),
+          #("mode", json.string(ctx.monoid_mode)),
+          #("connected", json.bool(stations != [])),
+          #("station_count", json.int(list.length(stations))),
+          #("stations", json.array(stations, connector.station_info_to_json)),
+          #("public_url", connect_url),
+          #("connect_path", json.string("/v1/connect")),
+        ]),
+      ))
+    }
+  }
+}
+
+fn run_workspace_list(
+  ctx: Context,
+  _args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  let items = case ctx.actor {
+    User(user_id, _) -> workspace.list_for_user(ctx.workspaces, user_id)
+    ScopedMcp(ws_id, _) ->
+      case workspace.get(ctx.workspaces, ws_id) {
+        Ok(w) -> [w]
+        Error(_) -> []
+      }
+    LocalAdmin | GlobalToken ->
+      case workspace.list_all(ctx.workspaces) {
+        [] ->
+          case workspace.ensure_local(ctx.workspaces) {
+            Ok(w) -> [w]
+            Error(_) -> []
+          }
+        all_ws -> all_ws
+      }
   }
   Ok(OpResult(
     status: 200,
     body: json.object([
-      #("mode", json.string(ctx.monoid_mode)),
-      #("connected", json.bool(stations != [])),
-      #("station_count", json.int(list.length(stations))),
-      #("stations", json.array(stations, connector.station_info_to_json)),
-      #("public_url", connect_url),
-      #("connect_path", json.string("/v1/connect")),
+      #("workspaces", json.array(items, workspace.summary_to_json)),
+    ]),
+  ))
+}
+
+fn run_workspace_create(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use name <- result.try(req_string_bounded(args, "name", 80))
+  let #(creator_id, creator_login) = case ctx.actor {
+    User(uid, login) -> #(uid, login)
+    _ -> #("", "")
+  }
+  use created <- result.try(
+    workspace.create(ctx.workspaces, name, creator_id, creator_login)
+    |> result.map_error(map_ws_error),
+  )
+  Ok(OpResult(
+    status: 201,
+    body: json.object([#("workspace", workspace.detail_to_json(created))]),
+  ))
+}
+
+fn run_workspace_get(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use w <- result.try(authorize_workspace(ctx, ws_id))
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("workspace", workspace.detail_to_json(w))]),
+  ))
+}
+
+fn run_workspace_rename(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use name <- result.try(req_string_bounded(args, "name", 80))
+  use updated <- result.try(
+    workspace.rename(ctx.workspaces, ws_id, name)
+    |> result.map_error(map_ws_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("workspace", workspace.detail_to_json(updated))]),
+  ))
+}
+
+fn run_workspace_delete(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use loops <- result.try(
+    store.list_loops(ctx.store) |> result.map_error(map_store_error),
+  )
+  case list.any(loops, fn(l) { l.workspace_id == ws_id }) {
+    True -> Error(Conflict("cannot delete workspace while loops exist in it"))
+    False -> {
+      use _ <- result.try(
+        workspace.delete(ctx.workspaces, ws_id)
+        |> result.map_error(map_ws_error),
+      )
+      connector.disconnect_workspace(ctx.connector, ws_id)
+      Ok(OpResult(
+        status: 200,
+        body: json.object([
+          #("deleted", json.bool(True)),
+          #("workspace_id", json.string(ws_id)),
+        ]),
+      ))
+    }
+  }
+}
+
+fn run_workspace_member_remove(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use target_uid <- result.try(req_string_bounded(args, "user_id", 96))
+  use #(updated, revoked_conn_ids) <- result.try(
+    workspace.remove_member(ctx.workspaces, ws_id, target_uid)
+    |> result.map_error(map_ws_error),
+  )
+  list.each(revoked_conn_ids, fn(tid) {
+    connector.disconnect_token(ctx.connector, tid)
+  })
+  Ok(OpResult(
+    status: 200,
+    body: json.object([#("workspace", workspace.detail_to_json(updated))]),
+  ))
+}
+
+fn run_workspace_invite_create(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use #(inv, plaintext) <- result.try(
+    workspace.create_invite(ctx.workspaces, ws_id, actor_creator_id(ctx))
+    |> result.map_error(map_ws_error),
+  )
+  let invite_url =
+    json.nullable(ctx.auth.public_url, fn(url) {
+      json.string(trim_trailing_slash(url) <> "/?invite=" <> plaintext)
+    })
+  Ok(OpResult(
+    status: 201,
+    body: json.object([
+      #("invite", workspace.invite_to_json(inv)),
+      #("token", json.string(plaintext)),
+      #("invite_url", invite_url),
+    ]),
+  ))
+}
+
+fn run_workspace_invite_accept(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use token <- result.try(req_string_bounded(args, "token", 200))
+  case ctx.actor {
+    User(user_id, login) -> {
+      use joined <- result.try(
+        workspace.accept_invite(ctx.workspaces, token, user_id, login)
+        |> result.map_error(map_ws_error),
+      )
+      Ok(OpResult(
+        status: 200,
+        body: json.object([#("workspace", workspace.detail_to_json(joined))]),
+      ))
+    }
+    _ ->
+      Error(Forbidden(
+        "sign in with a user account to accept a workspace invite",
+      ))
+  }
+}
+
+fn run_workspace_invite_revoke(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use invite_id <- result.try(req_string_bounded(args, "invite_id", 96))
+  use _ <- result.try(
+    workspace.revoke_invite(ctx.workspaces, ws_id, invite_id)
+    |> result.map_error(map_ws_error),
+  )
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("revoked", json.bool(True)),
+      #("invite_id", json.string(invite_id)),
+    ]),
+  ))
+}
+
+fn run_workspace_token_create(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use kind_raw <- result.try(req_string_bounded(args, "kind", 32))
+  use kind <- result.try(
+    workspace.token_kind_from_string(kind_raw)
+    |> result.map_error(InvalidArgument),
+  )
+  use label_opt <- result.try(opt_string(args, "label"))
+  let label = label_opt |> option.unwrap("")
+  use #(tok, plaintext) <- result.try(
+    workspace.create_token(
+      ctx.workspaces,
+      ws_id,
+      kind,
+      label,
+      actor_creator_id(ctx),
+    )
+    |> result.map_error(map_ws_error),
+  )
+  let connect_command = case kind, ctx.auth.public_url {
+    ConnectorToken, Some(url) ->
+      json.string("comma " <> trim_trailing_slash(url) <> " " <> plaintext)
+    _, _ -> json.null()
+  }
+  Ok(OpResult(
+    status: 201,
+    body: json.object([
+      #("token_info", workspace.token_to_json(tok)),
+      #("token", json.string(plaintext)),
+      #("connect_command", connect_command),
+    ]),
+  ))
+}
+
+fn run_workspace_token_revoke(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
+  use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
+  use _ <- result.try(authorize_workspace(ctx, ws_id))
+  use token_id <- result.try(req_string_bounded(args, "token_id", 96))
+  use kind <- result.try(
+    workspace.revoke_token(ctx.workspaces, ws_id, token_id)
+    |> result.map_error(map_ws_error),
+  )
+  case kind {
+    ConnectorToken -> connector.disconnect_token(ctx.connector, token_id)
+    workspace.McpToken -> Nil
+  }
+  Ok(OpResult(
+    status: 200,
+    body: json.object([
+      #("revoked", json.bool(True)),
+      #("token_id", json.string(token_id)),
     ]),
   ))
 }
@@ -614,19 +1136,31 @@ fn run_loop_list(
   ctx: Context,
   _args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  use loops <- result.try(
-    store.list_loops(ctx.store) |> result.map_error(map_store_error),
-  )
-  Ok(OpResult(
-    status: 200,
-    body: json.object([#("loops", json.array(loops, model.loop_to_json))]),
-  ))
+  case resolve_workspace_id(ctx) {
+    Error(Forbidden(_)) if ctx.active_workspace == None ->
+      Ok(OpResult(
+        status: 200,
+        body: json.object([#("loops", json.array([], model.loop_to_json))]),
+      ))
+    Error(e) -> Error(e)
+    Ok(ws_id) -> {
+      use loops <- result.try(
+        store.list_loops(ctx.store) |> result.map_error(map_store_error),
+      )
+      let scoped = list.filter(loops, fn(l) { l.workspace_id == ws_id })
+      Ok(OpResult(
+        status: 200,
+        body: json.object([#("loops", json.array(scoped, model.loop_to_json))]),
+      ))
+    }
+  }
 }
 
 fn run_loop_create(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
+  use ws_id <- result.try(resolve_workspace_id(ctx))
   use name <- result.try(req_string_bounded(args, "name", 120))
   use repo_raw <- result.try(req_string_bounded(args, "repo", 160))
   use repo <- result.try(
@@ -685,6 +1219,7 @@ fn run_loop_create(
   let loop =
     Loop(
       id:,
+      workspace_id: ws_id,
       name: string.trim(name),
       repo:,
       base_branch:,
@@ -723,6 +1258,7 @@ fn run_loop_create(
     ctx.hub,
     Event(
       kind: "loop.created",
+      workspace_id: saved.workspace_id,
       loop_id: saved.id,
       payload: model.loop_to_json(saved),
       at_ms: now,
@@ -739,9 +1275,7 @@ fn run_loop_get(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
-  use loop <- result.try(
-    store.get_loop(ctx.store, id) |> result.map_error(map_store_error),
-  )
+  use loop <- result.try(authorize_loop(ctx, id))
   use signals <- result.try(
     store.list_signals(ctx.store, id) |> result.map_error(map_store_error),
   )
@@ -776,6 +1310,7 @@ fn run_loop_pause(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, id))
   use w <- result.try(
     registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
   )
@@ -791,6 +1326,7 @@ fn run_loop_resume(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, id))
   use w <- result.try(
     registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
   )
@@ -808,6 +1344,7 @@ fn run_loop_advance(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, id))
   use w <- result.try(
     registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
   )
@@ -838,6 +1375,7 @@ fn run_signal_ingest(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use source_opt <- result.try(opt_string(args, "source"))
   let source = source_opt |> option.unwrap("agent") |> string.lowercase
   use _ <- result.try(case source {
@@ -883,9 +1421,7 @@ fn run_signal_list(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  use _ <- result.try(
-    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
-  )
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use signals <- result.try(
     store.list_signals(ctx.store, loop_id) |> result.map_error(map_store_error),
   )
@@ -901,9 +1437,7 @@ fn run_suggestion_list(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  use _ <- result.try(
-    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
-  )
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use items <- result.try(
     store.list_suggestions(ctx.store, loop_id)
     |> result.map_error(map_store_error),
@@ -921,6 +1455,7 @@ fn run_suggestion_create(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use title <- result.try(req_string_bounded(args, "title", 200))
   use rationale <- result.try(req_string_bounded(args, "rationale", 1000))
   use expected_impact <- result.try(req_string_bounded(
@@ -960,6 +1495,7 @@ fn run_suggestion_select(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use suggestion_id <- result.try(req_string_bounded(args, "suggestion_id", 96))
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
@@ -983,6 +1519,7 @@ fn run_solution_create(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use suggestion_id <- result.try(opt_string(args, "suggestion_id"))
   use title <- result.try(req_string_bounded(args, "title", 200))
   use summary <- result.try(req_string_bounded(args, "summary", 1000))
@@ -1024,9 +1561,7 @@ fn run_solution_list(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  use _ <- result.try(
-    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
-  )
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use items <- result.try(
     store.list_solutions(ctx.store, loop_id)
     |> result.map_error(map_store_error),
@@ -1044,6 +1579,7 @@ fn run_solution_approve(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use solution_id <- result.try(req_string_bounded(args, "solution_id", 96))
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
@@ -1067,9 +1603,7 @@ fn run_run_list(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  use _ <- result.try(
-    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
-  )
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use items <- result.try(
     store.list_runs(ctx.store, loop_id) |> result.map_error(map_store_error),
   )
@@ -1084,6 +1618,7 @@ fn run_report_pr(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
   use pr_url <- result.try(req_string_bounded(args, "pr_url", 400))
   use pr_number <- result.try(opt_int(args, "pr_number"))
@@ -1122,6 +1657,7 @@ fn run_record_merge(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
   use commit_sha <- result.try(opt_string(args, "commit_sha"))
   use w <- result.try(
@@ -1143,9 +1679,7 @@ fn run_reflection_list(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
-  use _ <- result.try(
-    store.get_loop(ctx.store, loop_id) |> result.map_error(map_store_error),
-  )
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use items <- result.try(
     store.list_reflections(ctx.store, loop_id)
     |> result.map_error(map_store_error),
@@ -1163,6 +1697,7 @@ fn run_reflection_create(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
+  use _ <- result.try(authorize_loop(ctx, loop_id))
   use learning <- result.try(req_string_bounded(args, "learning", 1000))
   use next_action <- result.try(req_string_bounded(args, "next_action", 500))
   use metric_after <- result.try(opt_int(args, "metric_after"))
@@ -1520,9 +2055,20 @@ fn match_segments(
 pub fn failure_info(f: Failure) -> #(Int, String, String) {
   case f {
     InvalidArgument(m) -> #(400, "invalid_argument", m)
+    Forbidden(m) -> #(403, "forbidden", m)
     NotFound(m) -> #(404, "not_found", m)
     Conflict(m) -> #(409, "conflict", m)
     InternalError(m) -> #(500, "internal_error", m)
+  }
+}
+
+fn map_ws_error(e: WorkspaceError) -> Failure {
+  case e {
+    WsNotFound(m) -> NotFound(m)
+    WsForbidden(m) -> Forbidden(m)
+    WsInvalid(m) -> InvalidArgument(m)
+    WsConflict(m) -> Conflict(m)
+    WsIoError(m) -> InternalError(m)
   }
 }
 

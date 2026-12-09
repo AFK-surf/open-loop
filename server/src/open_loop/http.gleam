@@ -1,7 +1,8 @@
 //// HTTP server with clean middleware:
-////   1. Optional Bearer token / HttpOnly HMAC session cookie auth (token + GitHub OAuth)
-////   2. Same-origin Origin + Sec-Fetch-Site check + JSON Content-Type guard on non-empty bodies
-////   3. Strict /api/v1/* dispatch through ops.gleam (plus /api/v1/auth/* and /api/v1/events)
+////   1. Principal auth: GitHub OAuth session, global token, or per-workspace
+////      `ol_mcp_*` Bearer token; per-workspace `ol_conn_*` for `/v1/connect`.
+////   2. Same-origin Origin + Sec-Fetch-Site check + JSON Content-Type guard.
+////   3. Strict workspace-scoped /api/v1/*, /mcp, and /api/v1/events dispatch.
 
 import gleam/bytes_tree
 import gleam/dict
@@ -13,14 +14,16 @@ import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/uri
 import mist
-import open_loop/auth
+import open_loop/auth.{type Principal, GlobalToken, LocalAdmin, ScopedMcp, User}
 import open_loop/connector
 import open_loop/events
-import open_loop/ops.{type Context, McpAccepted, McpJson}
+import open_loop/ops.{type Context, Context, McpAccepted, McpJson}
+import open_loop/workspace
 import wisp
 import wisp/wisp_mist
 
@@ -36,8 +39,14 @@ pub fn serve(
         check_host(req, ctx),
         connector.verify_connector_auth(
           req,
-          ctx.connector_token,
           auth.is_required(ctx.auth),
+          fn(tok) {
+            workspace.verify_token(
+              ctx.workspaces,
+              tok,
+              workspace.ConnectorToken,
+            )
+          },
         )
       {
         Error(resp), _ ->
@@ -47,23 +56,49 @@ pub fn serve(
             "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
           )
         Ok(_), Error(msg) -> mist_json_error(401, "unauthorized", msg)
-        Ok(_), Ok(_) -> connector.handle_ws(req, ctx.connector, ctx.hub)
+        Ok(_), Ok(#(ws_id, token_id)) ->
+          connector.handle_ws(req, ctx.connector, ctx.hub, ws_id, token_id)
       }
     Get, ["api", "v1", "events"] ->
-      case check_host(req, ctx), check_auth(req, ctx) {
+      case check_host(req, ctx), authenticate_req(req, ctx) {
         Error(resp), _ ->
           mist_json_error(
             resp.status,
             "forbidden",
             "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
           )
-        Ok(_), Error(resp) ->
-          mist_json_error(
-            resp.status,
-            "unauthorized",
-            "authentication required",
-          )
-        Ok(_), Ok(_) -> events.stream(req, ctx.hub, 15_000)
+        Ok(_), Error(msg) -> mist_json_error(401, "unauthorized", msg)
+        Ok(_), Ok(principal) -> {
+          let req_ws = extract_events_workspace(req)
+          let allowed = case req_ws {
+            None -> True
+            Some(ws_id) ->
+              ops.can_access_workspace_principal(
+                ctx.workspaces,
+                principal,
+                ws_id,
+              )
+          }
+          case allowed {
+            False ->
+              mist_json_error(403, "forbidden", "workspace access denied")
+            True -> {
+              let allow_ws = fn(ev_ws: String) {
+                let matches_filter = case req_ws {
+                  None -> True
+                  Some(target) -> ev_ws == target
+                }
+                matches_filter
+                && ops.can_access_workspace_principal(
+                  ctx.workspaces,
+                  principal,
+                  ev_ws,
+                )
+              }
+              events.stream(req, ctx.hub, 15_000, allow_ws)
+            }
+          }
+        }
       }
     _, _ -> wisp_mist.handler(handle_wisp(_, ctx), secret_key_base)(req)
   }
@@ -99,9 +134,15 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
     Get, ["api", "v1", "auth", "github", "callback"] ->
       handle_auth_github_callback(req, ctx)
     Post, ["mcp"] -> {
-      use _ <- guard_mutation(req, ctx)
+      use principal <- guard_mutation(req, ctx)
       use body <- wisp.require_string_body(req)
-      case ops.handle_mcp_request(ctx, body) {
+      let req_ctx =
+        Context(
+          ..ctx,
+          actor: principal,
+          active_workspace: extract_workspace_header(req),
+        )
+      case ops.handle_mcp_request(req_ctx, body) {
         McpAccepted -> wisp.response(202)
         McpJson(status, reply) ->
           wisp.json_response(json.to_string(reply), status)
@@ -131,19 +172,25 @@ fn dispatch_op(
       let auth_needed = op.id != "health.get"
       let check = case auth_needed {
         True -> check_auth(req, ctx)
-        False -> Ok(Nil)
+        False -> Ok(LocalAdmin)
       }
       case check {
         Error(resp) -> resp
-        Ok(_) ->
+        Ok(principal) -> {
+          let req_ctx =
+            Context(
+              ..ctx,
+              actor: principal,
+              active_workspace: extract_workspace_header(req),
+            )
           case req.method {
-            Get -> run_matched_op(op, ctx, path_params, dict.new())
+            Get -> run_matched_op(op, req_ctx, path_params, dict.new())
             _ -> {
               use _ <- guard_same_origin(req)
               use body_str <- wisp.require_string_body(req)
-              // Only an exact 0-byte empty body is exempt from Content-Type: application/json.
+              // Only exact 0-byte empty body is exempt from JSON Content-Type.
               case body_str {
-                "" -> run_matched_op(op, ctx, path_params, dict.new())
+                "" -> run_matched_op(op, req_ctx, path_params, dict.new())
                 non_empty ->
                   case check_json_content_type(req) {
                     Error(resp) -> resp
@@ -161,12 +208,13 @@ fn dispatch_op(
                             "invalid JSON request body",
                           )
                         Ok(body_args) ->
-                          run_matched_op(op, ctx, path_params, body_args)
+                          run_matched_op(op, req_ctx, path_params, body_args)
                       }
                   }
               }
             }
           }
+        }
       }
     }
   }
@@ -194,11 +242,11 @@ fn run_matched_op(
 fn guard_mutation(
   req: wisp.Request,
   ctx: Context,
-  next: fn(Nil) -> wisp.Response,
+  next: fn(Principal) -> wisp.Response,
 ) -> wisp.Response {
   case check_auth(req, ctx) {
     Error(resp) -> resp
-    Ok(_) -> guard_origin_and_json(req, next)
+    Ok(principal) -> guard_origin_and_json(req, fn(_) { next(principal) })
   }
 }
 
@@ -224,8 +272,6 @@ fn guard_origin_and_json(
 }
 
 fn check_host(req: Request(body), ctx: Context) -> Result(Nil, wisp.Response) {
-  // Authenticated deployments trust any Host header (LAN / Tailscale / reverse proxy).
-  // Tokenless local mode protects against browser DNS-rebinding by allowing loopback + OPEN_LOOP_ALLOWED_HOSTS.
   case auth.is_required(ctx.auth) {
     True -> Ok(Nil)
     False ->
@@ -269,23 +315,144 @@ fn is_trusted_local_host(host: String, allowed_hosts: List(String)) -> Bool {
   || list.any(allowed_hosts, fn(h) { h == host })
 }
 
-fn check_auth(req: Request(body), ctx: Context) -> Result(Nil, wisp.Response) {
-  case auth.authenticate_request(req, ctx.auth) {
-    Ok(_) -> Ok(Nil)
+fn extract_workspace_header(req: Request(body)) -> Option(String) {
+  case request.get_header(req, "x-open-loop-workspace") {
+    Ok(raw) ->
+      case string.trim(raw) {
+        "" -> None
+        ws -> Some(ws)
+      }
+    Error(_) -> None
+  }
+}
+
+fn extract_events_workspace(req: Request(body)) -> Option(String) {
+  let from_query = case req.query {
+    None -> None
+    Some(q) ->
+      uri.parse_query(q)
+      |> result.unwrap([])
+      |> list.key_find("workspace")
+      |> result.map(string.trim)
+      |> result.try(fn(s) {
+        case s {
+          "" -> Error(Nil)
+          v -> Ok(v)
+        }
+      })
+      |> option.from_result
+  }
+  option.or(from_query, extract_workspace_header(req))
+}
+
+fn authenticate_req(
+  req: Request(body),
+  ctx: Context,
+) -> Result(Principal, String) {
+  auth.authenticate_principal(
+    req,
+    ctx.auth,
+    fn(tok) { workspace.verify_token(ctx.workspaces, tok, workspace.McpToken) },
+    fn(uid) { workspace.is_known_member(ctx.workspaces, uid) },
+  )
+}
+
+fn check_auth(
+  req: Request(body),
+  ctx: Context,
+) -> Result(Principal, wisp.Response) {
+  case authenticate_req(req, ctx) {
+    Ok(p) -> Ok(p)
     Error(msg) -> Error(json_error(401, "unauthorized", msg))
+  }
+}
+
+fn workspaces_for_principal(
+  ctx: Context,
+  principal: Principal,
+) -> List(workspace.Workspace) {
+  case principal {
+    User(user_id, _) -> workspace.list_for_user(ctx.workspaces, user_id)
+    ScopedMcp(ws_id, _) ->
+      case workspace.get(ctx.workspaces, ws_id) {
+        Ok(w) -> [w]
+        Error(_) -> []
+      }
+    LocalAdmin | GlobalToken ->
+      case workspace.list_all(ctx.workspaces) {
+        [] ->
+          case workspace.ensure_local(ctx.workspaces) {
+            Ok(w) -> [w]
+            Error(_) -> []
+          }
+        all_ws -> all_ws
+      }
+  }
+}
+
+fn pick_active_workspace(
+  requested: Option(String),
+  ws_list: List(workspace.Workspace),
+) -> Option(String) {
+  let valid_req = case requested {
+    Some(id) ->
+      case list.any(ws_list, fn(w) { w.id == id }) {
+        True -> Some(id)
+        False -> None
+      }
+    None -> None
+  }
+  case valid_req {
+    Some(id) -> Some(id)
+    None ->
+      case ws_list {
+        [first, ..] -> Some(first.id)
+        [] -> None
+      }
   }
 }
 
 fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
   let required = auth.is_required(ctx.auth)
-  let #(authed, user_json) = case required {
-    False -> #(True, json.null())
-    True ->
-      case auth.authenticate_request(req, ctx.auth) {
-        Ok(Some(u)) -> #(True, json.string(u.subject))
-        Ok(None) -> #(True, json.null())
-        Error(_) -> #(False, json.null())
+  let req_ws = extract_workspace_header(req)
+  let #(authed, user_json, user_id_json, ws_list, active_ws) = case
+    authenticate_req(req, ctx)
+  {
+    Error(_) -> #(False, json.null(), json.null(), [], None)
+    Ok(principal) -> {
+      let ws_items = workspaces_for_principal(ctx, principal)
+      let active = pick_active_workspace(req_ws, ws_items)
+      case principal {
+        LocalAdmin -> #(
+          True,
+          json.null(),
+          json.string("local"),
+          ws_items,
+          active,
+        )
+        GlobalToken -> #(
+          True,
+          json.string("token"),
+          json.string("token"),
+          ws_items,
+          active,
+        )
+        ScopedMcp(_, tok_id) -> #(
+          True,
+          json.string("mcp"),
+          json.string(tok_id),
+          ws_items,
+          active,
+        )
+        User(uid, login) -> #(
+          True,
+          json.string(login),
+          json.string(uid),
+          ws_items,
+          active,
+        )
       }
+    }
   }
   wisp.json_response(
     json.to_string(
@@ -293,7 +460,10 @@ fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
         #("auth_required", json.bool(required)),
         #("authenticated", json.bool(authed)),
         #("user", user_json),
+        #("user_id", user_id_json),
         #("providers", json.array(auth.providers(ctx.auth), json.string)),
+        #("workspaces", json.array(ws_list, workspace.summary_to_json)),
+        #("active_workspace", json.nullable(active_ws, json.string)),
       ]),
     ),
     200,
@@ -327,6 +497,7 @@ fn handle_auth_session(req: wisp.Request, ctx: Context) -> wisp.Response {
               let cookie_val =
                 auth.mint_session_cookie(
                   ctx.auth,
+                  "token",
                   "token",
                   "token",
                   auth.now_ms() / 1000,
@@ -376,6 +547,17 @@ fn handle_auth_github(req: wisp.Request, ctx: Context) -> wisp.Response {
       json_error(404, "not_found", "GitHub OAuth is not configured")
       |> response.set_header("cache-control", "no-store")
     True -> {
+      let query = wisp.get_query(req)
+      let invite =
+        list.key_find(query, "invite")
+        |> result.map(string.trim)
+        |> result.try(fn(s) {
+          case s {
+            "" -> Error(Nil)
+            v -> Ok(v)
+          }
+        })
+        |> option.from_result
       let state = auth.random_hex(24)
       let redirect_uri =
         auth.public_origin(req, ctx.auth) <> "/api/v1/auth/github/callback"
@@ -386,7 +568,12 @@ fn handle_auth_github(req: wisp.Request, ctx: Context) -> wisp.Response {
         Ok(target_url) -> {
           let secure = auth.is_https_request(req, ctx.auth)
           let signed_state =
-            auth.mint_oauth_state_cookie(ctx.auth, state, auth.now_ms() / 1000)
+            auth.mint_oauth_state_cookie(
+              ctx.auth,
+              state,
+              invite,
+              auth.now_ms() / 1000,
+            )
           let state_cookie =
             auth.set_cookie_header(
               auth.oauth_state_cookie_name,
@@ -422,6 +609,29 @@ fn handle_auth_github_callback(
     |> response.set_header("cache-control", "no-store")
     |> response.prepend_header("set-cookie", clear_state)
   }
+  let ok_redirect = fn(user_id: String, login: String, dest: String) {
+    let session_val =
+      auth.mint_session_cookie(
+        ctx.auth,
+        user_id,
+        login,
+        "github",
+        auth.now_ms() / 1000,
+      )
+    let session_cookie =
+      auth.set_cookie_header(
+        auth.session_cookie_name,
+        session_val,
+        "/",
+        auth.session_ttl_seconds,
+        secure,
+      )
+    wisp.response(302)
+    |> response.set_header("location", dest)
+    |> response.set_header("cache-control", "no-store")
+    |> response.prepend_header("set-cookie", clear_state)
+    |> response.prepend_header("set-cookie", session_cookie)
+  }
   case auth.has_github(ctx.auth) {
     False -> fail_redirect("oauth_failed")
     True -> {
@@ -446,34 +656,72 @@ fn handle_auth_github_callback(
               auth.now_ms() / 1000,
             )
           {
-            False -> fail_redirect("invalid_state")
-            True -> {
+            Error(_) -> fail_redirect("invalid_state")
+            Ok(invite_opt) -> {
               let redirect_uri =
                 auth.public_origin(req, ctx.auth)
                 <> "/api/v1/auth/github/callback"
               case auth.exchange_github_code(ctx.auth, code, redirect_uri) {
                 Error(err_code) -> fail_redirect(err_code)
-                Ok(login) -> {
-                  let session_val =
-                    auth.mint_session_cookie(
-                      ctx.auth,
-                      login,
-                      "github",
-                      auth.now_ms() / 1000,
-                    )
-                  let session_cookie =
-                    auth.set_cookie_header(
-                      auth.session_cookie_name,
-                      session_val,
-                      "/",
-                      auth.session_ttl_seconds,
-                      secure,
-                    )
-                  wisp.response(302)
-                  |> response.set_header("location", "/")
-                  |> response.set_header("cache-control", "no-store")
-                  |> response.prepend_header("set-cookie", clear_state)
-                  |> response.prepend_header("set-cookie", session_cookie)
+                Ok(auth.GithubIdentity(user_id:, login:)) -> {
+                  let base_allowed =
+                    auth.is_github_user_allowed(ctx.auth, login)
+                    || workspace.is_known_member(ctx.workspaces, user_id)
+                  case invite_opt {
+                    Some(inv_tok) ->
+                      case
+                        workspace.accept_invite(
+                          ctx.workspaces,
+                          inv_tok,
+                          user_id,
+                          login,
+                        )
+                      {
+                        Ok(joined) -> {
+                          let _ =
+                            workspace.ensure_user(
+                              ctx.workspaces,
+                              user_id,
+                              login,
+                            )
+                          ok_redirect(
+                            user_id,
+                            login,
+                            "/?workspace=" <> joined.id,
+                          )
+                        }
+                        Error(_) ->
+                          case base_allowed {
+                            True -> {
+                              let _ =
+                                workspace.ensure_user(
+                                  ctx.workspaces,
+                                  user_id,
+                                  login,
+                                )
+                              ok_redirect(
+                                user_id,
+                                login,
+                                "/?invite_error=invalid",
+                              )
+                            }
+                            False -> fail_redirect("invite_invalid")
+                          }
+                      }
+                    None ->
+                      case base_allowed {
+                        False -> fail_redirect("not_allowed")
+                        True -> {
+                          let _ =
+                            workspace.ensure_user(
+                              ctx.workspaces,
+                              user_id,
+                              login,
+                            )
+                          ok_redirect(user_id, login, "/")
+                        }
+                      }
+                  }
                 }
               }
             }

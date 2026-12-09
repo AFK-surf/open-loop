@@ -67,6 +67,7 @@ pub type MonoidChatConfig {
 pub type Loop {
   Loop(
     id: String,
+    workspace_id: String,
     name: String,
     repo: String,
     base_branch: String,
@@ -755,6 +756,7 @@ pub fn monoid_config_decoder() -> Decoder(MonoidChatConfig) {
 pub fn loop_to_json(l: Loop) -> Json {
   json.object([
     #("id", json.string(l.id)),
+    #("workspace_id", json.string(l.workspace_id)),
     #("name", json.string(l.name)),
     #("repo", json.string(l.repo)),
     #("base_branch", json.string(l.base_branch)),
@@ -786,6 +788,7 @@ pub fn loop_to_json(l: Loop) -> Json {
 
 pub fn loop_decoder() -> Decoder(Loop) {
   use id <- decode.field("id", decode.string)
+  use workspace_id <- decode.field("workspace_id", decode.string)
   use name <- decode.field("name", decode.string)
   use repo <- decode.field("repo", decode.string)
   use base_branch <- decode.optional_field("base_branch", "main", decode.string)
@@ -857,6 +860,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
     Ok(template), Ok(stage), Ok(paused_from), Ok(merge_policy) ->
       decode.success(Loop(
         id:,
+        workspace_id:,
         name:,
         repo:,
         base_branch:,
@@ -891,6 +895,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
 fn placeholder_loop() -> Loop {
   Loop(
     id: "",
+    workspace_id: "",
     name: "",
     repo: "",
     base_branch: "main",
