@@ -11,6 +11,7 @@
    - Frontend & Core (`ui/`): Pure Pion (`AFK-surf/pion`) + Invar (`AFK-surf/invar`) compiled to `wasm32` + WebGL2 and embedded inside the single executable (`beamc --embed open_loop/priv=<web>`).
    - No third-party JS frontend frameworks, no external CDN fonts/scripts, no external database required for default operation.
    - Persistent records go through `open_loop/storage/port`. Local storage stays the zero-configuration default via `OPEN_LOOP_DATA_DIR`. S3-compatible storage uses `OPEN_LOOP_STORAGE=s3://bucket[/prefix]` and `OPEN_LOOP_S3_*` with AWS environment fallbacks. Keep S3 signing and transport on Gleam/OTP and verify them against the independently signed loopback fixture.
+   - Redis is optional volatile coordination through `open_loop/broker/port`. Keep durable state in Storage and make Redis loss recoverable. Implement RESP2 and TLS with OTP, without new Hex packages or NIFs. Preserve the single-file native smoke test for shared S3 storage, Redis connectivity, and live cross-process events.
 3. **Agent-First Single Source of Truth (`server/src/open_loop/ops.gleam`)**:
    - Every user-facing capability MUST be declared once in `ops.gleam`.
    - REST (`/api/v1/*`), OpenAPI 3.1 (`/openapi.json`), and MCP (`/mcp`) are mechanically projected from `ops.gleam`.

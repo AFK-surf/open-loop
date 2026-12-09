@@ -1,5 +1,5 @@
 -module(open_loop_s3_loopback).
--export([start/1, stop/1, fail_next/3, requests/1, native_smoke/2]).
+-export([start/1, stop/1, fail_next/3, requests/1, native_smoke/2, native_broker_smoke/2]).
 
 -define(ID, <<"fixture-access-key">>).
 -define(SECRET, <<"fixture-secret-key">>).
@@ -240,12 +240,7 @@ digest(Type, Bytes) -> binary:encode_hex(crypto:hash(Type, Bytes), lowercase).
 native_smoke(Bin, Directory) ->
     {ok, _} = application:ensure_all_started(inets),
     {Server, Endpoint} = start(1),
-    Env = [{"OPEN_LOOP_STORAGE", "s3://test-bucket/native"},
-           {"OPEN_LOOP_S3_ENDPOINT", binary_to_list(Endpoint)},
-           {"OPEN_LOOP_S3_ACCESS_KEY_ID", binary_to_list(?ID)},
-           {"OPEN_LOOP_S3_SECRET_ACCESS_KEY", binary_to_list(?SECRET)},
-           {"OPEN_LOOP_S3_SESSION_TOKEN", binary_to_list(?TOKEN)},
-           {"OPEN_LOOP_DATA_DIR", Directory ++ "/must-not-exist"}],
+    Env = native_storage_env(Endpoint, Directory),
     try
         Bad = lists:keyreplace("OPEN_LOOP_S3_SECRET_ACCESS_KEY", 1, Env,
                                {"OPEN_LOOP_S3_SECRET_ACCESS_KEY", "incorrect-secret"}),
@@ -268,6 +263,111 @@ native_smoke(Bin, Directory) ->
         after stop_native(First)
         end
     after stop(Server)
+    end.
+
+native_storage_env(Endpoint, Directory) ->
+    [{"OPEN_LOOP_STORAGE", "s3://test-bucket/native"},
+           {"OPEN_LOOP_S3_ENDPOINT", binary_to_list(Endpoint)},
+           {"OPEN_LOOP_S3_ACCESS_KEY_ID", binary_to_list(?ID)},
+           {"OPEN_LOOP_S3_SECRET_ACCESS_KEY", binary_to_list(?SECRET)},
+           {"OPEN_LOOP_S3_SESSION_TOKEN", binary_to_list(?TOKEN)},
+           {"OPEN_LOOP_DATA_DIR", Directory ++ "/must-not-exist"}].
+
+native_broker_smoke(Bin, Directory) ->
+    {Server, Endpoint} = start(1),
+    {Redis, RedisPort} = open_loop_redis_mock:start([<<"fixture">>, <<"fixture:password">>]),
+    Env = [{"OPEN_LOOP_REDIS_PREFIX", "native-smoke"} | native_storage_env(Endpoint, Directory)],
+    RedisAddress = "127.0.0.1:" ++ integer_to_list(RedisPort) ++ "/2",
+    try
+        invalid_redis_start(Bin, Directory, Env, "invalid://fixture:rejected-redis-password@" ++ RedisAddress,
+                            <<"invalid OPEN_LOOP_REDIS_URL">>),
+        invalid_redis_start(Bin, Directory, Env, "redis://fixture:rejected-redis-password@" ++ RedisAddress,
+                            <<"Redis startup connection or authentication failed">>),
+        RedisUrl = "redis://fixture:fixture%3Apassword@" ++ RedisAddress,
+        SharedEnv = [{"OPEN_LOOP_REDIS_URL", RedisUrl} | Env],
+        {First, FirstUrl} = start_native(Bin, Directory, SharedEnv),
+        try
+            {Second, SecondUrl} = start_native(Bin, Directory, SharedEnv),
+            try
+                native_broker_roundtrip(FirstUrl, SecondUrl, RedisUrl),
+                false = filelib:is_dir(Directory ++ "/must-not-exist"),
+                io:format("smoke-beamc: Redis fail-fast, dual-native SSE and storage after FLUSHALL ok~n")
+            after stop_native(Second)
+            end
+        after stop_native(First)
+        end
+    after
+        open_loop_redis_mock:stop(Redis),
+        stop(Server)
+    end.
+
+invalid_redis_start(Bin, Directory, Env, Url, Expected) ->
+    {Port, _} = spawn_native(Bin, Directory, [{"OPEN_LOOP_REDIS_URL", Url} | Env]),
+    {1, Log} = native_exit(Port, <<>>),
+    {_, _} = binary:match(Log, Expected),
+    nomatch = binary:match(Log, <<"rejected-redis-password">>).
+
+native_broker_roundtrip(First, Second, RedisUrl) ->
+    native_broker_ready(First),
+    native_broker_ready(Second),
+    {ok, 201, WorkspaceBody} = web_request(post, First ++ "/api/v1/workspaces",
+                                          "{\"name\":\"Shared Native Workspace\"}"),
+    #{<<"workspace">> := #{<<"id">> := WorkspaceId}} = json:decode(WorkspaceBody),
+    Stream = sse_connect(Second, WorkspaceId),
+    try
+        Payload = json:encode(#{<<"workspace_id">> => WorkspaceId,
+                                <<"name">> => <<"Native Redis Loop">>,
+                                <<"repo">> => <<"acme/demo">>,
+                                <<"metric_name">> => <<"ms">>,
+                                <<"baseline_value">> => 100, <<"target_value">> => 50}),
+        {ok, 201, Created} = web_request(post, First ++ "/api/v1/loops", Payload),
+        #{<<"loop">> := #{<<"id">> := LoopId}} = json:decode(Created),
+        Event = read_until(Stream, LoopId, <<>>),
+        {_, _} = binary:match(Event, <<"event: loop.created">>),
+        ok = flush_redis(RedisUrl),
+        lists:foreach(fun(Url) ->
+            native_broker_ready(Url),
+            {ok, 200, Record} = web_request(get, Url ++ "/api/v1/loops/" ++ binary_to_list(LoopId), ""),
+            #{<<"loop">> := #{<<"id">> := LoopId}} = json:decode(Record),
+            {ok, 200, Workspaces} = web_request(get, Url ++ "/api/v1/workspaces", ""),
+            {_, _} = binary:match(Workspaces, WorkspaceId)
+        end, [First, Second])
+    after gen_tcp:close(Stream)
+    end.
+
+flush_redis(Url) ->
+    {ok, Config} = open_loop_redis_ffi:parse_url(list_to_binary(Url)),
+    {ok, {started, _, Client}} = open_loop_redis_ffi:start(Config, false),
+    try
+        Key = <<"native-smoke:ephemeral">>,
+        {ok, {text, <<"OK">>}} = open_loop_redis_ffi:command(Client, [<<"SET">>, Key, <<"temporary">>, <<"EX">>, <<"300">>]),
+        {ok, {text, <<"OK">>}} = open_loop_redis_ffi:command(Client, [<<"FLUSHALL">>]),
+        {ok, null} = open_loop_redis_ffi:command(Client, [<<"GET">>, Key]),
+        ok
+    after open_loop_redis_ffi:stop(Client)
+    end.
+
+native_broker_ready(Url) ->
+    {ok, 200, Body} = web_request(get, Url ++ "/readyz", ""),
+    #{<<"storage_mode">> := <<"s3">>, <<"broker_mode">> := <<"redis">>,
+      <<"broker_healthy">> := true} = json:decode(Body),
+    ok.
+
+sse_connect(Url, Workspace) ->
+    #{port := Port} = uri_string:parse(Url),
+    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    ok = gen_tcp:send(Socket, ["GET /api/v1/events?workspace=", Workspace,
+                               " HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n"]),
+    Head = read_until(Socket, <<": keepalive">>, <<>>),
+    {_, _} = binary:match(Head, <<" 200 ">>),
+    Socket.
+
+read_until(Socket, Needle, Data) ->
+    case binary:match(Data, Needle) of
+        nomatch ->
+            {ok, Chunk} = gen_tcp:recv(Socket, 0, 2000),
+            read_until(Socket, Needle, <<Data/binary, Chunk/binary>>);
+        _ -> Data
     end.
 
 verify_bad_credentials(Bin, Directory, Env) ->
@@ -293,8 +393,12 @@ spawn_native(Bin, Directory, Env) ->
     {ok, Port} = inet:port(Socket),
     ok = gen_tcp:close(Socket),
     PortString = integer_to_list(Port),
+    RedisEnv = case lists:keymember("OPEN_LOOP_REDIS_URL", 1, Env) of
+        true -> Env;
+        false -> [{"OPEN_LOOP_REDIS_URL", false} | Env]
+    end,
     Proc = open_port({spawn_executable, Bin}, [binary, exit_status, stderr_to_stdout,
-        {args, ["serve"]}, {cd, Directory}, {env, [{"OPEN_LOOP_PORT", PortString} | Env]}]),
+        {args, ["serve"]}, {cd, Directory}, {env, [{"OPEN_LOOP_PORT", PortString} | RedisEnv]}]),
     {Proc, "http://127.0.0.1:" ++ PortString}.
 
 start_native(Bin, Directory, Env) ->
@@ -311,7 +415,7 @@ start_native(Bin, Directory, Env) ->
 await_ready(_, _, 0, Log) -> error({native_s3_readiness_timeout, Log});
 await_ready(Port, Url, Left, Log) ->
     receive
-        {Port, {exit_status, Exit}} -> error({native_s3_exited, Exit, Log});
+        {Port, {exit_status, Exit}} -> error({native_s3_exited, Exit, binary_to_list(Log)});
         {Port, {data, Data}} -> await_ready(Port, Url, Left, <<Log/binary, Data/binary>>)
     after 20 ->
         case web_request(get, Url ++ "/readyz", "") of

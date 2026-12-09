@@ -21,6 +21,7 @@ import gleam/string
 import gleam/uri
 import logging
 import mist
+import open_loop/broker/port as broker
 import open_loop/events.{type Hub as EventsHub, Event}
 import open_loop/model.{type Loop}
 import open_loop/monoid.{type MonoidClient, MonoidClient}
@@ -54,7 +55,7 @@ pub type StationInfo {
 }
 
 pub opaque type ConnectorHub {
-  ConnectorHub(subject: Subject(Message))
+  ConnectorHub(subject: Subject(Message), broker: broker.Broker)
 }
 
 pub opaque type Message {
@@ -101,9 +102,43 @@ pub opaque type Message {
     params: Json,
     reply: Subject(Result(#(StationInfo, String), String)),
   )
+  PickStation(
+    workspace_id: String,
+    preferred_station: Option(String),
+    exact_station: Bool,
+    task_id: Option(String),
+    reply: Subject(Option(StationInfo)),
+  )
+  CallConnected(
+    request: StationRequest,
+    reply: Subject(Result(#(StationInfo, String), String)),
+  )
+  WaitRemote(
+    rpc_id: String,
+    reply: Subject(Result(#(StationInfo, String), String)),
+    registered: Subject(Nil),
+  )
+  ResolveRemote(rpc_id: String, outcome: Result(#(StationInfo, String), String))
   ResolveRpc(conn_id: String, rpc_id: String, outcome: Result(String, String))
   CancelRpc(rpc_id: String)
   Gone(process.Down)
+}
+
+type StationRequest {
+  StationRequest(
+    rpc_id: String,
+    reply_instance: String,
+    workspace_id: String,
+    conn_id: String,
+    task_id: Option(String),
+    method: String,
+    params: Json,
+    timeout_ms: Int,
+  )
+}
+
+type RemoteStation {
+  RemoteStation(instance_id: String, info: StationInfo)
 }
 
 type StationEntry {
@@ -128,6 +163,11 @@ type PendingRpc {
 type State {
   State(
     storage: Option(Storage),
+    broker: broker.Broker,
+    remote_pending: Dict(
+      String,
+      Subject(Result(#(StationInfo, String), String)),
+    ),
     stations: Dict(String, StationEntry),
     pending: Dict(String, PendingRpc),
     task_seqs: Dict(String, Int),
@@ -138,11 +178,18 @@ type State {
 }
 
 pub fn from_name(name: process.Name(Message)) -> ConnectorHub {
-  ConnectorHub(subject: process.named_subject(name))
+  from_name_with_broker(name, broker.local())
+}
+
+pub fn from_name_with_broker(
+  name: process.Name(Message),
+  broker: broker.Broker,
+) -> ConnectorHub {
+  ConnectorHub(subject: process.named_subject(name), broker:)
 }
 
 pub fn start() -> Result(actor.Started(ConnectorHub), actor.StartError) {
-  start_with_options(None, None)
+  start_with_options(None, None, broker.local())
 }
 
 pub fn start_with_dir(
@@ -154,7 +201,14 @@ pub fn start_with_dir(
 pub fn start_with_storage(
   storage: Storage,
 ) -> Result(actor.Started(ConnectorHub), actor.StartError) {
-  start_with_options(Some(storage), None)
+  start_with_broker(Some(storage), broker.local())
+}
+
+pub fn start_with_broker(
+  storage: Option(Storage),
+  broker: broker.Broker,
+) -> Result(actor.Started(ConnectorHub), actor.StartError) {
+  start_with_options(storage, None, broker)
 }
 
 pub fn supervised(
@@ -168,12 +222,23 @@ pub fn supervised_with_storage(
   storage: Storage,
   name: process.Name(Message),
 ) -> supervision.ChildSpecification(ConnectorHub) {
-  supervision.worker(fn() { start_with_options(Some(storage), Some(name)) })
+  supervised_with_broker(storage, name, broker.local())
+}
+
+pub fn supervised_with_broker(
+  storage: Storage,
+  name: process.Name(Message),
+  broker: broker.Broker,
+) -> supervision.ChildSpecification(ConnectorHub) {
+  supervision.worker(fn() {
+    start_with_options(Some(storage), Some(name), broker)
+  })
 }
 
 fn start_with_options(
   storage: Option(Storage),
   name: Option(process.Name(Message)),
+  broker: broker.Broker,
 ) -> Result(actor.Started(ConnectorHub), actor.StartError) {
   use initial_seqs <- result.try(case storage {
     Some(storage) ->
@@ -183,17 +248,20 @@ fn start_with_options(
     None -> Ok(dict.new())
   })
   let builder =
-    actor.new_with_initialiser(1000, fn(self) {
+    actor.new_with_initialiser(7000, fn(self) {
       let selector =
         process.new_selector()
         |> process.select(self)
         |> process.select_monitors(Gone)
       let handle = case name {
-        Some(n) -> from_name(n)
-        None -> ConnectorHub(self)
+        Some(n) -> from_name_with_broker(n, broker)
+        None -> ConnectorHub(self, broker)
       }
+      subscribe_cluster(ConnectorHub(self, broker))
       actor.initialised(State(
         storage:,
+        broker:,
+        remote_pending: dict.new(),
         stations: dict.new(),
         pending: dict.new(),
         task_seqs: initial_seqs,
@@ -213,32 +281,63 @@ fn start_with_options(
 }
 
 pub fn list_stations(hub: ConnectorHub) -> List(StationInfo) {
-  let reply = process.new_subject()
-  process.send(hub.subject, ListStations(None, reply))
-  case process.receive(reply, 3000) {
-    Ok(items) -> items
-    Error(_) -> []
-  }
+  cluster_stations(hub, None)
 }
 
 pub fn list_stations_for_workspace(
   hub: ConnectorHub,
   workspace_id: String,
 ) -> List(StationInfo) {
+  cluster_stations(hub, Some(workspace_id))
+}
+
+fn cluster_stations(
+  hub: ConnectorHub,
+  workspace_id: Option(String),
+) -> List(StationInfo) {
   let reply = process.new_subject()
-  process.send(hub.subject, ListStations(Some(workspace_id), reply))
-  case process.receive(reply, 3000) {
-    Ok(items) -> items
-    Error(_) -> []
+  process.send(hub.subject, ListStations(workspace_id, reply))
+  let local = process.receive(reply, 3000) |> result.unwrap([])
+  case hub.broker.mode {
+    "redis" -> {
+      let remote = remote_stations(hub, workspace_id)
+      list.append(
+        list.map(remote, fn(remote) { #(remote.info.conn_id, remote.info) }),
+        list.map(local, fn(info) { #(info.conn_id, info) }),
+      )
+      |> dict.from_list
+      |> dict.values
+      |> list.sort(fn(a, b) { string.compare(a.name, b.name) })
+    }
+    _ -> local
   }
 }
 
 pub fn disconnect_token(hub: ConnectorHub, token_id: String) -> Nil {
   process.send(hub.subject, DisconnectToken(token_id))
+  broadcast_kick(hub, "token_id", token_id)
 }
 
 pub fn disconnect_workspace(hub: ConnectorHub, workspace_id: String) -> Nil {
   process.send(hub.subject, DisconnectWorkspace(workspace_id))
+  broadcast_kick(hub, "workspace_id", workspace_id)
+}
+
+fn broadcast_kick(hub: ConnectorHub, field: String, value: String) -> Nil {
+  case hub.broker.mode {
+    "redis" ->
+      broker.publish_async(
+        hub.broker,
+        "conn_kick",
+        json.to_string(
+          json.object([
+            #("origin", json.string(hub.broker.instance_id)),
+            #(field, json.string(value)),
+          ]),
+        ),
+      )
+    _ -> Nil
+  }
 }
 
 pub fn station_info_to_json(st: StationInfo) -> Json {
@@ -488,6 +587,11 @@ pub fn handle_ws(
               mist.stop()
             }
             True, False -> {
+              case st.hub.broker.mode {
+                "redis" ->
+                  process.send(st.hub.subject, Touch(st.conn_id, st.last_rx_ms))
+                _ -> Nil
+              }
               let delay = heartbeat_interval_ms
               let _ = process.send_after(st.self, delay, HeartbeatTick)
               case mist.send_text_frame(conn, "{\"type\":\"heartbeat\"}") {
@@ -961,22 +1065,47 @@ fn call_station_rpc(
   method: String,
   params: Json,
 ) -> Result(#(StationInfo, String), String) {
-  let rpc_id = "rpc_" <> random_hex(8)
-  let reply = process.new_subject()
-  process.send(
-    hub.subject,
-    CallStation(
-      rpc_id:,
-      workspace_id:,
-      preferred_station:,
-      exact_station:,
-      task_id:,
-      method:,
-      params:,
-      reply:,
-    ),
-  )
-  case process.receive(reply, rpc_timeout_ms) {
+  let rpc_id = "rpc_" <> random_hex(16)
+  case hub.broker.mode {
+    "redis" ->
+      call_cluster_rpc(
+        hub,
+        rpc_id,
+        workspace_id,
+        preferred_station,
+        exact_station,
+        task_id,
+        method,
+        params,
+      )
+    _ -> {
+      let reply = process.new_subject()
+      process.send(
+        hub.subject,
+        CallStation(
+          rpc_id:,
+          workspace_id:,
+          preferred_station:,
+          exact_station:,
+          task_id:,
+          method:,
+          params:,
+          reply:,
+        ),
+      )
+      await_rpc(hub, rpc_id, method, reply, rpc_timeout_ms)
+    }
+  }
+}
+
+fn await_rpc(
+  hub: ConnectorHub,
+  rpc_id: String,
+  method: String,
+  reply: Subject(Result(#(StationInfo, String), String)),
+  timeout: Int,
+) -> Result(#(StationInfo, String), String) {
+  case process.receive(reply, int.max(timeout, 0)) {
     Ok(res) -> res
     Error(_) -> {
       process.send(hub.subject, CancelRpc(rpc_id))
@@ -1031,8 +1160,8 @@ pub fn monoid_client_with_app_url(
       use #(_st, put_raw) <- result.try(call_station_rpc(
         hub,
         loop.workspace_id,
-        Some(st_info.name),
-        False,
+        Some(station_target(hub, st_info)),
+        hub.broker.mode == "redis",
         Some(task_id),
         "task.put",
         put_params,
@@ -1069,7 +1198,7 @@ pub fn monoid_client_with_app_url(
         call_station_rpc(
           hub,
           workspace_id,
-          Some(station.name),
+          Some(station_target(hub, station)),
           True,
           None,
           "task.put",
@@ -1094,7 +1223,7 @@ pub fn monoid_client_with_app_url(
                 call_station_rpc(
                   hub,
                   workspace_id,
-                  Some(station.name),
+                  Some(station_target(hub, station)),
                   True,
                   None,
                   "task.leave",
@@ -1295,6 +1424,7 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
           send:,
           close:,
         )
+      advertise(state.broker, info)
       process.send(done, Nil)
       actor.continue(
         State(
@@ -1344,6 +1474,7 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
               ..entry,
               info: StationInfo(..entry.info, last_seen_ms: at_ms),
             )
+          advertise(state.broker, updated.info)
           actor.continue(
             State(
               ..state,
@@ -1391,6 +1522,7 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
               last_seen_ms: at_ms,
             )
           let updated = StationEntry(..entry, info: next_info)
+          advertise(state.broker, updated.info)
           actor.continue(
             State(
               ..state,
@@ -1562,51 +1694,73 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
         )
       {
         None -> {
-          let err = case exact_station, preferred_station {
-            True, Some(name) ->
-              "target Monoid station "
-              <> name
-              <> " is offline in workspace "
-              <> workspace_id
-            _, _ -> "no Monoid station connected for workspace " <> workspace_id
-          }
-          process.send(reply, Error(err))
+          process.send(
+            reply,
+            Error(offline(workspace_id, preferred_station, exact_station)),
+          )
           actor.continue(state)
         }
-        Some(entry) -> {
-          let frame =
-            json.to_string(
-              json.object([
-                #("id", json.string(rpc_id)),
-                #("type", json.string("request")),
-                #("method", json.string(method)),
-                #("params", params),
-              ]),
-            )
-          entry.send(frame)
-          let next_routes = case task_id {
-            Some(tid) -> dict.insert(state.task_routes, tid, entry.info.conn_id)
-            None -> state.task_routes
-          }
-          let next_ws = case task_id {
-            Some(tid) -> dict.insert(state.task_workspaces, tid, workspace_id)
-            None -> state.task_workspaces
-          }
-          let pending_item =
-            PendingRpc(
-              conn_id: entry.info.conn_id,
-              station_info: entry.info,
-              reply:,
-            )
+        Some(entry) ->
+          actor.continue(send_station_rpc(
+            state,
+            entry,
+            rpc_id,
+            task_id,
+            method,
+            params,
+            reply,
+          ))
+      }
+    PickStation(workspace_id, preferred_station, exact_station, task_id, reply) -> {
+      let station =
+        pick_station(
+          state,
+          workspace_id,
+          preferred_station,
+          exact_station,
+          task_id,
+        )
+      process.send(reply, option.map(station, fn(entry) { entry.info }))
+      actor.continue(state)
+    }
+    CallConnected(request, reply) ->
+      case dict.get(state.stations, request.conn_id) {
+        Ok(entry) if entry.info.workspace_id == request.workspace_id ->
+          actor.continue(send_station_rpc(
+            state,
+            entry,
+            request.rpc_id,
+            request.task_id,
+            request.method,
+            request.params,
+            reply,
+          ))
+        _ -> {
+          process.send(reply, Error("Target Monoid station disconnected"))
+          actor.continue(state)
+        }
+      }
+    WaitRemote(rpc_id, reply, registered) -> {
+      process.send(registered, Nil)
+      actor.continue(
+        State(
+          ..state,
+          remote_pending: dict.insert(state.remote_pending, rpc_id, reply),
+        ),
+      )
+    }
+    ResolveRemote(rpc_id, outcome) ->
+      case dict.get(state.remote_pending, rpc_id) {
+        Ok(reply) -> {
+          process.send(reply, outcome)
           actor.continue(
             State(
               ..state,
-              pending: dict.insert(state.pending, rpc_id, pending_item),
-              task_routes: next_routes,
-              task_workspaces: next_ws,
+              remote_pending: dict.delete(state.remote_pending, rpc_id),
             ),
           )
         }
+        Error(_) -> actor.continue(state)
       }
     ResolveRpc(conn_id, rpc_id, outcome) ->
       case dict.get(state.pending, rpc_id) {
@@ -1628,7 +1782,11 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
       }
     CancelRpc(rpc_id) ->
       actor.continue(
-        State(..state, pending: dict.delete(state.pending, rpc_id)),
+        State(
+          ..state,
+          pending: dict.delete(state.pending, rpc_id),
+          remote_pending: dict.delete(state.remote_pending, rpc_id),
+        ),
       )
   }
 }
@@ -1637,6 +1795,10 @@ fn remove_station(state: State, conn_id: String) -> State {
   let next_stations = case dict.get(state.stations, conn_id) {
     Ok(entry) -> {
       process.demonitor_process(entry.monitor)
+      case state.broker.mode {
+        "redis" -> broker.kv_del_async(state.broker, station_key(entry.info))
+        _ -> Nil
+      }
       dict.delete(state.stations, conn_id)
     }
     Error(_) -> state.stations
@@ -1666,9 +1828,8 @@ fn pick_station(
     |> list.filter(fn(e) { e.info.workspace_id == workspace_id })
   let by_name = case preferred_station {
     Some(want) -> {
-      let lc = string.lowercase(string.trim(want))
       entries
-      |> list.filter(fn(e) { string.lowercase(e.info.name) == lc })
+      |> list.filter(fn(e) { station_matches(e.info, want) })
       |> list.sort(fn(a, b) {
         int.compare(b.info.last_seen_ms, a.info.last_seen_ms)
       })
@@ -1701,6 +1862,406 @@ fn pick_station(
         |> option.from_result
       option.or(by_name, option.or(by_route, fallback))
     }
+  }
+}
+
+fn send_station_rpc(
+  state: State,
+  entry: StationEntry,
+  rpc_id: String,
+  task_id: Option(String),
+  method: String,
+  params: Json,
+  reply: Subject(Result(#(StationInfo, String), String)),
+) -> State {
+  entry.send(
+    json.to_string(
+      json.object([
+        #("id", json.string(rpc_id)),
+        #("type", json.string("request")),
+        #("method", json.string(method)),
+        #("params", params),
+      ]),
+    ),
+  )
+  let #(task_routes, task_workspaces) = case task_id {
+    Some(id) -> #(
+      dict.insert(state.task_routes, id, entry.info.conn_id),
+      dict.insert(state.task_workspaces, id, entry.info.workspace_id),
+    )
+    None -> #(state.task_routes, state.task_workspaces)
+  }
+  let pending = PendingRpc(entry.info.conn_id, entry.info, reply)
+  State(
+    ..state,
+    pending: dict.insert(state.pending, rpc_id, pending),
+    task_routes:,
+    task_workspaces:,
+  )
+}
+
+fn offline(
+  workspace_id: String,
+  preferred_station: Option(String),
+  exact: Bool,
+) -> String {
+  case exact, preferred_station {
+    True, Some(name) ->
+      "target Monoid station "
+      <> name
+      <> " is offline in workspace "
+      <> workspace_id
+    _, _ -> "no Monoid station connected for workspace " <> workspace_id
+  }
+}
+
+fn station_target(hub: ConnectorHub, station: StationInfo) -> String {
+  case hub.broker.mode {
+    "redis" -> station.conn_id
+    _ -> station.name
+  }
+}
+
+fn station_matches(info: StationInfo, want: String) -> Bool {
+  info.conn_id == want
+  || string.lowercase(info.name) == string.lowercase(string.trim(want))
+}
+
+fn station_prefix(workspace_id: Option(String)) -> String {
+  "stations:"
+  <> case workspace_id {
+    Some(id) -> uri.percent_encode(id) <> ":"
+    None -> ""
+  }
+}
+
+fn station_key(info: StationInfo) -> String {
+  station_prefix(Some(info.workspace_id)) <> info.conn_id
+}
+
+fn station_record(info: StationInfo) -> Json {
+  json.object([
+    #("conn_id", json.string(info.conn_id)),
+    #("origin", json.nullable(info.stillfail_origin, json.string)),
+    #("station", station_info_to_json(info)),
+  ])
+}
+
+fn station_decoder() -> decode.Decoder(StationInfo) {
+  use conn_id <- decode.field("conn_id", decode.string)
+  use origin <- decode.field("origin", decode.optional(decode.string))
+  use station <- decode.field("station", {
+    use workspace_id <- decode.field("workspace_id", decode.string)
+    use name <- decode.field("name", decode.string)
+    use ws <- decode.field("workspace", decode.optional(decode.string))
+    use workspace_name <- decode.field(
+      "workspace_name",
+      decode.optional(decode.string),
+    )
+    use station_id <- decode.field(
+      "stillfail_station_id",
+      decode.optional(decode.string),
+    )
+    use os <- decode.field("os", decode.string)
+    use arch <- decode.field("arch", decode.string)
+    use models <- decode.field("models", decode.list(decode.string))
+    use connected_at_ms <- decode.field("connected_at_ms", decode.int)
+    use last_seen_ms <- decode.field("last_seen_ms", decode.int)
+    decode.success(StationInfo(
+      conn_id:,
+      workspace_id:,
+      name:,
+      workspace: ws,
+      workspace_name:,
+      stillfail_station_id: station_id,
+      stillfail_origin: origin,
+      os:,
+      arch:,
+      models:,
+      connected_at_ms:,
+      last_seen_ms:,
+    ))
+  })
+  decode.success(station)
+}
+
+fn advertise(broker: broker.Broker, info: StationInfo) -> Nil {
+  case broker.mode {
+    "redis" ->
+      broker.kv_set_async(
+        broker,
+        station_key(info),
+        json.to_string(
+          json.object([
+            #("instance_id", json.string(broker.instance_id)),
+            #("registration", station_record(info)),
+          ]),
+        ),
+        stale_timeout_ms,
+      )
+    _ -> Nil
+  }
+}
+
+fn remote_stations(
+  hub: ConnectorHub,
+  workspace_id: Option(String),
+) -> List(RemoteStation) {
+  let decoder = {
+    use instance_id <- decode.field("instance_id", decode.string)
+    use info <- decode.field("registration", station_decoder())
+    decode.success(RemoteStation(instance_id:, info:))
+  }
+  broker.scan_values(hub.broker, station_prefix(workspace_id))
+  |> result.unwrap([])
+  |> list.filter_map(fn(raw) {
+    use station <- result.try(
+      json.parse(raw, decoder) |> result.replace_error(Nil),
+    )
+    case
+      station.instance_id != hub.broker.instance_id
+      && option.unwrap(
+        option.map(workspace_id, fn(id) { id == station.info.workspace_id }),
+        True,
+      )
+    {
+      True -> Ok(station)
+      False -> Error(Nil)
+    }
+  })
+}
+
+fn route_station(
+  hub: ConnectorHub,
+  workspace_id: String,
+  preferred_station: Option(String),
+  exact_station: Bool,
+  task_id: Option(String),
+) -> Option(RemoteStation) {
+  let reply = process.new_subject()
+  process.send(
+    hub.subject,
+    PickStation(workspace_id, preferred_station, exact_station, task_id, reply),
+  )
+  let local = process.receive(reply, 3000) |> result.unwrap(None)
+  let local =
+    option.map(local, fn(info) { RemoteStation(hub.broker.instance_id, info) })
+  let local_matches = case local, preferred_station {
+    Some(_), None -> True
+    Some(station), Some(want) -> station_matches(station.info, want)
+    None, _ -> False
+  }
+  case local_matches {
+    True -> local
+    False -> {
+      let others =
+        remote_stations(hub, Some(workspace_id))
+        |> list.sort(fn(a, b) {
+          int.compare(b.info.last_seen_ms, a.info.last_seen_ms)
+        })
+      let preferred =
+        option.then(preferred_station, fn(want) {
+          list.find(others, fn(station) { station_matches(station.info, want) })
+          |> option.from_result
+        })
+      case exact_station {
+        True -> preferred
+        False ->
+          option.or(
+            preferred,
+            option.or(local, list.first(others) |> option.from_result),
+          )
+      }
+    }
+  }
+}
+
+fn call_cluster_rpc(
+  hub: ConnectorHub,
+  rpc_id: String,
+  workspace_id: String,
+  preferred_station: Option(String),
+  exact_station: Bool,
+  task_id: Option(String),
+  method: String,
+  params: Json,
+) -> Result(#(StationInfo, String), String) {
+  let deadline = broker.monotonic_ms() + rpc_timeout_ms
+  use target <- result.try(
+    route_station(hub, workspace_id, preferred_station, exact_station, task_id)
+    |> option.to_result(offline(workspace_id, preferred_station, exact_station)),
+  )
+  let reply = process.new_subject()
+  let request =
+    StationRequest(
+      rpc_id:,
+      reply_instance: hub.broker.instance_id,
+      workspace_id:,
+      conn_id: target.info.conn_id,
+      task_id:,
+      method:,
+      params:,
+      timeout_ms: deadline - broker.monotonic_ms(),
+    )
+  let sent = case target.instance_id == hub.broker.instance_id {
+    True -> {
+      process.send(hub.subject, CallConnected(request, reply))
+      Ok(Nil)
+    }
+    False -> publish_station_request(hub, target.instance_id, request, reply)
+  }
+  case sent {
+    Ok(_) ->
+      await_rpc(hub, rpc_id, method, reply, deadline - broker.monotonic_ms())
+    Error(error) -> {
+      process.send(hub.subject, CancelRpc(rpc_id))
+      Error(error)
+    }
+  }
+}
+
+fn publish_station_request(
+  hub: ConnectorHub,
+  target: String,
+  request: StationRequest,
+  reply: Subject(Result(#(StationInfo, String), String)),
+) -> Result(Nil, String) {
+  let registered = process.new_subject()
+  process.send(hub.subject, WaitRemote(request.rpc_id, reply, registered))
+  use _ <- result.try(
+    process.receive(registered, 1000)
+    |> result.replace_error("Connector hub unavailable"),
+  )
+  let payload =
+    json.object([
+      #("rpc_id", json.string(request.rpc_id)),
+      #("reply_instance_id", json.string(request.reply_instance)),
+      #("workspace_id", json.string(request.workspace_id)),
+      #("target_conn_id", json.string(request.conn_id)),
+      #("task_id", json.nullable(request.task_id, json.string)),
+      #("op", json.string(request.method)),
+      #("args", request.params),
+      #("timeout_ms", json.int(request.timeout_ms)),
+    ])
+  use delivered <- result.try(broker.publish(
+    hub.broker,
+    "conn_rpc:" <> target,
+    json.to_string(payload),
+  ))
+  case delivered {
+    0 -> Error("Target Monoid station replica unavailable")
+    _ -> Ok(Nil)
+  }
+}
+
+fn station_request_decoder() -> decode.Decoder(StationRequest) {
+  use rpc_id <- decode.field("rpc_id", decode.string)
+  use reply_instance <- decode.field("reply_instance_id", decode.string)
+  use workspace_id <- decode.field("workspace_id", decode.string)
+  use conn_id <- decode.field("target_conn_id", decode.string)
+  use task_id <- decode.field("task_id", decode.optional(decode.string))
+  use method <- decode.field("op", decode.string)
+  use args <- decode.field("args", decode.dynamic)
+  use timeout_ms <- decode.field("timeout_ms", decode.int)
+  decode.success(StationRequest(
+    rpc_id:,
+    reply_instance:,
+    workspace_id:,
+    conn_id:,
+    task_id:,
+    method:,
+    params: broker.json_value(args),
+    timeout_ms:,
+  ))
+}
+
+fn run_remote_request(hub: ConnectorHub, raw: String) -> Nil {
+  case json.parse(raw, station_request_decoder()) {
+    Ok(request) if request.timeout_ms > 0 -> {
+      let reply = process.new_subject()
+      process.send(hub.subject, CallConnected(request, reply))
+      let outcome =
+        await_rpc(
+          hub,
+          request.rpc_id,
+          request.method,
+          reply,
+          int.min(request.timeout_ms, rpc_timeout_ms) - 2000,
+        )
+      let fields = case outcome {
+        Ok(#(station, value)) -> [
+          #("station", station_record(station)),
+          #("response", json.string(value)),
+        ]
+        Error(error) -> [#("error", json.string(error))]
+      }
+      broker.publish_async(
+        hub.broker,
+        "rpc_reply:" <> request.reply_instance,
+        json.to_string(
+          json.object([#("rpc_id", json.string(request.rpc_id)), ..fields]),
+        ),
+      )
+    }
+    _ -> Nil
+  }
+}
+
+fn receive_remote_reply(hub: ConnectorHub, raw: String) -> Nil {
+  let decoder = {
+    use rpc_id <- decode.field("rpc_id", decode.string)
+    use error <- decode.optional_field(
+      "error",
+      None,
+      decode.optional(decode.string),
+    )
+    case error {
+      Some(error) -> decode.success(#(rpc_id, Error(error)))
+      None -> {
+        use station <- decode.field("station", station_decoder())
+        use response <- decode.field("response", decode.string)
+        decode.success(#(rpc_id, Ok(#(station, response))))
+      }
+    }
+  }
+  case json.parse(raw, decoder) {
+    Ok(#(rpc_id, outcome)) ->
+      process.send(hub.subject, ResolveRemote(rpc_id, outcome))
+    Error(_) -> Nil
+  }
+}
+
+fn subscribe_cluster(hub: ConnectorHub) -> Nil {
+  case hub.broker.mode {
+    "redis" -> {
+      let id = hub.broker.instance_id
+      let _ =
+        broker.subscribe(hub.broker, "rpc_reply:" <> id, receive_remote_reply(
+          hub,
+          _,
+        ))
+      let _ =
+        broker.subscribe(hub.broker, "conn_rpc:" <> id, fn(raw) {
+          let _ = process.spawn_unlinked(fn() { run_remote_request(hub, raw) })
+          Nil
+        })
+      let _ =
+        broker.subscribe(hub.broker, "conn_kick", fn(raw) {
+          let origin = json.parse(raw, decode.at(["origin"], decode.string))
+          let token = json.parse(raw, decode.at(["token_id"], decode.string))
+          let workspace_id =
+            json.parse(raw, decode.at(["workspace_id"], decode.string))
+          case origin, token, workspace_id {
+            Ok(origin), Ok(token_id), _ if origin != id ->
+              process.send(hub.subject, DisconnectToken(token_id))
+            Ok(origin), _, Ok(workspace_id) if origin != id ->
+              process.send(hub.subject, DisconnectWorkspace(workspace_id))
+            _, _, _ -> Nil
+          }
+        })
+      Nil
+    }
+    _ -> Nil
   }
 }
 

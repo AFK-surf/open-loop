@@ -52,6 +52,8 @@ Then open <http://127.0.0.1:8080>.
 | `OPEN_LOOP_ALLOWED_HOSTS` | *(unset)* | Optional comma-separated hostnames trusted in tokenless mode alongside loopback (`127.0.0.1`, `localhost`, `[::1]`). |
 | `OPEN_LOOP_DATA_DIR` | `.open-loop/data` | Local atomic JSON storage directory when `OPEN_LOOP_STORAGE` is unset. |
 | `OPEN_LOOP_STORAGE` | `local://<OPEN_LOOP_DATA_DIR>` | `local:///absolute/path`, `local://relative/path`, or `s3://bucket[/prefix]`. |
+| `OPEN_LOOP_REDIS_URL` | *(unset)* | Optional RESP2 broker endpoint. Use `redis://[user:password@]host[:port][/db]` or `rediss://` for TLS with system CA and hostname verification. Percent-encode reserved characters in credentials. |
+| `OPEN_LOOP_REDIS_PREFIX` | `open_loop` | Namespace for Redis keys and channels. Use 1–64 ASCII letters, digits, dots, underscores, or hyphens. |
 | `OPEN_LOOP_MONOID_MCP_URL` | *(unset)* | Optional direct Monoid Streamable HTTP MCP URL (`chat_create`, `session_send`, `chat_archive`). Overrides outbound connector when set. |
 | `OPEN_LOOP_MONOID_TOKEN` | *(unset)* | Optional bearer token for authenticating to `OPEN_LOOP_MONOID_MCP_URL`. |
 | `OPEN_LOOP_MONOID_CONNECTOR` | `true` on non-loopback | Enable workspace-isolated outbound Monoid station WebSocket connector (`GET /v1/connect`, native `comma <server> <ol_conn_token>` Tasks protocol). Mint per-workspace `ol_conn_*` and `ol_mcp_*` tokens via `/api/v1/workspaces/{workspace_id}/tokens`. |
@@ -95,9 +97,34 @@ the corresponding workspace records. Initial memberships use
 a unique suffix so cleanup of old grants cannot delete a newer grant's
 index. Existing split workspaces are indexed once on upgrade.
 
-The storage layer supports conditional loop updates. Production orchestration uses a single application instance
-per prefix because worker timers and connector WebSocket routing are
-process-local.
+### Redis broker
+
+Replicas use the same S3-compatible bucket and storage prefix, the same Redis
+URL and broker prefix, and the same public URL and session signing secret.
+Use a different Redis prefix for each environment. Pub/Sub channels are scoped
+by prefix across the entire Redis server, including across logical databases.
+An unset Redis URL keeps single-instance operation with local events,
+Station routing, and the GitHub OAuth candidate cache.
+
+Redis coordinates live SSE, routes RPCs to the replica holding a Station's
+WebSocket, and distributes connector token revocations. It also holds Station
+registrations with a 45-second TTL and GitHub OAuth installation candidates
+with a five-minute TTL. S3/R2 is the only persistent source of truth for a
+multi-replica deployment. Clearing Redis preserves durable records. It clears
+pending OAuth choices and Station registrations, which Stations refresh at
+the next 15-second heartbeat. SSE and Station RPCs use live delivery.
+
+Use a trusted RESP2 Redis endpoint (Redis 6 or later). The broker needs
+`PING`, `GET`, `MGET`, `SET`, `DEL`, `SCAN`, `EVAL`, `PUBLISH`,
+`SUBSCRIBE`, and `UNSUBSCRIBE`, plus `SELECT` for a nonzero database.
+Scope access to the deployment's key and channel prefix. Startup checks
+connectivity and authentication and exits with a redacted error on failure.
+`/readyz` reports `broker_mode` and `broker_healthy`, caches the command
+`PING` for five seconds, and returns HTTP 503 if the broker is unavailable.
+
+**Automatic Loop scheduling still requires one application instance per
+storage prefix.** The broker enables cross-replica routing and live fan-out.
+Distributed scheduling leases are a separate change.
 
 ## Development
 

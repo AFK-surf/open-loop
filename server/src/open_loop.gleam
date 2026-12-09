@@ -15,6 +15,8 @@ import gleam/string
 import logging
 import mist
 import open_loop/auth
+import open_loop/broker/config as broker_config
+import open_loop/broker/port as broker
 import open_loop/connector
 import open_loop/events
 import open_loop/github_app
@@ -127,6 +129,10 @@ fn start_server() -> Nil {
   }
   let data_dir =
     envoy.get("OPEN_LOOP_DATA_DIR") |> result.unwrap(".open-loop/data")
+  let broker_config = case broker_config.from_env() {
+    Ok(config) -> config
+    Error(error) -> fail(error)
+  }
   let storage = case storage_config.from_env(data_dir) {
     Ok(storage) -> storage
     Error(error) -> fail("invalid storage configuration: " <> error)
@@ -141,6 +147,7 @@ fn start_server() -> Nil {
     _ -> Nil
   }
 
+  let broker = broker.named(broker_config)
   let store_name = process.new_name("open_loop_store")
   let ws_name = process.new_name("open_loop_workspaces")
   let hub_name = process.new_name("open_loop_events")
@@ -152,7 +159,7 @@ fn start_server() -> Nil {
   let st = store.from_name_with_mode(store_name, storage.mode)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
-  let conn_hub = connector.from_name(connector_name)
+  let conn_hub = connector.from_name_with_broker(connector_name, broker)
   let reg = registry.from_name(reg_name)
 
   let allow_no_ci = case opt_env("OPEN_LOOP_ALLOW_NO_CI") {
@@ -228,7 +235,9 @@ fn start_server() -> Nil {
   }
   let gh_app_name = process.new_name("open_loop_github_app")
   let gh_app_handle =
-    option.map(gh_app_cfg, fn(cfg) { github_app.from_name(cfg, gh_app_name) })
+    option.map(gh_app_cfg, fn(cfg) {
+      github_app.from_name_with_broker(cfg, gh_app_name, broker)
+    })
   let vcs_provider = case gh_app_handle, opt_env("OPEN_LOOP_GITHUB_TOKEN") {
     Some(app), _ ->
       vcs.github_app_provider(
@@ -269,6 +278,7 @@ fn start_server() -> Nil {
     ops.Context(
       store: st,
       hub:,
+      broker:,
       registry: reg,
       connector: conn_hub,
       workspaces: ws_store,
@@ -289,9 +299,15 @@ fn start_server() -> Nil {
 
   let legacy_ws_opt = opt_env("OPEN_LOOP_LEGACY_WORKSPACE_ID")
   // Single-root OTP RestForOne supervision tree:
-  //   store -> workspaces -> [github_app] -> events -> connector -> registry -> workers -> mist
+  //   [broker] -> store -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
+  let root = supervisor.new(supervisor.RestForOne)
+  let root = case broker_config {
+    broker_config.Local -> root
+    broker_config.Redis(connection:, ..) ->
+      supervisor.add(root, broker.supervised(connection))
+  }
   let sup0 =
-    supervisor.new(supervisor.RestForOne)
+    root
     |> supervisor.add(store.supervised_with_storage(
       storage,
       legacy_ws_opt,
@@ -299,13 +315,21 @@ fn start_server() -> Nil {
     ))
     |> supervisor.add(workspace.supervised_with_storage(storage, ws_name))
   let sup1 = case gh_app_cfg {
-    Some(cfg) -> supervisor.add(sup0, github_app.supervised(cfg, gh_app_name))
+    Some(cfg) ->
+      supervisor.add(
+        sup0,
+        github_app.supervised_with_broker(cfg, gh_app_name, broker),
+      )
     None -> sup0
   }
   case
     sup1
-    |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(connector.supervised_with_storage(storage, connector_name))
+    |> supervisor.add(events.supervised_with_broker(hub_name, broker))
+    |> supervisor.add(connector.supervised_with_broker(
+      storage,
+      connector_name,
+      broker,
+    ))
     |> supervisor.add(recommendations.supervised(
       rec_name,
       storage,
@@ -332,6 +356,8 @@ fn start_server() -> Nil {
           <> int.to_string(port)
           <> " (storage: "
           <> storage.mode
+          <> ", broker: "
+          <> broker.mode
           <> ", monoid: "
           <> monoid_client.name
           <> ", vcs: "

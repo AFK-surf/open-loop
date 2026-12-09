@@ -4,6 +4,7 @@
 //// inside `Publish`); workspace access filtering runs inside each subscriber's
 //// own SSE connection process on `Deliver`.
 
+import gleam/dynamic/decode
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -14,6 +15,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import mist
+import open_loop/broker/port as broker
 
 pub type Event {
   Event(
@@ -35,6 +37,7 @@ pub opaque type Hub {
 
 pub opaque type Message {
   Publish(event: Event)
+  Replicate(event: Event)
   Subscribe(pid: Pid, send: fn(Delivery) -> Nil, done: Subject(Nil))
   Gone(process.Down)
 }
@@ -44,7 +47,12 @@ type Subscriber {
 }
 
 type State {
-  State(epoch: String, seq: Int, subscribers: List(Subscriber))
+  State(
+    epoch: String,
+    seq: Int,
+    subscribers: List(Subscriber),
+    broker: broker.Broker,
+  )
 }
 
 pub fn from_name(name: process.Name(Message)) -> Hub {
@@ -53,10 +61,11 @@ pub fn from_name(name: process.Name(Message)) -> Hub {
 
 fn start_with_name(
   name: Option(process.Name(Message)),
+  broker: broker.Broker,
 ) -> Result(actor.Started(Hub), actor.StartError) {
   let epoch = random_hex(6)
   let builder =
-    actor.new_with_initialiser(1000, fn(self) {
+    actor.new_with_initialiser(3000, fn(self) {
       let selector =
         process.new_selector()
         |> process.select(self)
@@ -65,7 +74,15 @@ fn start_with_name(
         Some(n) -> from_name(n)
         None -> Hub(self)
       }
-      actor.initialised(State(epoch:, seq: 0, subscribers: []))
+      let _ =
+        broker.subscribe(broker, "events", fn(raw) {
+          case json.parse(raw, envelope_decoder()) {
+            Ok(#(origin, event)) if origin != broker.instance_id ->
+              process.send(self, Replicate(event))
+            _ -> Nil
+          }
+        })
+      actor.initialised(State(epoch:, seq: 0, subscribers: [], broker:))
       |> actor.selecting(selector)
       |> actor.returning(handle)
       |> Ok
@@ -78,13 +95,26 @@ fn start_with_name(
 }
 
 pub fn start() -> Result(actor.Started(Hub), actor.StartError) {
-  start_with_name(None)
+  start_with_broker(broker.local())
+}
+
+pub fn start_with_broker(
+  broker: broker.Broker,
+) -> Result(actor.Started(Hub), actor.StartError) {
+  start_with_name(None, broker)
 }
 
 pub fn supervised(
   name: process.Name(Message),
 ) -> supervision.ChildSpecification(Hub) {
-  supervision.worker(fn() { start_with_name(Some(name)) })
+  supervised_with_broker(name, broker.local())
+}
+
+pub fn supervised_with_broker(
+  name: process.Name(Message),
+  broker: broker.Broker,
+) -> supervision.ChildSpecification(Hub) {
+  supervision.worker(fn() { start_with_name(Some(name), broker) })
 }
 
 pub fn publish(hub: Hub, event: Event) -> Nil {
@@ -101,12 +131,24 @@ pub fn subscribe(hub: Hub, pid: Pid, send: fn(Delivery) -> Nil) -> Nil {
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg {
     Publish(event) -> {
-      let seq = state.seq + 1
-      let delivery =
-        Delivery(id: state.epoch <> "-" <> int.to_string(seq), event:)
-      list.each(state.subscribers, fn(s) { s.send(delivery) })
-      actor.continue(State(..state, seq:))
+      let next = deliver(state, event)
+      case state.broker.mode {
+        "redis" ->
+          broker.publish_async(
+            state.broker,
+            "events",
+            json.to_string(
+              json.object([
+                #("origin", json.string(state.broker.instance_id)),
+                #("event", event_json(event)),
+              ]),
+            ),
+          )
+        _ -> Nil
+      }
+      actor.continue(next)
     }
+    Replicate(event) -> actor.continue(deliver(state, event))
     Subscribe(pid, send, done) -> {
       let sub = Subscriber(pid:, send:, monitor: process.monitor(pid))
       process.send(done, Nil)
@@ -122,15 +164,45 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   }
 }
 
+fn deliver(state: State, event: Event) -> State {
+  let seq = state.seq + 1
+  let delivery = Delivery(id: state.epoch <> "-" <> int.to_string(seq), event:)
+  list.each(state.subscribers, fn(s) { s.send(delivery) })
+  State(..state, seq:)
+}
+
+fn envelope_decoder() -> decode.Decoder(#(String, Event)) {
+  let event_decoder = {
+    use kind <- decode.field("kind", decode.string)
+    use workspace_id <- decode.field("workspace_id", decode.string)
+    use loop_id <- decode.field("loop_id", decode.string)
+    use at_ms <- decode.field("at_ms", decode.int)
+    use payload <- decode.field("payload", decode.dynamic)
+    decode.success(Event(
+      kind:,
+      workspace_id:,
+      loop_id:,
+      at_ms:,
+      payload: broker.json_value(payload),
+    ))
+  }
+  use origin <- decode.field("origin", decode.string)
+  use event <- decode.field("event", event_decoder)
+  decode.success(#(origin, event))
+}
+
+fn event_json(event: Event) -> Json {
+  json.object([
+    #("kind", json.string(event.kind)),
+    #("workspace_id", json.string(event.workspace_id)),
+    #("loop_id", json.string(event.loop_id)),
+    #("at_ms", json.int(event.at_ms)),
+    #("payload", event.payload),
+  ])
+}
+
 pub fn frame(delivery: Delivery) -> String {
-  let data =
-    json.object([
-      #("kind", json.string(delivery.event.kind)),
-      #("workspace_id", json.string(delivery.event.workspace_id)),
-      #("loop_id", json.string(delivery.event.loop_id)),
-      #("at_ms", json.int(delivery.event.at_ms)),
-      #("payload", delivery.event.payload),
-    ])
+  let data = event_json(delivery.event)
   "id: "
   <> delivery.id
   <> "\nevent: "
