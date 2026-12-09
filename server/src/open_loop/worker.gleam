@@ -124,6 +124,7 @@ type Message {
   PromptFinished(key: String, outcome: Result(Nil, String))
   BuildDispatched(run_id: String)
   BuildDispatchFailed(run_id: String, reason: String)
+  ChatUrlResolved(expected_ref: String, outcome: Result(Option(String), String))
   Tick(epoch: Int)
 }
 
@@ -134,6 +135,7 @@ type State {
     self: Subject(Message),
     last_prompt_key: Option(String),
     prompt_in_flight: Option(String),
+    chat_url_resolving: Bool,
     tick_epoch: Int,
     cadence_ms: Int,
   )
@@ -159,6 +161,7 @@ pub fn start_supervised(
       self:,
       last_prompt_key: None,
       prompt_in_flight: None,
+      chat_url_resolving: False,
       tick_epoch: 1,
       cadence_ms:,
     ))
@@ -491,6 +494,8 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(on_build_dispatched(state, run_id))
     BuildDispatchFailed(run_id, reason) ->
       actor.continue(on_build_dispatch_failed(state, run_id, reason))
+    ChatUrlResolved(expected_ref, outcome) ->
+      actor.continue(on_chat_url_resolved(state, expected_ref, outcome))
     Tick(epoch) -> actor.continue(on_tick(state, epoch))
   }
 }
@@ -607,11 +612,22 @@ fn ensure_monoid_chat(
         <> model.stage_to_string(other)
         <> "). Current stage task follows."
     }
-    use chat_ref <- result.try(
+    use #(chat_ref, chat_url) <- result.try(
       state.deps.monoid.ensure_chat(loop, prompt)
       |> result.map_error(WorkerInternal),
     )
-    let bound = Loop(..loop, monoid_chat: Some(chat_ref), updated_at_ms: now)
+    let clean_url =
+      option.or(
+        model.sanitize_http_url(chat_url),
+        model.sanitize_http_url(Some(chat_ref)),
+      )
+    let bound =
+      Loop(
+        ..loop,
+        monoid_chat: Some(chat_ref),
+        monoid_chat_url: clean_url,
+        updated_at_ms: now,
+      )
     use saved <- result.try(save_loop(state, bound))
     publish_loop(state, "loop.chat_bound", saved, now)
     Ok(#(saved, chat_ref, True))
@@ -625,6 +641,64 @@ fn ensure_monoid_chat(
         False -> Ok(#(loop, chat_ref, False))
       }
     None -> create_and_bind()
+  }
+}
+
+fn maybe_backfill_chat_url(state: State, loop: Loop) -> State {
+  case
+    loop.monoid_chat_url,
+    loop.monoid_chat,
+    state.chat_url_resolving,
+    state.deps.monoid.name != "local"
+  {
+    None, Some(chat_ref), False, True ->
+      case needs_remote_chat_upgrade(state, chat_ref) {
+        True -> state
+        False -> {
+          let reply_to = state.self
+          let deps = state.deps
+          let _ =
+            process.spawn_unlinked(fn() {
+              let outcome =
+                safe_call(fn() { deps.monoid.resolve_chat_url(loop) }, fn(err) {
+                  Error("Monoid resolve_chat_url crashed: " <> err)
+                })
+              process.send(reply_to, ChatUrlResolved(chat_ref, outcome))
+            })
+          State(..state, chat_url_resolving: True)
+        }
+      }
+    _, _, _, _ -> state
+  }
+}
+
+fn on_chat_url_resolved(
+  state: State,
+  expected_ref: String,
+  outcome: Result(Option(String), String),
+) -> State {
+  let next_state = State(..state, chat_url_resolving: False)
+  case outcome {
+    Ok(Some(raw_url)) ->
+      case model.sanitize_http_url(Some(raw_url)), load_loop(next_state) {
+        Some(url), Ok(loop)
+          if loop.monoid_chat == Some(expected_ref)
+          && loop.monoid_chat_url == None
+        -> {
+          let now = now_ms()
+          let updated =
+            Loop(..loop, monoid_chat_url: Some(url), updated_at_ms: now)
+          case save_loop(next_state, updated) {
+            Ok(saved) -> {
+              publish_loop(next_state, "loop.updated", saved, now)
+              next_state
+            }
+            Error(_) -> next_state
+          }
+        }
+        _, _ -> next_state
+      }
+    _ -> next_state
   }
 }
 
@@ -1031,7 +1105,8 @@ fn do_advance(
 ) -> #(State, Result(AdvanceOutcome, WorkerError)) {
   case load_loop(state) {
     Error(e) -> #(state, Error(e))
-    Ok(loop) ->
+    Ok(loop) -> {
+      let state = maybe_backfill_chat_url(state, loop)
       case loop.stage {
         Observing -> step_observe_prompt(state, loop, force_prompt)
         Suggesting -> step_suggest_prompt(state, loop, force_prompt)
@@ -1066,6 +1141,7 @@ fn do_advance(
           Error(WorkerConflict("loop is paused; resume before advancing")),
         )
       }
+    }
   }
 }
 

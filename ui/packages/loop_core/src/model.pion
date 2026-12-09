@@ -54,6 +54,7 @@ pub struct LoopItem {
   pub post_merge_metric : Option[Int64]
   pub merge_policy : String
   pub monoid_chat : Option[String]
+  pub monoid_chat_url : Option[String]
   pub updated_at_ms : Int64
 }
 
@@ -290,6 +291,17 @@ pub fn format_metric(v : Int64, unit_str : String) -> String {
 
 pub fn merge_policy_label(policy : String) -> String {
   if policy == "manual" { "Manual review" } else { "Auto-merge" }
+}
+
+pub fn resolved_monoid_chat_url(item : LoopItem) -> Option[String] {
+  match item.monoid_chat_url {
+    Some(u) if is_http_url(u) => Some(u)
+    _ =>
+    match item.monoid_chat {
+      Some(u) if is_http_url(u) => Some(u)
+      _ => None
+    }
+  }
 }
 
 pub fn monoid_chat_label(chat : Option[String]) -> String {
@@ -591,7 +603,8 @@ pub fn showcase_loops() -> Array[LoopItem] {
       active_pr_number: Some(104L),
       post_merge_metric: None,
       merge_policy: "auto",
-      monoid_chat: Some("https://monoid.example.com/c/checkout"),
+      monoid_chat: Some("monoid://connector/ws_demo/office-mac/open-loop-loop_demo_checkout"),
+      monoid_chat_url: Some("https://app.still.fail/o/ws_demo/st_demo/comma%3ATASK%3A1796730000.000001"),
       updated_at_ms: 1796730000000L,
     },
     {
@@ -625,6 +638,7 @@ pub fn showcase_loops() -> Array[LoopItem] {
       post_merge_metric: Some(1L),
       merge_policy: "auto",
       monoid_chat: Some("https://monoid.example.com/c/security"),
+      monoid_chat_url: Some("https://monoid.example.com/c/security"),
       updated_at_ms: 1796729400000L,
     },
     {
@@ -658,6 +672,7 @@ pub fn showcase_loops() -> Array[LoopItem] {
       post_merge_metric: None,
       merge_policy: "manual",
       monoid_chat: Some("https://monoid.example.com/c/search"),
+      monoid_chat_url: Some("https://monoid.example.com/c/search"),
       updated_at_ms: 1796728800000L,
     },
   ]
@@ -1003,6 +1018,7 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     post_merge_metric: item.get_i64("post_merge_metric"),
     merge_policy: str_or(item, "merge_policy", "auto"),
     monoid_chat: opt_str(item, "monoid_chat"),
+    monoid_chat_url: opt_str(item, "monoid_chat_url"),
     updated_at_ms: i64_or(item, "updated_at_ms", 0L),
   })
 }

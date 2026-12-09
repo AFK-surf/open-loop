@@ -232,6 +232,8 @@ test "sign-in gate renders cleanly on desktop and mobile in light and dark modes
 
 test "multi-dimensional metrics switcher and create dialog extra dimensions pass Apple UI craft audit" {
   let (t, app) = tester(1280.0, 820.0)
+  debug_assert(has_text(t, "Monoid Chat ↗"), "expected one-click Monoid Chat button in desktop top bar")
+  debug_assert(has_text(t, "Open in Monoid ↗"), "expected clickable Monoid chat row in desktop properties rail")
   debug_assert(has_text(t, "checkout_p95_ms"), "expected secondary goal dimension rendered")
   debug_assert(has_text(t, "payment_error_bps"), "expected guardrail dimension rendered")
   app.selected_metric_idx.set(2)
@@ -264,6 +266,7 @@ test "multi-dimensional metrics switcher and create dialog extra dimensions pass
   let (mt, mapp) = tester(390.0, 844.0)
   mapp.show_detail.set(true)
   mt.frames(10)
+  debug_assert(has_text(mt, "Open Monoid Chat ↗"), "expected one-click Open Monoid Chat link on mobile detail")
   mapp.selected_metric_idx.set(2)
   mt.frames(8)
   lg::assert_apple_ui(mt, label="open_loop_multi_metric_mobile_light")

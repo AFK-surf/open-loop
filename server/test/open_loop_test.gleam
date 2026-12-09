@@ -75,6 +75,7 @@ fn sample_loop() -> Loop {
     merge_policy: AutoMerge,
     monoid: model.default_monoid_config(),
     monoid_chat: None,
+    monoid_chat_url: None,
     created_at_ms: 1000,
     updated_at_ms: 1000,
   )
@@ -389,9 +390,10 @@ pub fn monoid_mcp_client_live_http_roundtrip_test() {
       ),
     )
 
-  let assert Ok(chat_ref) =
+  let assert Ok(#(chat_ref, chat_url)) =
     client.ensure_chat(loop, monoid.observe_prompt(loop))
   assert chat_ref == "https://monoid.example.com/chat/ol-42"
+  assert chat_url == Some("https://monoid.example.com/chat/ol-42")
 
   let assert Ok(#(auth1, sid1, body1)) = process.receive(recorder, 2000)
   assert auth1 == Ok("Bearer monoid-secret")
@@ -515,8 +517,9 @@ pub fn monoid_mcp_stateful_session_and_sse_test() {
       None,
     )
   let loop = sample_loop()
-  let assert Ok(chat_ref) = client.ensure_chat(loop, "hello")
+  let assert Ok(#(chat_ref, chat_url)) = client.ensure_chat(loop, "hello")
   assert chat_ref == "https://monoid.example.com/chat/sse-1"
+  assert chat_url == Some("https://monoid.example.com/chat/sse-1")
   let assert Ok(1) = process.receive(init_count_sub, 1000)
   let assert Ok(_) = process.receive(init_count_sub, 1000)
 }
@@ -530,7 +533,11 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
       name: "monoid_mcp",
       ensure_chat: fn(loop, _prompt) {
         process.send(events_sub, "create:" <> loop.id)
-        Ok("https://monoid.example.com/c/" <> loop.id)
+        let u = "https://monoid.example.com/c/" <> loop.id
+        Ok(#(u, Some(u)))
+      },
+      resolve_chat_url: fn(loop) {
+        Ok(model.sanitize_http_url(loop.monoid_chat))
       },
       send_turn: fn(chat_ref, prompt) {
         process.send(
@@ -1310,7 +1317,11 @@ pub fn local_placeholder_chat_upgrades_to_remote_monoid_test() {
       name: "monoid_mcp",
       ensure_chat: fn(loop, _prompt) {
         process.send(created_sub, loop.id)
-        Ok("https://monoid.example.com/c/upgraded-" <> loop.id)
+        let u = "https://monoid.example.com/c/upgraded-" <> loop.id
+        Ok(#(u, Some(u)))
+      },
+      resolve_chat_url: fn(loop) {
+        Ok(model.sanitize_http_url(loop.monoid_chat))
       },
       send_turn: fn(_chat_ref, _prompt) { Ok(Nil) },
       archive_chat: fn(_chat_ref) { Ok(Nil) },
@@ -1855,11 +1866,11 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   assert string.contains(connected_raw, "\"url\":\"/mcp\"")
   assert string.contains(connected_raw, "\"workspace_id\":\"" <> ws.id <> "\"")
 
-  // 3. Station sends metadata + task.hello (fetched=4); server replies {}
+  // 3. Station sends metadata (including stillfail_workspace stations) + task.hello (fetched=4)
   let assert Ok(_) =
     ws_send_text_erl(
       sock,
-      "{\"type\":\"metadata\",\"capabilities\":{\"tasks\":2,\"task_models\":{\"claude\":[\"opus\"]},\"stillfail_workspace\":{\"name\":\"Office\"}},\"system_info\":{\"os\":\"darwin\",\"arch\":\"arm64\",\"hostname\":\"office-mac\"}}",
+      "{\"type\":\"metadata\",\"capabilities\":{\"tasks\":2,\"task_models\":{\"claude\":[\"opus\"]},\"stillfail_workspace\":{\"id\":\"ws_demo\",\"name\":\"Office\",\"station\":\"office-mac\",\"stations\":[{\"id\":\"st_peer\",\"name\":\"peer-mac\"},{\"id\":\"st_office_64hex\",\"name\":\"office-mac\"}]}},\"system_info\":{\"os\":\"darwin\",\"arch\":\"arm64\",\"hostname\":\"office-mac\"}}",
     )
   let assert Ok(_) =
     ws_send_text_erl(
@@ -1880,9 +1891,10 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   assert string.contains(monoid_body, "\"connected\":true")
   assert string.contains(monoid_body, "\"station_count\":1")
   assert string.contains(monoid_body, "office-mac")
+  assert string.contains(monoid_body, "st_office_64hex")
   assert string.contains(monoid_body, "claude/opus")
 
-  // 4. ensure_chat sends task.invite then task.put (seq 5 > fetched 4)
+  // 4. ensure_chat sends task.invite then task.put (seq 5 > fetched 4) and builds clickable still.fail URL
   let ws_loop = Loop(..sample_loop(), workspace_id: ws.id)
   let res_sub = process.new_subject()
   let _ =
@@ -1899,7 +1911,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
       sock,
       "{\"id\":\""
         <> invite_id
-        <> "\",\"type\":\"response\",\"result\":{\"session\":\"sess_1\",\"thread\":\"TASK/1\"}}",
+        <> "\",\"type\":\"response\",\"result\":{\"session\":\"comma-1:TASK:1796800001.000001\",\"thread\":\"TASK/1796800001.000001\"}}",
     )
 
   let assert Ok(put1_raw) = ws_recv_text_erl(sock, 3000)
@@ -1915,9 +1927,35 @@ pub fn monoid_connector_websocket_and_rpc_test() {
         <> put1_id
         <> "\",\"type\":\"response\",\"result\":{\"through\":5}}",
     )
-  let assert Ok(Ok(chat_ref)) = process.receive(res_sub, 3000)
+  let assert Ok(Ok(#(chat_ref, chat_url))) = process.receive(res_sub, 3000)
   assert chat_ref
     == "monoid://connector/" <> ws.id <> "/office-mac/open-loop-loop_test_1"
+  assert chat_url
+    == Some(
+      "https://app.still.fail/o/ws_demo/st_office_64hex/comma-1%3ATASK%3A1796800001.000001",
+    )
+
+  // 4b. resolve_chat_url idempotently backfills URL for legacy connector loops
+  let resolve_sub = process.new_subject()
+  let legacy_loop =
+    Loop(..ws_loop, monoid_chat: Some(chat_ref), monoid_chat_url: None)
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(resolve_sub, client.resolve_chat_url(legacy_loop))
+    })
+  let assert Ok(inv2_raw) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(inv2_raw, "\"method\":\"task.invite\"")
+  let assert Ok(inv2_id) =
+    json.parse(inv2_raw, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\""
+        <> inv2_id
+        <> "\",\"type\":\"response\",\"result\":{\"session\":\"comma-1:TASK:1796800001.000001\",\"thread\":\"TASK/1796800001.000001\"}}",
+    )
+  let assert Ok(Ok(resolved_url)) = process.receive(resolve_sub, 3000)
+  assert resolved_url == chat_url
 
   // 5. Station sends task.post -> monotonic seq 6 + idempotent key dedupe
   let assert Ok(_) =
@@ -2784,6 +2822,91 @@ fn write_atomic_erl(path: String, content: String) -> Result(Nil, String)
 
 @external(erlang, "open_loop_ffi", "remove_dir_recursive")
 fn remove_dir_erl(dir: String) -> Result(Nil, String)
+
+pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
+  // 1. Strict HTTP(S) sanitization rejects non-HTTP schemes, whitespace, and malformed origins
+  assert model.sanitize_http_url(Some("javascript:alert(1)")) == None
+  assert model.sanitize_http_url(Some("monoid://local/loop_1")) == None
+  assert model.sanitize_http_url(Some("https://app.still.fail/o/ws/st/k\n"))
+    == Some("https://app.still.fail/o/ws/st/k")
+  assert model.sanitize_http_url(Some("https://app.still.fail/o/ws/st/bad key"))
+    == None
+  assert connector.build_monoid_chat_url(
+      "https://app.still.fail/",
+      Some("ws_1"),
+      Some("st_1"),
+      Some("comma:TASK:1796800001.1"),
+    )
+    == Some("https://app.still.fail/o/ws_1/st_1/comma%3ATASK%3A1796800001.1")
+  assert connector.build_monoid_chat_url(
+      "https://app.still.fail?bad=1",
+      Some("ws_1"),
+      Some("st_1"),
+      Some("comma:TASK:1"),
+    )
+    == None
+
+  // 2. Worker asynchronously backfills monoid_chat_url on advance for legacy connector loops
+  let backfill_done = process.new_subject()
+  let expected_url =
+    "https://app.still.fail/o/01WS/02ST/comma%3ATASK%3A1796810957.726000"
+  let backfill_client =
+    monoid.MonoidClient(
+      name: "monoid_connector",
+      ensure_chat: fn(loop, _prompt) {
+        Ok(#("monoid://connector/ws_local/st/open-loop-" <> loop.id, None))
+      },
+      resolve_chat_url: fn(_loop) {
+        process.send(backfill_done, True)
+        Ok(Some(expected_url))
+      },
+      send_turn: fn(_ref, _prompt) { Ok(Nil) },
+      archive_chat: fn(_ref) { Ok(Nil) },
+    )
+  let #(ctx, _tmp) =
+    start_test_ctx_custom(None, backfill_client, vcs.dry_run_vcs_provider())
+  let c_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Backfill Test\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c_resp.status == 201
+  let assert Ok(loop_id) =
+    json.parse(
+      simulate.read_body(c_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let assert Ok(loop0) = store.get_loop(ctx.store, loop_id)
+  let assert Ok(_) =
+    store.put_loop(
+      ctx.store,
+      Loop(
+        ..loop0,
+        monoid_chat: Some(
+          "monoid://connector/ws_local/st/open-loop-" <> loop_id,
+        ),
+        monoid_chat_url: None,
+      ),
+    )
+
+  let adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert adv.status == 200
+  let assert Ok(True) = process.receive(backfill_done, 2000)
+  // Wait briefly for worker actor to persist ChatUrlResolved
+  process.sleep(60)
+  let get_resp = http_req(ctx, ghttp.Get, "/api/v1/loops/" <> loop_id, "", [])
+  assert get_resp.status == 200
+  let assert Ok(got_url) =
+    json.parse(
+      simulate.read_body(get_resp),
+      decode.at(["loop", "monoid_chat_url"], decode.string),
+    )
+  assert got_url == expected_url
+}
 
 @external(erlang, "open_loop_ffi", "web_asset_from_dir")
 fn web_asset_from_dir_erl(

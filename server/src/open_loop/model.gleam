@@ -113,6 +113,7 @@ pub type Loop {
     merge_policy: MergePolicy,
     monoid: MonoidChatConfig,
     monoid_chat: Option(String),
+    monoid_chat_url: Option(String),
     created_at_ms: Int,
     updated_at_ms: Int,
   )
@@ -1159,6 +1160,7 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("merge_policy", json.string(merge_policy_to_string(l.merge_policy))),
     #("monoid", monoid_config_to_json(l.monoid)),
     #("monoid_chat", json.nullable(l.monoid_chat, json.string)),
+    #("monoid_chat_url", json.nullable(l.monoid_chat_url, json.string)),
     #("created_at_ms", json.int(l.created_at_ms)),
     #("updated_at_ms", json.int(l.updated_at_ms)),
   ])
@@ -1229,6 +1231,11 @@ pub fn loop_decoder() -> Decoder(Loop) {
     None,
     decode.optional(decode.string),
   )
+  use monoid_chat_url_raw <- decode.optional_field(
+    "monoid_chat_url",
+    None,
+    decode.optional(decode.string),
+  )
   use created_at_ms <- decode.field("created_at_ms", decode.int)
   use updated_at_ms <- decode.field("updated_at_ms", decode.int)
   let paused_from_res = case paused_from_raw {
@@ -1267,6 +1274,11 @@ pub fn loop_decoder() -> Decoder(Loop) {
         True, Some(v) -> dict.from_list([#(metric_name, v)])
         _, _ -> post_merge_metrics_raw
       }
+      let monoid_chat_url =
+        option.or(
+          sanitize_http_url(monoid_chat_url_raw),
+          sanitize_http_url(monoid_chat),
+        )
       decode.success(Loop(
         id:,
         workspace_id:,
@@ -1293,6 +1305,7 @@ pub fn loop_decoder() -> Decoder(Loop) {
         merge_policy:,
         monoid:,
         monoid_chat:,
+        monoid_chat_url:,
         created_at_ms:,
         updated_at_ms:,
       ))
@@ -1331,6 +1344,7 @@ fn placeholder_loop() -> Loop {
     merge_policy: AutoMerge,
     monoid: default_monoid_config(),
     monoid_chat: None,
+    monoid_chat_url: None,
     created_at_ms: 0,
     updated_at_ms: 0,
   )
@@ -1628,4 +1642,35 @@ pub fn template_info_to_json(t: TemplateInfo) -> Json {
     #("default_metric", json.string(t.default_metric)),
     #("goal_direction", json.string(t.goal_direction)),
   ])
+}
+
+/// Strictly validate an external HTTP(S) URL (used for Monoid chat links).
+pub fn sanitize_http_url(raw: Option(String)) -> Option(String) {
+  case raw {
+    None -> None
+    Some(s) -> {
+      let trimmed = string.trim(s)
+      let len = string.length(trimmed)
+      let has_bad =
+        len == 0
+        || len > 2048
+        || string.contains(trimmed, " ")
+        || string.contains(trimmed, "\n")
+        || string.contains(trimmed, "\r")
+        || string.contains(trimmed, "\t")
+      case has_bad {
+        True -> None
+        False ->
+          case uri.parse(trimmed) {
+            Ok(parsed) ->
+              case parsed.scheme, parsed.host {
+                Some("https"), Some(host) if host != "" -> Some(trimmed)
+                Some("http"), Some(host) if host != "" -> Some(trimmed)
+                _, _ -> None
+              }
+            Error(_) -> None
+          }
+      }
+    }
+  }
 }

@@ -147,7 +147,12 @@ fn start_server() -> Nil {
     Some(url) -> monoid.mcp_client(url, opt_env("OPEN_LOOP_MONOID_TOKEN"))
     None ->
       case connector_enabled {
-        True -> connector.monoid_client(conn_hub, auth_cfg.public_url)
+        True ->
+          connector.monoid_client_with_app_url(
+            conn_hub,
+            auth_cfg.public_url,
+            opt_env("OPEN_LOOP_MONOID_APP_URL"),
+          )
         False -> monoid.local_client()
       }
   }

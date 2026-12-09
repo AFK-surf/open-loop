@@ -34,6 +34,8 @@ const rpc_timeout_ms = 25_000
 
 type ReadError
 
+pub const default_monoid_app_url = "https://app.still.fail"
+
 pub type StationInfo {
   StationInfo(
     conn_id: String,
@@ -41,6 +43,8 @@ pub type StationInfo {
     name: String,
     workspace: Option(String),
     workspace_name: Option(String),
+    stillfail_station_id: Option(String),
+    stillfail_origin: Option(String),
     os: String,
     arch: String,
     models: List(String),
@@ -68,7 +72,10 @@ pub opaque type Message {
   Touch(conn_id: String, at_ms: Int)
   UpdateMetadata(
     conn_id: String,
+    workspace: Option(String),
     workspace_name: Option(String),
+    stillfail_station_id: Option(String),
+    stillfail_origin: Option(String),
     models: List(String),
     os: Option(String),
     arch: Option(String),
@@ -91,7 +98,7 @@ pub opaque type Message {
     task_id: Option(String),
     method: String,
     params: Json,
-    reply: Subject(Result(#(String, String), String)),
+    reply: Subject(Result(#(StationInfo, String), String)),
   )
   ResolveRpc(conn_id: String, rpc_id: String, outcome: Result(String, String))
   CancelRpc(rpc_id: String)
@@ -112,8 +119,8 @@ type StationEntry {
 type PendingRpc {
   PendingRpc(
     conn_id: String,
-    station_name: String,
-    reply: Subject(Result(#(String, String), String)),
+    station_info: StationInfo,
+    reply: Subject(Result(#(StationInfo, String), String)),
   )
 }
 
@@ -223,6 +230,10 @@ pub fn station_info_to_json(st: StationInfo) -> Json {
     #("name", json.string(st.name)),
     #("workspace", json.nullable(st.workspace, json.string)),
     #("workspace_name", json.nullable(st.workspace_name, json.string)),
+    #(
+      "stillfail_station_id",
+      json.nullable(st.stillfail_station_id, json.string),
+    ),
     #("os", json.string(st.os)),
     #("arch", json.string(st.arch)),
     #("models", json.array(st.models, json.string)),
@@ -326,6 +337,8 @@ pub fn handle_ws(
           name: station_name,
           workspace: sf_workspace,
           workspace_name: None,
+          stillfail_station_id: None,
+          stillfail_origin: None,
           os:,
           arch:,
           models: [],
@@ -484,15 +497,8 @@ fn handle_ws_text(
   case frame_type {
     "heartbeat" -> process.send(st.hub.subject, Touch(st.conn_id, now))
     "metadata" -> {
-      let ws_name =
-        json.parse(
-          raw,
-          decode.at(
-            ["capabilities", "stillfail_workspace", "name"],
-            decode.string,
-          ),
-        )
-        |> option.from_result
+      let #(sf_ws_id, ws_name, sf_station_id, sf_origin) =
+        parse_stillfail_workspace_meta(raw)
       let models = parse_task_models(raw)
       let os =
         json.parse(raw, decode.at(["system_info", "os"], decode.string))
@@ -507,7 +513,10 @@ fn handle_ws_text(
         st.hub.subject,
         UpdateMetadata(
           conn_id: st.conn_id,
+          workspace: sf_ws_id,
           workspace_name: ws_name,
+          stillfail_station_id: sf_station_id,
+          stillfail_origin: sf_origin,
           models:,
           os:,
           arch:,
@@ -653,6 +662,209 @@ fn send_rpc_error(
   Nil
 }
 
+fn parse_stillfail_workspace_meta(
+  raw: String,
+) -> #(Option(String), Option(String), Option(String), Option(String)) {
+  let trim_opt = fn(res: Result(String, json.DecodeError)) {
+    case res {
+      Ok(s) ->
+        case string.trim(s) {
+          "" -> None
+          v -> Some(v)
+        }
+      Error(_) -> None
+    }
+  }
+  let sf_ws_id =
+    json.parse(
+      raw,
+      decode.at(["capabilities", "stillfail_workspace", "id"], decode.string),
+    )
+    |> trim_opt
+  let ws_name =
+    json.parse(
+      raw,
+      decode.at(["capabilities", "stillfail_workspace", "name"], decode.string),
+    )
+    |> trim_opt
+  let direct_station_id =
+    json.parse(
+      raw,
+      decode.at(
+        ["capabilities", "stillfail_workspace", "station_id"],
+        decode.string,
+      ),
+    )
+    |> trim_opt
+  let self_station_name =
+    json.parse(
+      raw,
+      decode.at(
+        ["capabilities", "stillfail_workspace", "station"],
+        decode.string,
+      ),
+    )
+    |> trim_opt
+  let station_entry_dec = {
+    use id <- decode.field("id", decode.string)
+    use name <- decode.optional_field("name", "", decode.string)
+    decode.success(#(string.trim(id), string.trim(name)))
+  }
+  let stations =
+    json.parse(
+      raw,
+      decode.at(
+        ["capabilities", "stillfail_workspace", "stations"],
+        decode.list(station_entry_dec),
+      ),
+    )
+    |> result.unwrap([])
+    |> list.filter(fn(pair) { pair.0 != "" })
+  let resolved_station_id = case direct_station_id {
+    Some(id) -> Some(id)
+    None ->
+      case self_station_name {
+        Some(target_name) -> {
+          let matches =
+            stations
+            |> list.filter(fn(pair) { pair.1 == target_name })
+          case list.last(matches) {
+            Ok(#(id, _)) -> Some(id)
+            Error(_) ->
+              case stations {
+                [#(only_id, _)] -> Some(only_id)
+                _ -> None
+              }
+          }
+        }
+        None ->
+          case stations {
+            [#(only_id, _)] -> Some(only_id)
+            _ -> None
+          }
+      }
+  }
+  let sf_origin =
+    json.parse(
+      raw,
+      decode.at(
+        ["capabilities", "stillfail_workspace", "origin"],
+        decode.string,
+      ),
+    )
+    |> trim_opt
+    |> sanitize_origin
+  #(sf_ws_id, ws_name, resolved_station_id, sf_origin)
+}
+
+fn sanitize_origin(raw: Option(String)) -> Option(String) {
+  case model.sanitize_http_url(raw) {
+    None -> None
+    Some(url) ->
+      case string.contains(url, "?") || string.contains(url, "#") {
+        True -> None
+        False -> Some(strip_trailing_slashes(url))
+      }
+  }
+}
+
+fn strip_trailing_slashes(s: String) -> String {
+  case string.ends_with(s, "/") {
+    True -> strip_trailing_slashes(string.drop_end(s, 1))
+    False -> s
+  }
+}
+
+fn build_invite_params(
+  loop: Loop,
+  task_id: String,
+  public_url: Option(String),
+) -> Json {
+  let start_fields =
+    [
+      #("requester", json.string("open-loop")),
+      #("title", json.string(monoid.chat_title(loop.name))),
+    ]
+    |> append_opt_str("runtime", loop.monoid.runtime)
+    |> append_opt_str("model", loop.monoid.model)
+  let invite_fields = [
+    #("task", json.string(task_id)),
+    #("start", json.object(start_fields)),
+  ]
+  let invite_fields_with_links = case public_url {
+    Some(url) ->
+      case string.starts_with(string.lowercase(url), "https://") {
+        True ->
+          list.append(invite_fields, [
+            #("links", json.object([#("web", json.string(url))])),
+          ])
+        False -> invite_fields
+      }
+    None -> invite_fields
+  }
+  json.object(invite_fields_with_links)
+}
+
+/// Construct the clickable Monoid/still.fail chat URL (`<origin>/o/<ws>/<station>/<encoded_session>`).
+pub fn build_monoid_chat_url(
+  origin: String,
+  sf_workspace: Option(String),
+  sf_station_id: Option(String),
+  session_key: Option(String),
+) -> Option(String) {
+  case sanitize_origin(Some(origin)), sf_workspace, sf_station_id, session_key {
+    Some(clean_origin), Some(ws), Some(st_id), Some(sess) -> {
+      let w = string.trim(ws)
+      let st = string.trim(st_id)
+      let sk = string.trim(sess)
+      case w != "" && st != "" && sk != "" {
+        True ->
+          model.sanitize_http_url(Some(
+            clean_origin
+            <> "/o/"
+            <> uri.percent_encode(w)
+            <> "/"
+            <> uri.percent_encode(st)
+            <> "/"
+            <> uri.percent_encode(sk),
+          ))
+        False -> None
+      }
+    }
+    _, _, _, _ -> None
+  }
+}
+
+fn extract_invite_chat_url(
+  raw: String,
+  st_info: StationInfo,
+  default_origin: String,
+) -> Option(String) {
+  let direct_url =
+    json.parse(raw, decode.at(["result", "url"], decode.string))
+    |> option.from_result
+    |> model.sanitize_http_url
+  let direct_chat_url =
+    json.parse(raw, decode.at(["result", "chat_url"], decode.string))
+    |> option.from_result
+    |> model.sanitize_http_url
+  case option.or(direct_url, direct_chat_url) {
+    Some(u) -> Some(u)
+    None -> {
+      let session_key =
+        json.parse(raw, decode.at(["result", "session"], decode.string))
+        |> option.from_result
+      let origin = option.unwrap(st_info.stillfail_origin, default_origin)
+      build_monoid_chat_url(
+        origin,
+        st_info.workspace,
+        st_info.stillfail_station_id,
+        session_key,
+      )
+    }
+  }
+}
+
 fn parse_task_models(raw: String) -> List(String) {
   let dec =
     decode.at(
@@ -715,7 +927,7 @@ fn call_station_rpc(
   task_id: Option(String),
   method: String,
   params: Json,
-) -> Result(#(String, String), String) {
+) -> Result(#(StationInfo, String), String) {
   let rpc_id = "rpc_" <> random_hex(8)
   let reply = process.new_subject()
   process.send(
@@ -744,60 +956,89 @@ pub fn monoid_client(
   hub: ConnectorHub,
   public_url: Option(String),
 ) -> MonoidClient {
+  monoid_client_with_app_url(hub, public_url, None)
+}
+
+/// Build a MonoidClient with an optional Monoid/still.fail web origin override
+/// (defaults to `https://app.still.fail`).
+pub fn monoid_client_with_app_url(
+  hub: ConnectorHub,
+  public_url: Option(String),
+  monoid_app_url: Option(String),
+) -> MonoidClient {
+  let default_origin =
+    sanitize_origin(monoid_app_url)
+    |> option.unwrap(default_monoid_app_url)
   MonoidClient(
     name: "monoid_connector",
     ensure_chat: fn(loop: Loop, initial_prompt: String) {
       let task_id = monoid.chat_key(loop.id)
-      let start_fields =
-        [
-          #("requester", json.string("open-loop")),
-          #("title", json.string(monoid.chat_title(loop.name))),
-        ]
-        |> append_opt_str("runtime", loop.monoid.runtime)
-        |> append_opt_str("model", loop.monoid.model)
-      let invite_fields = [
-        #("task", json.string(task_id)),
-        #("start", json.object(start_fields)),
-      ]
-      let invite_fields_with_links = case public_url {
-        Some(url) ->
-          case string.starts_with(string.lowercase(url), "https://") {
-            True ->
-              list.append(invite_fields, [
-                #("links", json.object([#("web", json.string(url))])),
-              ])
-            False -> invite_fields
-          }
-        None -> invite_fields
-      }
-      use #(station_name, _invite_raw) <- result.try(call_station_rpc(
+      let invite_params = build_invite_params(loop, task_id, public_url)
+      use #(st_info, invite_raw) <- result.try(call_station_rpc(
         hub,
         loop.workspace_id,
         loop.monoid.station,
         Some(task_id),
         "task.invite",
-        json.object(invite_fields_with_links),
+        invite_params,
       ))
+      let chat_url =
+        extract_invite_chat_url(invite_raw, st_info, default_origin)
       use seq <- result.try(next_task_seq(hub, task_id))
       let full_prompt = enrich_prompt(initial_prompt, public_url)
       let put_params = build_task_put_params(task_id, seq, full_prompt)
       use #(_st, put_raw) <- result.try(call_station_rpc(
         hub,
         loop.workspace_id,
-        Some(station_name),
+        Some(st_info.name),
         Some(task_id),
         "task.put",
         put_params,
       ))
       use _ <- result.try(check_put_accepted(task_id, put_raw))
-      Ok(
+      Ok(#(
         "monoid://connector/"
-        <> loop.workspace_id
-        <> "/"
-        <> station_name
-        <> "/"
-        <> task_id,
-      )
+          <> loop.workspace_id
+          <> "/"
+          <> st_info.name
+          <> "/"
+          <> task_id,
+        chat_url,
+      ))
+    },
+    resolve_chat_url: fn(loop: Loop) {
+      case loop.monoid_chat {
+        None -> Ok(None)
+        Some(chat_ref) ->
+          case model.sanitize_http_url(Some(chat_ref)) {
+            Some(u) -> Ok(Some(u))
+            None ->
+              case parse_connector_ref(chat_ref) {
+                Error(_) -> Ok(None)
+                Ok(#(ws_id, station_name, task_id)) ->
+                  case ws_id == loop.workspace_id {
+                    False -> Ok(None)
+                    True -> {
+                      let invite_params =
+                        build_invite_params(loop, task_id, public_url)
+                      use #(st_info, invite_raw) <- result.try(call_station_rpc(
+                        hub,
+                        ws_id,
+                        Some(station_name),
+                        Some(task_id),
+                        "task.invite",
+                        invite_params,
+                      ))
+                      Ok(extract_invite_chat_url(
+                        invite_raw,
+                        st_info,
+                        default_origin,
+                      ))
+                    }
+                  }
+              }
+          }
+      }
     },
     send_turn: fn(chat_ref: String, prompt: String) {
       use #(ws_id, station_name, task_id) <- result.try(parse_connector_ref(
@@ -996,7 +1237,18 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
           )
         }
       }
-    UpdateMetadata(conn_id, ws_name, models, os, arch, hostname, at_ms) ->
+    UpdateMetadata(
+      conn_id,
+      sf_workspace,
+      ws_name,
+      sf_station_id,
+      sf_origin,
+      models,
+      os,
+      arch,
+      hostname,
+      at_ms,
+    ) ->
       case dict.get(state.stations, conn_id) {
         Error(_) -> actor.continue(state)
         Ok(entry) -> {
@@ -1008,7 +1260,16 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
             StationInfo(
               ..entry.info,
               name: next_name,
+              workspace: option.or(sf_workspace, entry.info.workspace),
               workspace_name: option.or(ws_name, entry.info.workspace_name),
+              stillfail_station_id: option.or(
+                sf_station_id,
+                entry.info.stillfail_station_id,
+              ),
+              stillfail_origin: option.or(
+                sf_origin,
+                entry.info.stillfail_origin,
+              ),
               models:,
               os: option.unwrap(os, entry.info.os),
               arch: option.unwrap(arch, entry.info.arch),
@@ -1185,7 +1446,7 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
           let pending_item =
             PendingRpc(
               conn_id: entry.info.conn_id,
-              station_name: entry.info.name,
+              station_info: entry.info,
               reply:,
             )
           actor.continue(
@@ -1201,8 +1462,12 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
     ResolveRpc(conn_id, rpc_id, outcome) ->
       case dict.get(state.pending, rpc_id) {
         Ok(pending_item) if pending_item.conn_id == conn_id -> {
+          let latest_info = case dict.get(state.stations, conn_id) {
+            Ok(entry) -> entry.info
+            Error(_) -> pending_item.station_info
+          }
           let res = case outcome {
-            Ok(raw) -> Ok(#(pending_item.station_name, raw))
+            Ok(raw) -> Ok(#(latest_info, raw))
             Error(err) -> Error(err)
           }
           process.send(pending_item.reply, res)

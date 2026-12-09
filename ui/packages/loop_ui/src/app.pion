@@ -961,9 +961,27 @@ pub fn App::monoid_footer_label(self : App) -> String {
   }
 }
 
-pub fn App::open_pr_url(self : App, url : String) -> Unit {
+pub fn App::open_external_url(self : App, url : String) -> Unit {
   if self.live_mode && loop_core::is_http_url(url) {
     hostapi::app_tell("open_loop.open_url", url)
+  }
+}
+
+pub fn App::open_pr_url(self : App, url : String) -> Unit {
+  self.open_external_url(url)
+}
+
+pub fn App::selected_monoid_chat_url(self : App) -> Option[String] {
+  match self.selected_loop() {
+    Some(item) => loop_core::resolved_monoid_chat_url(item)
+    None => None
+  }
+}
+
+pub fn App::open_monoid_chat_selected(self : App) -> Unit {
+  match self.selected_monoid_chat_url() {
+    Some(url) => self.open_external_url(url)
+    None => ()
   }
 }
 

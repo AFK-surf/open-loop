@@ -830,6 +830,41 @@ pub fn DsPropRow(
   </ui::Row>
 }
 
+// ── Clickable External-Link Property Row (26px desktop / 44pt mobile touch target) ──
+pub fn DsPropLinkRow(
+  parent : view::View,
+  app : App,
+  label : String,
+  value : String,
+  on_press : () -> Unit,
+  mobile~ : Bool = false,
+) -> Unit {
+  let h = if mobile { 44.0 } else { 26.0 }
+  let l_sz = if mobile { tm_base } else { t_sm }
+  let v_sz = if mobile { tm_base } else { t_sm }
+  let _ = headless::button(
+    parent,
+    fn() { "\{label}: \{value}" },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, _b : headless::Button) -> Unit {
+      press_feel(v)
+      let _ = v
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(h)))
+      .gap(view::Live::Is(s8))
+      .radius(view::Live::Is(r_sm))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .ground(view::Live::By(fn() {
+        let p = pal(app)
+        if v.pressed() || v.pointed() { p.bg_hover } else { 0L }
+      }))
+      let _ = Words(v, text=fn() { label }, size=l_sz, ink=fn() { pal(app).text_quaternary })
+      <ui::Spacer in={v} />
+      let _ = Words(v, text=fn() { value }, size=v_sz, weight=500, ink=fn() { pal(app).brand_link })
+    },
+  )
+}
+
 // ── Monochrome 4-Stage Pipeline Progression (fixed 16px vector icon column + 12px labels) ──
 pub fn DsPipelineList(parent : view::View, app : App, active_step : Int, converged : Bool) -> Unit {
   let labels = ["Signals", "Solutions", "Build PR", "Reflect"]
