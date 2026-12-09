@@ -18,6 +18,7 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import mist
+import open_loop/auth
 import open_loop/events
 import open_loop/ops.{type Context, McpAccepted, McpJson}
 import wisp
@@ -73,6 +74,12 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
       )
     Get, ["openapi.json"] ->
       wisp.json_response(json.to_string(ops.openapi_json(ctx.version)), 200)
+    Get, ["api", "v1", "auth", "status"] -> handle_auth_status(req, ctx)
+    Post, ["api", "v1", "auth", "session"] -> handle_auth_session(req, ctx)
+    Post, ["api", "v1", "auth", "logout"] -> handle_auth_logout(req, ctx)
+    Get, ["api", "v1", "auth", "github"] -> handle_auth_github(req, ctx)
+    Get, ["api", "v1", "auth", "github", "callback"] ->
+      handle_auth_github_callback(req, ctx)
     Post, ["mcp"] -> {
       use _ <- guard_mutation(req, ctx)
       use body <- wisp.require_string_body(req)
@@ -199,11 +206,11 @@ fn guard_origin_and_json(
 }
 
 fn check_host(req: Request(body), ctx: Context) -> Result(Nil, wisp.Response) {
-  // Authenticated deployments (OPEN_LOOP_TOKEN set) trust any Host header (LAN / Tailscale / reverse proxy).
+  // Authenticated deployments trust any Host header (LAN / Tailscale / reverse proxy).
   // Tokenless local mode protects against browser DNS-rebinding by allowing loopback + OPEN_LOOP_ALLOWED_HOSTS.
-  case ctx.auth_token {
-    Some(_) -> Ok(Nil)
-    None ->
+  case auth.is_required(ctx.auth) {
+    True -> Ok(Nil)
+    False ->
       case request.get_header(req, "host") {
         Error(_) -> Ok(Nil)
         Ok(raw_host) -> {
@@ -245,59 +252,257 @@ fn is_trusted_local_host(host: String, allowed_hosts: List(String)) -> Bool {
 }
 
 fn check_auth(req: Request(body), ctx: Context) -> Result(Nil, wisp.Response) {
-  case ctx.auth_token {
-    None -> Ok(Nil)
-    Some(expected) ->
-      case request.get_header(req, "authorization") {
-        Ok(header) -> {
-          let trimmed = string.trim(header)
-          case string.starts_with(trimmed, "Bearer ") {
-            True -> {
-              let given = string.drop_start(trimmed, 7)
-              case crypto.secure_compare(<<given:utf8>>, <<expected:utf8>>) {
-                True -> Ok(Nil)
-                False ->
-                  Error(json_error(401, "unauthorized", "invalid bearer token"))
-              }
-            }
-            False ->
-              Error(json_error(
-                401,
-                "unauthorized",
-                "expected Authorization: Bearer <token>",
-              ))
-          }
-        }
-        Error(_) ->
-          Error(json_error(401, "unauthorized", "missing Authorization header"))
+  case auth.authenticate_request(req, ctx.auth) {
+    Ok(_) -> Ok(Nil)
+    Error(msg) -> Error(json_error(401, "unauthorized", msg))
+  }
+}
+
+fn handle_auth_status(req: wisp.Request, ctx: Context) -> wisp.Response {
+  let required = auth.is_required(ctx.auth)
+  let #(authed, user_json) = case required {
+    False -> #(True, json.null())
+    True ->
+      case auth.authenticate_request(req, ctx.auth) {
+        Ok(Some(u)) -> #(True, json.string(u.subject))
+        Ok(None) -> #(True, json.null())
+        Error(_) -> #(False, json.null())
       }
+  }
+  wisp.json_response(
+    json.to_string(
+      json.object([
+        #("auth_required", json.bool(required)),
+        #("authenticated", json.bool(authed)),
+        #("user", user_json),
+        #("providers", json.array(auth.providers(ctx.auth), json.string)),
+      ]),
+    ),
+    200,
+  )
+  |> response.set_header("cache-control", "no-store")
+}
+
+fn handle_auth_session(req: wisp.Request, ctx: Context) -> wisp.Response {
+  use _ <- guard_origin_and_json(req)
+  case auth.has_token(ctx.auth) {
+    False ->
+      json_error(
+        400,
+        "invalid_argument",
+        "Token sign-in is not enabled on this server",
+      )
+      |> response.set_header("cache-control", "no-store")
+    True -> {
+      use body_str <- wisp.require_string_body(req)
+      case json.parse(body_str, decode.at(["token"], decode.string)) {
+        Error(_) ->
+          json_error(400, "invalid_json", "expected JSON object with token")
+          |> response.set_header("cache-control", "no-store")
+        Ok(given) ->
+          case auth.verify_token_secret(ctx.auth, string.trim(given)) {
+            False ->
+              json_error(401, "unauthorized", "Invalid access token")
+              |> response.set_header("cache-control", "no-store")
+            True -> {
+              let secure = auth.is_https_request(req, ctx.auth)
+              let cookie_val =
+                auth.mint_session_cookie(
+                  ctx.auth,
+                  "token",
+                  "token",
+                  auth.now_ms() / 1000,
+                )
+              let set_cookie =
+                auth.set_cookie_header(
+                  auth.session_cookie_name,
+                  cookie_val,
+                  "/",
+                  auth.session_ttl_seconds,
+                  secure,
+                )
+              wisp.json_response(
+                json.to_string(
+                  json.object([
+                    #("authenticated", json.bool(True)),
+                    #("user", json.string("token")),
+                  ]),
+                ),
+                200,
+              )
+              |> response.set_header("cache-control", "no-store")
+              |> response.prepend_header("set-cookie", set_cookie)
+            }
+          }
+      }
+    }
+  }
+}
+
+fn handle_auth_logout(req: wisp.Request, ctx: Context) -> wisp.Response {
+  use _ <- guard_same_origin(req)
+  let secure = auth.is_https_request(req, ctx.auth)
+  let clear_cookie =
+    auth.clear_cookie_header(auth.session_cookie_name, "/", secure)
+  wisp.json_response(
+    json.to_string(json.object([#("authenticated", json.bool(False))])),
+    200,
+  )
+  |> response.set_header("cache-control", "no-store")
+  |> response.prepend_header("set-cookie", clear_cookie)
+}
+
+fn handle_auth_github(req: wisp.Request, ctx: Context) -> wisp.Response {
+  case auth.has_github(ctx.auth) {
+    False ->
+      json_error(404, "not_found", "GitHub OAuth is not configured")
+      |> response.set_header("cache-control", "no-store")
+    True -> {
+      let state = auth.random_hex(24)
+      let redirect_uri =
+        auth.public_origin(req, ctx.auth) <> "/api/v1/auth/github/callback"
+      case auth.build_github_authorize_url(ctx.auth, redirect_uri, state) {
+        Error(msg) ->
+          json_error(500, "internal_error", msg)
+          |> response.set_header("cache-control", "no-store")
+        Ok(target_url) -> {
+          let secure = auth.is_https_request(req, ctx.auth)
+          let signed_state = auth.sign_value(ctx.auth.session_key, state)
+          let state_cookie =
+            auth.set_cookie_header(
+              auth.oauth_state_cookie_name,
+              signed_state,
+              "/api/v1/auth/github/callback",
+              auth.oauth_state_ttl_seconds,
+              secure,
+            )
+          wisp.response(302)
+          |> response.set_header("location", target_url)
+          |> response.set_header("cache-control", "no-store")
+          |> response.prepend_header("set-cookie", state_cookie)
+        }
+      }
+    }
+  }
+}
+
+fn handle_auth_github_callback(
+  req: wisp.Request,
+  ctx: Context,
+) -> wisp.Response {
+  let secure = auth.is_https_request(req, ctx.auth)
+  let clear_state =
+    auth.clear_cookie_header(
+      auth.oauth_state_cookie_name,
+      "/api/v1/auth/github/callback",
+      secure,
+    )
+  let fail_redirect = fn(code: String) {
+    wisp.response(302)
+    |> response.set_header("location", "/?auth_error=" <> code)
+    |> response.set_header("cache-control", "no-store")
+    |> response.prepend_header("set-cookie", clear_state)
+  }
+  case auth.has_github(ctx.auth) {
+    False -> fail_redirect("oauth_failed")
+    True -> {
+      let query = wisp.get_query(req)
+      let code_opt = list.key_find(query, "code") |> option.from_result
+      let state_opt = list.key_find(query, "state") |> option.from_result
+      let cookie_state_opt =
+        request.get_header(req, "cookie")
+        |> result.map(fn(h) {
+          auth.extract_cookie(h, auth.oauth_state_cookie_name)
+        })
+        |> result.unwrap(None)
+      case code_opt, state_opt, cookie_state_opt {
+        Some(code), Some(given_state), Some(signed_cookie)
+          if code != "" && given_state != ""
+        ->
+          case auth.verify_value(ctx.auth.session_key, signed_cookie) {
+            Ok(expected_state) ->
+              case
+                crypto.secure_compare(<<given_state:utf8>>, <<
+                  expected_state:utf8,
+                >>)
+              {
+                False -> fail_redirect("invalid_state")
+                True -> {
+                  let redirect_uri =
+                    auth.public_origin(req, ctx.auth)
+                    <> "/api/v1/auth/github/callback"
+                  case auth.exchange_github_code(ctx.auth, code, redirect_uri) {
+                    Error(err_code) -> fail_redirect(err_code)
+                    Ok(login) -> {
+                      let session_val =
+                        auth.mint_session_cookie(
+                          ctx.auth,
+                          login,
+                          "github",
+                          auth.now_ms() / 1000,
+                        )
+                      let session_cookie =
+                        auth.set_cookie_header(
+                          auth.session_cookie_name,
+                          session_val,
+                          "/",
+                          auth.session_ttl_seconds,
+                          secure,
+                        )
+                      wisp.response(302)
+                      |> response.set_header("location", "/")
+                      |> response.set_header("cache-control", "no-store")
+                      |> response.prepend_header("set-cookie", clear_state)
+                      |> response.prepend_header("set-cookie", session_cookie)
+                    }
+                  }
+                }
+              }
+            Error(_) -> fail_redirect("invalid_state")
+          }
+        _, _, _ -> fail_redirect("invalid_state")
+      }
+    }
   }
 }
 
 fn check_same_origin(req: wisp.Request) -> Result(Nil, wisp.Response) {
-  case request.get_header(req, "origin") {
-    Error(_) -> Ok(Nil)
-    Ok(origin) -> {
-      let host_header =
-        request.get_header(req, "host")
-        |> result.unwrap(case req.port {
-          Some(p) -> req.host <> ":" <> int.to_string(p)
-          None -> req.host
-        })
-      let origin_lc = string.lowercase(string.trim(origin))
-      let host_lc = string.lowercase(string.trim(host_header))
-      let allowed_http = "http://" <> host_lc
-      let allowed_https = "https://" <> host_lc
-      case origin_lc == allowed_http || origin_lc == allowed_https {
-        True -> Ok(Nil)
-        False ->
-          Error(json_error(
-            403,
-            "forbidden_origin",
-            "cross-origin state-changing requests are forbidden",
-          ))
+  let cross_site = case request.get_header(req, "sec-fetch-site") {
+    Ok(v) -> string.lowercase(string.trim(v)) == "cross-site"
+    Error(_) -> False
+  }
+  case cross_site {
+    True ->
+      Error(json_error(
+        403,
+        "forbidden_origin",
+        "cross-site state-changing requests are forbidden",
+      ))
+    False ->
+      case request.get_header(req, "origin") {
+        Error(_) -> Ok(Nil)
+        Ok(origin) -> {
+          let host_header =
+            request.get_header(req, "host")
+            |> result.unwrap(case req.port {
+              Some(p) -> req.host <> ":" <> int.to_string(p)
+              None -> req.host
+            })
+          let origin_lc = string.lowercase(string.trim(origin))
+          let host_lc = string.lowercase(string.trim(host_header))
+          let allowed_http = "http://" <> host_lc
+          let allowed_https = "https://" <> host_lc
+          case origin_lc == allowed_http || origin_lc == allowed_https {
+            True -> Ok(Nil)
+            False ->
+              Error(json_error(
+                403,
+                "forbidden_origin",
+                "cross-origin state-changing requests are forbidden",
+              ))
+          }
+        }
       }
-    }
   }
 }
 

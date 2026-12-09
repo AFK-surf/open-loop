@@ -115,6 +115,16 @@ test "synchronous boot drain populates loops and detail before Frame 1 build_app
   let seed = loop_core::showcase_loops()
   let boot_worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
     match cmd {
+      ApiCmd::FetchAuthStatus =>
+      emit(
+        ApiEvent::AuthLoaded({
+          auth_required: false,
+          authenticated: true,
+          user: "",
+          has_github: false,
+          has_token: false,
+        }),
+      )
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
       ApiCmd::FetchDetail(id) => emit(ApiEvent::DetailLoaded(loop_core::showcase_detail(id)))
       _ => ()
@@ -122,7 +132,7 @@ test "synchronous boot drain populates loops and detail before Frame 1 build_app
   })
   let boot_app = App::new(boot_worker, live_mode=true)
   let transport = Transport::new()
-  boot_app.refresh()
+  boot_app.start()
   boot_app.drain_ready(transport)
   debug_assert(boot_app.selected_id.untracked() == seed[0].id, "expected first loop selected before build_app")
   debug_assert(boot_app.current_detail_untracked() is Some(_), "expected detail loaded before build_app")
@@ -132,4 +142,45 @@ test "synchronous boot drain populates loops and detail before Frame 1 build_app
   debug_assert(has_text(t, "Checkout Conversion Rate"), "Frame 1 must render populated loop title")
   debug_assert(!has_text(t, "Loading loop telemetry"), "Frame 1 must not show loading telemetry placeholder")
   t.dispose()
+}
+
+test "sign-in gate renders cleanly on desktop and mobile in light and dark modes with zero raw error banner" {
+  let sizes : Array[(Double, Double)] = [(1280.0, 820.0), (390.0, 844.0)]
+  for size in sizes {
+    let app = mock_app(seed=[])
+    app.on_event(
+      ApiEvent::AuthLoaded({
+        auth_required: true,
+        authenticated: false,
+        user: "",
+        has_github: true,
+        has_token: true,
+      }),
+    )
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=size.0, h=size.1, theme=lg::ui_theme)
+    t.frames(12)
+    lg::assert_apple_ui(t, label="open_loop_signin_light")
+    debug_assert(has_text(t, "Continue with GitHub"), "expected GitHub OAuth CTA on sign-in gate")
+    debug_assert(has_text(t, "Sign in with Token"), "expected Token sign-in CTA on sign-in gate")
+    debug_assert(!has_text(t, "Error Notice"), "initial sign-in gate must never show raw error banner")
+    app.toggle_dark()
+    t.frames(10)
+    lg::assert_apple_ui(t, label="open_loop_signin_dark")
+    t.dispose()
+  }
+
+  // Session expiry (401) transitions cleanly to sign-in gate and clears workspace error banner
+  let app = mock_app()
+  app.on_event(
+    ApiEvent::AuthLoaded({
+      auth_required: true,
+      authenticated: true,
+      user: "alice",
+      has_github: true,
+      has_token: true,
+    }),
+  )
+  app.on_event(ApiEvent::AuthExpired)
+  debug_assert(app.needs_signin(), "AuthExpired must activate sign-in gate")
+  debug_assert(app.error_banner.get() == "", "AuthExpired must clear raw workspace error banner")
 }

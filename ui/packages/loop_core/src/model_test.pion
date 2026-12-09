@@ -61,3 +61,21 @@ test "decode_loop_detail, sparkline_bars, and decode_error_message work end-to-e
   )
   debug_assert(decode_error_message("not-json", 502) == "HTTP 502", "falls back to status code")
 }
+
+test "decode_auth_status parses GitHub and token providers cleanly" {
+  match decode_auth_status("{\"auth_required\":true,\"authenticated\":false,\"user\":null,\"providers\":[\"github\",\"token\"]}") {
+    Ok(st) => {
+      debug_assert(st.auth_required && !st.authenticated, "expected unauthenticated required state")
+      debug_assert(st.has_github && st.has_token, "expected both github and token providers")
+      debug_assert(st.user == "", "expected empty user when null")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match decode_auth_status("{\"auth_required\":true,\"authenticated\":true,\"user\":\"alice\",\"providers\":[\"github\"]}") {
+    Ok(st) => {
+      debug_assert(st.authenticated && st.user == "alice", "expected authenticated user")
+      debug_assert(st.has_github && !st.has_token, "expected github only")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}

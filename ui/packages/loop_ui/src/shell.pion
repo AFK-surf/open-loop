@@ -24,7 +24,17 @@ pub fn build_app(root : view::View, app : App) -> Unit {
       fn() {
         let w = room.width()
         let dark = app.dark.get()
-        if w >= 1030.0 {
+        if !app.auth_checked.get() {
+          if dark { -2 } else { -1 }
+        } else if app.needs_signin() {
+          if w < 820.0 {
+            if dark { 13 } else { 12 }
+          } else if dark {
+            11
+          } else {
+            10
+          }
+        } else if w >= 1030.0 {
           if dark { 3 } else { 1 }
         } else if w >= 820.0 {
           if dark { 7 } else { 6 }
@@ -41,7 +51,13 @@ pub fn build_app(root : view::View, app : App) -> Unit {
           let h = root.window_h()
           if h > 0.0 { Some(h) } else { room.height() }
         }))
-        if mode == 1 || mode == 3 {
+        if mode < 0 {
+          ()
+        } else if mode == 10 || mode == 11 {
+          build_signin_gate(v, app, false)
+        } else if mode == 12 || mode == 13 {
+          build_signin_gate(v, app, true)
+        } else if mode == 1 || mode == 3 {
           build_desktop_shell(v, app, true)
         } else if mode == 6 || mode == 7 {
           build_desktop_shell(v, app, false)
@@ -95,6 +111,170 @@ fn pause_label_selected(app : App) -> String {
 
 fn theme_toggle_icon(app : App) -> lg::IconKind {
   if app.dark.untracked() { lg::IconKind::Sun } else { lg::IconKind::Moon }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// FULL-SCREEN SIGN-IN GATE (GitHub OAuth + Access Token)
+// ══════════════════════════════════════════════════════════════════════════════
+fn build_signin_gate(parent : view::View, app : App, mobile : Bool) -> Unit {
+  let title_sz = if mobile { tm_title } else { t_title }
+  let body_sz = if mobile { tm_sm } else { t_base }
+  let btn_sz : BtnSize = if mobile { .Touch } else { .Sm }
+  <ui::Col
+    in={parent}
+    fill
+    children={fn(col : view::View) -> Unit {
+      <ui::Row in={col} pad_x={s20} pad_y={s16} align={.Middle} rigid>
+        <ui::Spacer />
+        <DsIconButton app={app} label="Toggle Theme" icon={theme_toggle_icon(app)} size={28.0} icon_size={14.0} on_press=>{app.toggle_dark()} />
+      </ui::Row>
+      let _ = col.box(fn(center_wrap : view::View) -> Unit {
+        let _ = center_wrap.fill().by_room(fn(rv : view::View, room : view::Room) -> Unit {
+          let _ = rv.fill().center().padding(view::Live::Is((s16, s16, s16, g32)))
+          let _ = rv.box(fn(card : view::View) -> Unit {
+            let _ = card
+            .width(view::Live::By(fn() {
+              let avail = room.width() - 32.0
+              if avail > 360.0 {
+                Some(360.0)
+              } else if avail > 0.0 {
+                Some(avail)
+              } else {
+                Some(360.0)
+              }
+            }))
+            .padding(view::Live::Is((g24, g24, g24, g24)))
+            .gap(view::Live::Is(s16))
+            .radius(view::Live::Is(r_lg))
+            .ground(view::Live::By(fn() { pal(app).bg_primary }))
+            .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+            .shadow(view::Live::By(fn() { pal(app).shadow_sm }))
+            .says(view::Live::Is(Some(view::said(view::Role::Group, label="Sign In"))))
+
+            <ui::Col
+              in={card}
+              gap={s8}
+              children={fn(hdr : view::View) -> Unit {
+                <ui::Row
+                  in={hdr}
+                  gap={s10}
+                  align={.Middle}
+                  rigid
+                  children={fn(br : view::View) -> Unit {
+                    DsBrandMark(br, app)
+                    let _ = Words(br, text=fn() { "Open Loop" }, size=title_sz, weight=500, ink=fn() { pal(app).text_primary })
+                  }}
+                />
+                <Words
+                  in={hdr}
+                  text=>{"Sign in to manage continuous optimization loops."}
+                  size={body_sz}
+                  ink=>{pal(app).text_tertiary}
+                  wrap
+                />
+              }}
+            />
+
+            let _ = card.box(fn(err_slot : view::View) -> Unit {
+              err_slot.pick(
+                fn() { app.auth_error.get() != "" },
+                fn(ev : view::View, has_err : Bool) -> Unit {
+                  if has_err {
+                    let _ = ev.box(fn(banner : view::View) -> Unit {
+                      let _ = banner
+                      .padding(view::Live::Is((s12, s10, s12, s10)))
+                      .radius(view::Live::Is(r_sm))
+                      .ground(view::Live::By(fn() { pal(app).error_bg }))
+                      .edge(view::Live::By(fn() { (border_w, pal(app).error_border) }))
+                      .says(view::Live::Is(Some(view::said(view::Role::Group, label="Sign In Error"))))
+                      <Words in={banner} text=>{app.auth_error.get()} size={t_sm} weight={500} ink=>{pal(app).error} wrap />
+                    })
+                  }
+                },
+                at_once=true,
+              )
+            })
+
+            let _ = card.box(fn(prov_slot : view::View) -> Unit {
+              prov_slot.pick(
+                fn() {
+                  let gh = if app.auth_has_github.get() { 2 } else { 0 }
+                  let tk = if app.auth_has_token.get() { 1 } else { 0 }
+                  gh + tk
+                },
+                fn(pv : view::View, mask : Int) -> Unit {
+                  let has_gh = mask == 2 || mask == 3
+                  let has_tk = mask == 1 || mask == 3
+                  <ui::Col
+                    in={pv}
+                    gap={s12}
+                    children={fn(body : view::View) -> Unit {
+                      if has_gh {
+                        <ui::Row in={body} rigid>
+                          <DsButton
+                            app={app}
+                            label=>{"Continue with GitHub"}
+                            size={btn_sz}
+                            tone={.Primary}
+                            full_width
+                            on_press=>{app.signin_github()}
+                          />
+                        </ui::Row>
+                      }
+                      if has_gh && has_tk {
+                        <ui::Row
+                          in={body}
+                          gap={s10}
+                          align={.Middle}
+                          rigid
+                          children={fn(div_row : view::View) -> Unit {
+                            let _ = div_row.box(fn(l : view::View) -> Unit {
+                              let _ = l.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(border_w))).ground(view::Live::By(fn() { pal(app).border_primary }))
+                            })
+                            <Words in={div_row} text=>{"or"} size={t_sm} ink=>{pal(app).text_quaternary} />
+                            let _ = div_row.box(fn(r : view::View) -> Unit {
+                              let _ = r.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(border_w))).ground(view::Live::By(fn() { pal(app).border_primary }))
+                            })
+                          }}
+                        />
+                      }
+                      if has_tk {
+                        let _ = DsField(body, app, app.field_token, placeholder="Paste OPEN_LOOP_TOKEN", label="Access token", secret=true)
+                        <ui::Row in={body} rigid>
+                          <DsButton
+                            app={app}
+                            label=>{if app.auth_busy.get() { "Signing in…" } else { "Sign in with Token" }}
+                            size={btn_sz}
+                            tone={if has_gh { .Secondary } else { .Primary }}
+                            disabled=>{app.auth_busy.get()}
+                            full_width
+                            on_press=>{app.submit_token_signin()}
+                          />
+                        </ui::Row>
+                      }
+                      if !has_gh && !has_tk {
+                        <ui::Row in={body} rigid>
+                          <DsButton
+                            app={app}
+                            label=>{"Retry"}
+                            size={btn_sz}
+                            tone={.Primary}
+                            full_width
+                            on_press=>{app.start()}
+                          />
+                        </ui::Row>
+                      }
+                    }}
+                  />
+                },
+                at_once=true,
+              )
+            })
+          })
+        })
+      })
+    }}
+  />
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -160,7 +340,17 @@ fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
             rigid
             children={fn(btns : view::View) -> Unit {
               <DsIconButton in={btns} app={app} label="New Loop" icon={.Plus} size={26.0} icon_size={14.0} on_press=>{app.open_create()} />
-              <DsIconButton in={btns} app={app} label="API Token" icon={.Lock} size={26.0} icon_size={13.0} on_press=>{app.open_token()} />
+              let _ = btns.box(fn(auth_btn : view::View) -> Unit {
+                auth_btn.pick(
+                  fn() { app.auth_required.get() && app.authenticated.get() },
+                  fn(av : view::View, show_out : Bool) -> Unit {
+                    if show_out {
+                      <DsIconButton in={av} app={app} label="Sign Out" icon={.Lock} size={26.0} icon_size={13.0} on_press=>{app.sign_out()} />
+                    }
+                  },
+                  at_once=true,
+                )
+              })
               <DsIconButton in={btns} app={app} label="Toggle Theme" icon={theme_toggle_icon(app)} size={26.0} icon_size={14.0} on_press=>{app.toggle_dark()} />
             }}
           />
@@ -593,17 +783,32 @@ fn build_mobile_native_list(parent : view::View, app : App) -> Unit {
     header_height={52.0}
     top_edge_blur={true}
     trailing={fn(tr : view::View) -> Unit {
-      <lg::BarPillGroup in={tr} height={38.0} label="Loop Actions">
-        <lg::Button flat ghost height={32.0} pad_x={8.0} label="New Loop" on_press=>{app.open_create()}>
-          <lg::Icon kind={.Plus} size={16.0} color_by=>{pal(app).text_primary} />
-        </lg::Button>
-        <lg::Button flat ghost height={32.0} pad_x={8.0} label="API Token" on_press=>{app.open_token()}>
-          <lg::Icon kind={.Lock} size={15.0} color_by=>{pal(app).text_secondary} />
-        </lg::Button>
-        <lg::Button flat ghost height={32.0} pad_x={8.0} label="Toggle Theme" on_press=>{app.toggle_dark()}>
-          <lg::Icon kind={theme_toggle_icon(app)} size={16.0} color_by=>{pal(app).text_secondary} />
-        </lg::Button>
-      </lg::BarPillGroup>
+      <lg::BarPillGroup
+        in={tr}
+        height={38.0}
+        label="Loop Actions"
+        children={fn(pg : view::View) -> Unit {
+          <lg::Button in={pg} flat ghost height={32.0} pad_x={8.0} label="New Loop" on_press=>{app.open_create()}>
+            <lg::Icon kind={.Plus} size={16.0} color_by=>{pal(app).text_primary} />
+          </lg::Button>
+          let _ = pg.box(fn(auth_slot : view::View) -> Unit {
+            auth_slot.pick(
+              fn() { app.auth_required.get() && app.authenticated.get() },
+              fn(av : view::View, show_out : Bool) -> Unit {
+                if show_out {
+                  <lg::Button in={av} flat ghost height={32.0} pad_x={8.0} label="Sign Out" on_press=>{app.sign_out()}>
+                    <lg::Icon kind={.Lock} size={15.0} color_by=>{pal(app).text_secondary} />
+                  </lg::Button>
+                }
+              },
+              at_once=true,
+            )
+          })
+          <lg::Button in={pg} flat ghost height={32.0} pad_x={8.0} label="Toggle Theme" on_press=>{app.toggle_dark()}>
+            <lg::Icon kind={theme_toggle_icon(app)} size={16.0} color_by=>{pal(app).text_secondary} />
+          </lg::Button>
+        }}
+      />
     }}
     children={fn(feed : view::View) -> Unit {
       <ui::Col

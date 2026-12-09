@@ -13,6 +13,7 @@ import gleam/result
 import gleam/string
 import logging
 import mist
+import open_loop/auth
 import open_loop/events
 import open_loop/http
 import open_loop/monoid
@@ -63,13 +64,40 @@ fn start_server() -> Nil {
       }
   }
   let auth_token = opt_env("OPEN_LOOP_TOKEN")
+  let github_client_id = opt_env("OPEN_LOOP_GITHUB_CLIENT_ID")
+  let github_client_secret = opt_env("OPEN_LOOP_GITHUB_CLIENT_SECRET")
+  let github_allowed_users = case opt_env("OPEN_LOOP_GITHUB_ALLOWED_USERS") {
+    None -> []
+    Some(raw) ->
+      raw
+      |> string.split(",")
+      |> list.map(fn(s) { string.lowercase(string.trim(s)) })
+      |> list.filter(fn(s) { s != "" })
+  }
+  let auth_cfg =
+    auth.AuthConfig(
+      token: auth_token,
+      github_client_id:,
+      github_client_secret:,
+      github_allowed_users:,
+      public_url: opt_env("OPEN_LOOP_PUBLIC_URL"),
+      session_key: auth.derive_session_key(
+        opt_env("OPEN_LOOP_SESSION_SECRET"),
+        github_client_secret,
+        auth_token,
+      ),
+      github_oauth_base: opt_env("OPEN_LOOP_GITHUB_OAUTH_BASE")
+        |> option.unwrap("https://github.com"),
+      github_api_base: opt_env("OPEN_LOOP_GITHUB_API_BASE")
+        |> option.unwrap("https://api.github.com"),
+    )
   let is_loopback = bind == "127.0.0.1" || bind == "localhost" || bind == "::1"
-  case !is_loopback && auth_token == None {
+  case !is_loopback && !auth.is_required(auth_cfg) {
     True ->
       fail(
         "refusing to bind non-loopback address "
         <> bind
-        <> " without OPEN_LOOP_TOKEN",
+        <> " without OPEN_LOOP_TOKEN or GitHub OAuth",
       )
     False -> Nil
   }
@@ -126,7 +154,7 @@ fn start_server() -> Nil {
       hub:,
       registry: reg,
       version: version(),
-      auth_token:,
+      auth: auth_cfg,
       allowed_hosts:,
       monoid_mode: monoid_client.name,
     )

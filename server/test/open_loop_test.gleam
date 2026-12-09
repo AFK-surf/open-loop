@@ -12,6 +12,7 @@ import gleam/otp/static_supervisor as supervisor
 import gleam/string
 import gleeunit
 import mist
+import open_loop/auth
 import open_loop/events
 import open_loop/http
 import open_loop/model.{
@@ -97,7 +98,7 @@ fn start_test_ctx_full(
       hub:,
       registry: reg,
       version: "0.2.0-test",
-      auth_token:,
+      auth: auth.token_only(auth_token),
       allowed_hosts:,
       monoid_mode: monoid_client.name,
     )
@@ -1481,6 +1482,239 @@ pub fn web_asset_compression_and_etag_negotiation_test() {
   assert vary406 == "accept-encoding"
 
   let _ = remove_dir_erl(tmp_dir)
+  let _ = remove_dir_erl(data_dir)
+}
+
+pub fn auth_session_cookie_and_github_oauth_test() {
+  let mock_port = free_port()
+  let mock_base = "http://127.0.0.1:" <> int.to_string(mock_port)
+  let mock_handler = fn(req: request.Request(mist.Connection)) {
+    let segs = request.path_segments(req)
+    let auth_hdr = request.get_header(req, "authorization")
+    case req.method, segs {
+      ghttp.Post, ["login", "oauth", "access_token"] -> {
+        let body = case mist.read_body(req, 65_536) {
+          Ok(r) ->
+            bit_array_to_string(r.body)
+            |> fn(x) {
+              case x {
+                Ok(s) -> s
+                Error(_) -> ""
+              }
+            }
+          Error(_) -> ""
+        }
+        let tok = case string.contains(body, "good_code") {
+          True -> "gho_alice_token"
+          False -> "gho_mallory_token"
+        }
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"access_token\":\"" <> tok <> "\"}",
+          )),
+        )
+      }
+      ghttp.Get, ["user"] -> {
+        let login = case auth_hdr {
+          Ok("Bearer gho_alice_token") -> "Alice"
+          _ -> "mallory"
+        }
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string("{\"login\":\"" <> login <> "\"}")),
+        )
+      }
+      _, _ ->
+        response.new(404)
+        |> response.set_body(mist.Bytes(bytes_tree.from_string("not found")))
+    }
+  }
+  let assert Ok(_) =
+    mist.new(mock_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(mock_port)
+    |> mist.start
+
+  let #(base_ctx, data_dir) = start_test_ctx(Some("top-secret-token"))
+  let gh_cfg =
+    auth.AuthConfig(
+      token: Some("top-secret-token"),
+      github_client_id: Some("gh_client_123"),
+      github_client_secret: Some("gh_secret_456"),
+      github_allowed_users: ["alice"],
+      public_url: Some("https://loop.example.com"),
+      session_key: auth.derive_session_key(None, Some("gh_secret_456"), None),
+      github_oauth_base: mock_base,
+      github_api_base: mock_base,
+    )
+  let ctx = ops.Context(..base_ctx, auth: gh_cfg)
+
+  // 1. Unauthenticated /api/v1/auth/status reports providers without 401
+  let st_resp =
+    http.handle_wisp(simulate.request(ghttp.Get, "/api/v1/auth/status"), ctx)
+  assert st_resp.status == 200
+  let st_body = simulate.read_body(st_resp)
+  assert string.contains(st_body, "\"auth_required\":true")
+  assert string.contains(st_body, "\"authenticated\":false")
+  assert string.contains(st_body, "\"github\"")
+  assert string.contains(st_body, "\"token\"")
+
+  // 2. Cross-site POST /api/v1/auth/session rejected with 403
+  let csrf_req =
+    simulate.request(ghttp.Post, "/api/v1/auth/session")
+    |> simulate.string_body("{\"token\":\"top-secret-token\"}")
+    |> request.set_header("content-type", "application/json")
+    |> request.set_header("sec-fetch-site", "cross-site")
+  assert http.handle_wisp(csrf_req, ctx).status == 403
+
+  // 3. Wrong token rejected with 401
+  let bad_req =
+    simulate.request(ghttp.Post, "/api/v1/auth/session")
+    |> simulate.string_body("{\"token\":\"wrong\"}")
+    |> request.set_header("content-type", "application/json")
+  assert http.handle_wisp(bad_req, ctx).status == 401
+
+  // 4. Valid token mints HttpOnly Secure session cookie and unlocks /api/v1/loops
+  let ok_req =
+    simulate.request(ghttp.Post, "/api/v1/auth/session")
+    |> simulate.string_body("{\"token\":\"top-secret-token\"}")
+    |> request.set_header("content-type", "application/json")
+  let ok_resp = http.handle_wisp(ok_req, ctx)
+  assert ok_resp.status == 200
+  let assert Ok(set_cookie) = response.get_header(ok_resp, "set-cookie")
+  assert string.contains(set_cookie, "open_loop_session=")
+  assert string.contains(set_cookie, "HttpOnly")
+  assert string.contains(set_cookie, "SameSite=Lax")
+  assert string.contains(set_cookie, "Secure")
+  let cookie_pair =
+    set_cookie
+    |> string.split(";")
+    |> list.first
+    |> fn(r) {
+      case r {
+        Ok(v) -> v
+        Error(_) -> ""
+      }
+    }
+
+  let loops_with_cookie =
+    simulate.request(ghttp.Get, "/api/v1/loops")
+    |> request.set_header("cookie", cookie_pair)
+  assert http.handle_wisp(loops_with_cookie, ctx).status == 200
+
+  // Tampered cookie rejected
+  let loops_tampered =
+    simulate.request(ghttp.Get, "/api/v1/loops")
+    |> request.set_header("cookie", cookie_pair <> "x")
+  assert http.handle_wisp(loops_tampered, ctx).status == 401
+
+  // Explicit invalid Bearer header never falls back to valid cookie
+  let bad_bearer =
+    simulate.request(ghttp.Get, "/api/v1/loops")
+    |> request.set_header("cookie", cookie_pair)
+    |> request.set_header("authorization", "Bearer wrong")
+  assert http.handle_wisp(bad_bearer, ctx).status == 401
+
+  // 5. Logout clears session cookie
+  let out_resp =
+    http.handle_wisp(simulate.request(ghttp.Post, "/api/v1/auth/logout"), ctx)
+  assert out_resp.status == 200
+  let assert Ok(clear_hdr) = response.get_header(out_resp, "set-cookie")
+  assert string.contains(clear_hdr, "Max-Age=0")
+
+  // 6. GitHub OAuth start -> redirect with callback URL + signed state cookie
+  let gh_start =
+    http.handle_wisp(simulate.request(ghttp.Get, "/api/v1/auth/github"), ctx)
+  assert gh_start.status == 302
+  let assert Ok(loc) = response.get_header(gh_start, "location")
+  assert string.contains(loc, "/login/oauth/authorize?")
+  assert string.contains(loc, "client_id=gh_client_123")
+  assert string.contains(loc, "api%2Fv1%2Fauth%2Fgithub%2Fcallback")
+  let assert Ok(state_cookie_hdr) = response.get_header(gh_start, "set-cookie")
+  let state_cookie_pair =
+    state_cookie_hdr
+    |> string.split(";")
+    |> list.first
+    |> fn(r) {
+      case r {
+        Ok(v) -> v
+        Error(_) -> ""
+      }
+    }
+  let state_param =
+    loc
+    |> string.split("state=")
+    |> list.last
+    |> fn(r) {
+      case r {
+        Ok(v) -> v
+        Error(_) -> ""
+      }
+    }
+
+  // Mismatched state rejected
+  let bad_cb =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github/callback?code=good_code&state=wrong",
+    )
+    |> request.set_header("cookie", state_cookie_pair)
+  let bad_cb_resp = http.handle_wisp(bad_cb, ctx)
+  assert bad_cb_resp.status == 302
+  assert response.get_header(bad_cb_resp, "location")
+    == Ok("/?auth_error=invalid_state")
+
+  // Non-allowlisted GitHub user rejected with not_allowed
+  let denied_cb =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github/callback?code=denied_code&state=" <> state_param,
+    )
+    |> request.set_header("cookie", state_cookie_pair)
+  let denied_resp = http.handle_wisp(denied_cb, ctx)
+  assert denied_resp.status == 302
+  assert response.get_header(denied_resp, "location")
+    == Ok("/?auth_error=not_allowed")
+
+  // Allowlisted GitHub user succeeds and receives valid session cookie
+  let ok_cb =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github/callback?code=good_code&state=" <> state_param,
+    )
+    |> request.set_header("cookie", state_cookie_pair)
+  let ok_cb_resp = http.handle_wisp(ok_cb, ctx)
+  assert ok_cb_resp.status == 302
+  assert response.get_header(ok_cb_resp, "location") == Ok("/")
+  let gh_session_pair =
+    ok_cb_resp.headers
+    |> list.find_map(fn(h) {
+      case
+        string.lowercase(h.0) == "set-cookie"
+        && string.starts_with(h.1, "open_loop_session=")
+      {
+        True ->
+          h.1
+          |> string.split(";")
+          |> list.first
+        False -> Error(Nil)
+      }
+    })
+  let assert Ok(gh_cookie) = gh_session_pair
+  let authed_status =
+    http.handle_wisp(
+      simulate.request(ghttp.Get, "/api/v1/auth/status")
+        |> request.set_header("cookie", gh_cookie),
+      ctx,
+    )
+  assert authed_status.status == 200
+  let authed_body = simulate.read_body(authed_status)
+  assert string.contains(authed_body, "\"authenticated\":true")
+  assert string.contains(authed_body, "\"user\":\"Alice\"")
+
   let _ = remove_dir_erl(data_dir)
 }
 

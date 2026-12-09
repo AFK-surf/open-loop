@@ -1,7 +1,7 @@
-// Open Loop browser bridge: handles /api/v1/* fetch (with optional Bearer token),
-// parallel boot prefetch for /api/v1/loops (+ first loop detail) with synchronous
+// Open Loop browser bridge: handles /api/v1/* fetch (with HttpOnly session cookie + optional Bearer token),
+// parallel boot prefetch for /api/v1/auth/status -> /api/v1/loops (+ first loop detail) with synchronous
 // Frame-1 handoff when already settled, initial theme sync matching web/index.html,
-// and authenticated /api/v1/events SSE streaming with post-connect reconciliation.
+// OAuth redirect/error handling, and authenticated /api/v1/events SSE streaming.
 (() => {
   const H = window.__mbhost;
   if (!H) return;
@@ -23,6 +23,23 @@
       return '0';
     }
   };
+
+  const readAuthError = () => {
+    try {
+      const params = new URLSearchParams(location.search || '');
+      const code = params.get('auth_error');
+      if (!code) return '';
+      params.delete('auth_error');
+      const next = location.pathname + (params.toString() ? `?${params.toString()}` : '') + location.hash;
+      if (history && history.replaceState) history.replaceState(null, '', next);
+      if (code === 'not_allowed') return 'Your GitHub account is not authorized for this instance.';
+      if (code === 'invalid_state') return 'Sign-in session expired. Please try again.';
+      return 'GitHub sign-in failed. Please try again.';
+    } catch (_) {
+      return '';
+    }
+  };
+  const initialAuthError = readAuthError();
 
   const readToken = () => {
     try { return (window.sessionStorage && window.sessionStorage.getItem(TOKEN_KEY)) || ''; }
@@ -70,22 +87,33 @@
     return entry;
   };
 
-  // Start fetching initial loop list (+ first loop detail) immediately in parallel
-  // with WASM compilation so Frame 1 renders populated data synchronously when ready.
+  // Prefetch /api/v1/auth/status immediately in parallel with WASM compilation;
+  // only prefetch /api/v1/loops (+ first loop detail) when already authenticated
+  // so unauthenticated visitors see the clean Sign-In Gate with zero 401 noise.
   const startBootPrefetch = () => {
     if (typeof fetch !== 'function' || location.protocol === 'file:') return;
     const tok = readToken();
-    const loopsEntry = trackPrefetch('/api/v1/loops', tok);
-    loopsEntry.promise.then((res) => {
-      if (res.status !== 200 || tok !== readToken()) return;
+    const authEntry = trackPrefetch('/api/v1/auth/status', tok);
+    authEntry.promise.then((authRes) => {
+      if (authRes.status !== 200 || tok !== readToken()) return;
       try {
-        const parsed = JSON.parse(res.body);
-        const first = parsed && Array.isArray(parsed.loops) ? parsed.loops[0] : null;
-        if (!first || typeof first.id !== 'string' || !first.id) return;
-        const detailPath = `/api/v1/loops/${encodeURIComponent(first.id)}`;
-        if (prefetched.has(detailPath)) return;
-        trackPrefetch(detailPath, tok);
-      } catch (_) {}
+        const st = JSON.parse(authRes.body);
+        if (st && st.auth_required && !st.authenticated) return;
+      } catch (_) {
+        return;
+      }
+      const loopsEntry = trackPrefetch('/api/v1/loops', tok);
+      loopsEntry.promise.then((res) => {
+        if (res.status !== 200 || tok !== readToken()) return;
+        try {
+          const parsed = JSON.parse(res.body);
+          const first = parsed && Array.isArray(parsed.loops) ? parsed.loops[0] : null;
+          if (!first || typeof first.id !== 'string' || !first.id) return;
+          const detailPath = `/api/v1/loops/${encodeURIComponent(first.id)}`;
+          if (prefetched.has(detailPath)) return;
+          trackPrefetch(detailPath, tok);
+        } catch (_) {}
+      }).catch(() => {});
     }).catch(() => {});
   };
 
@@ -93,6 +121,13 @@
     const url = String(raw || '').trim();
     if (url.startsWith('https://') || url.startsWith('http://')) {
       window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const navigateSameOrigin = (raw) => {
+    const path = String(raw || '').trim();
+    if (path.startsWith('/') && !path.startsWith('//')) {
+      location.assign(path);
     }
   };
 
@@ -150,7 +185,6 @@
       if (hasConnectedOnce) {
         push({ sse: '{}', event: 'reconnected' });
       } else if (bootPrefetchUsed) {
-        // Reconcile any mutations that landed between boot prefetch and SSE open.
         prefetched.clear();
         bootPrefetchUsed = false;
         push({ sse: '{}', event: 'connected' });
@@ -195,13 +229,16 @@
       if (name === 'open_loop.origin') return location.origin;
       if (name === 'open_loop.has_token') return readToken() ? '1' : '';
       if (name === 'open_loop.initial_dark') return initialDark();
+      if (name === 'open_loop.auth_error') return initialAuthError;
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
       if (name === 'open_loop.request') { request(JSON.parse(arg)); return; }
       if (name === 'open_loop.subscribe') { subscribe(); return; }
+      if (name === 'open_loop.unsubscribe') { stopSse(); hasConnectedOnce = false; return; }
       if (name === 'open_loop.set_token') { writeToken(arg); subscribe(); return; }
       if (name === 'open_loop.open_url') { openExternal(arg); return; }
+      if (name === 'open_loop.navigate') { navigateSameOrigin(arg); return; }
       if (prior.tell) prior.tell(name, arg);
     },
   };

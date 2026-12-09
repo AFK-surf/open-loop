@@ -41,11 +41,36 @@ fn render_mobile(path : String, show_detail : Bool) -> Unit {
   )
 }
 
+fn render_signin(path : String, dark : Bool) -> Unit {
+  let app = loop_ui::mock_app(seed=[])
+  app.dark.set(dark)
+  app.on_event(
+    loop_ui::ApiEvent::AuthLoaded({
+      auth_required: true,
+      authenticated: false,
+      user: "",
+      has_github: true,
+      has_token: true,
+    }),
+  )
+  let _ = film::picture(
+    fn(root : view::View) -> Unit { loop_ui::build_app(root, app) },
+    path=path,
+    w=1280.0,
+    h=820.0,
+    scale=3.0,
+    dark=dark,
+    theme=lg::ui_theme,
+  )
+}
+
 pub fn main() -> Unit {
   render_desktop("shots/desktop-light-3x.png", false, "", 0, "")
   render_desktop("shots/desktop-dark-3x.png", true, "", 0, "")
   render_desktop("shots/desktop-reflect-3x.png", false, "loop_demo_security", 0, "")
   render_desktop("shots/desktop-error-3x.png", false, "", 0, "GitHub auto-merge pending: required CI status check on PR #104 is still running")
+  render_signin("shots/signin-light-3x.png", false)
+  render_signin("shots/signin-dark-3x.png", true)
   render_mobile("shots/mobile-list-3x.png", false)
   render_mobile("shots/mobile-detail-3x.png", true)
 }
