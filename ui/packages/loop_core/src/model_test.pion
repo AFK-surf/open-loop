@@ -114,6 +114,12 @@ test "decode_workspace_detail, invite, and token responses parse cleanly" {
     }
     Err(e) => debug_assert(false, e)
   }
+  match decode_token_created("{\"token_info\":{\"id\":\"tok_2\",\"kind\":\"mcp\",\"label\":\"MCP client\"},\"token\":\"ol_mcp_xyz\",\"mcp_url\":\"https://loop.example.com/mcp\",\"auth_header\":\"Authorization: Bearer ol_mcp_xyz\"}", "https://loop.example.com") {
+    Ok(m) => {
+      debug_assert(m.kind == "mcp" && m.command_or_url == "Authorization: Bearer ol_mcp_xyz", "expected ready-to-paste MCP auth header")
+    }
+    Err(e) => debug_assert(false, e)
+  }
   match decode_invite_created("{\"invite\":{\"id\":\"inv_1\"},\"token\":\"ol_inv_xyz\",\"invite_url\":null}", "https://loop.example.com") {
     Ok(m) => {
       debug_assert(m.kind == "invite" && m.command_or_url == "https://loop.example.com/?invite=ol_inv_xyz", "expected fallback invite url")

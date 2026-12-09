@@ -56,8 +56,20 @@ pub fn serve(
             "Host header is not trusted in tokenless mode (set OPEN_LOOP_TOKEN or OPEN_LOOP_ALLOWED_HOSTS)",
           )
         Ok(_), Error(msg) -> mist_json_error(401, "unauthorized", msg)
-        Ok(_), Ok(#(ws_id, token_id)) ->
-          connector.handle_ws(req, ctx.connector, ctx.hub, ws_id, token_id)
+        Ok(_), Ok(#(ws_id, token_id)) -> {
+          let ws_name =
+            workspace.get(ctx.workspaces, ws_id)
+            |> result.map(fn(w) { w.name })
+            |> option.from_result
+          connector.handle_ws(
+            req,
+            ctx.connector,
+            ctx.hub,
+            ws_id,
+            ws_name,
+            token_id,
+          )
+        }
       }
     Get, ["api", "v1", "events"] ->
       case check_host(req, ctx), authenticate_req(req, ctx) {
@@ -134,7 +146,7 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
     Get, ["api", "v1", "auth", "github", "callback"] ->
       handle_auth_github_callback(req, ctx)
     Post, ["mcp"] -> {
-      use principal <- guard_mutation(req, ctx)
+      use principal <- guard_mcp_mutation(req, ctx)
       use body <- wisp.require_string_body(req)
       let req_ctx =
         Context(
@@ -184,7 +196,15 @@ fn dispatch_op(
               active_workspace: extract_workspace_header(req),
             )
           case req.method {
-            Get -> run_matched_op(op, req_ctx, path_params, dict.new())
+            Get -> {
+              let query_args =
+                wisp.get_query(req)
+                |> list.fold(dict.new(), fn(acc, pair) {
+                  let #(k, v) = pair
+                  dict.insert(acc, k, dynamic.string(v))
+                })
+              run_matched_op(op, req_ctx, path_params, query_args)
+            }
             _ -> {
               use _ <- guard_same_origin(req)
               use body_str <- wisp.require_string_body(req)
@@ -239,13 +259,13 @@ fn run_matched_op(
   }
 }
 
-fn guard_mutation(
+fn guard_mcp_mutation(
   req: wisp.Request,
   ctx: Context,
   next: fn(Principal) -> wisp.Response,
 ) -> wisp.Response {
-  case check_auth(req, ctx) {
-    Error(resp) -> resp
+  case authenticate_mcp_req(req, ctx) {
+    Error(msg) -> json_error(401, "unauthorized", msg)
     Ok(principal) -> guard_origin_and_json(req, fn(_) { next(principal) })
   }
 }
@@ -353,6 +373,24 @@ fn authenticate_req(
     req,
     ctx.auth,
     fn(tok) { workspace.verify_token(ctx.workspaces, tok, workspace.McpToken) },
+    fn(uid) { workspace.is_known_member(ctx.workspaces, uid) },
+  )
+}
+
+fn authenticate_mcp_req(
+  req: Request(body),
+  ctx: Context,
+) -> Result(Principal, String) {
+  auth.authenticate_principal(
+    req,
+    ctx.auth,
+    fn(tok) {
+      case workspace.verify_token(ctx.workspaces, tok, workspace.McpToken) {
+        Some(hit) -> Some(hit)
+        None ->
+          workspace.verify_token(ctx.workspaces, tok, workspace.ConnectorToken)
+      }
+    },
     fn(uid) { workspace.is_known_member(ctx.workspaces, uid) },
   )
 }

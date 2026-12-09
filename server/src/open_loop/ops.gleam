@@ -119,7 +119,15 @@ pub fn all() -> List(Op) {
       path: "/api/v1/monoid",
       success_status: 200,
       summary: "Return connected Monoid stations, models, and outbound connector status for the active workspace",
-      params: [],
+      params: [
+        Param(
+          "workspace_id",
+          Query,
+          Str,
+          False,
+          "Optional target workspace ID (for multi-workspace tokens/sessions; must match token scope for ol_mcp_* / ol_conn_*)",
+        ),
+      ],
       run: run_monoid_status,
     ),
     Op(
@@ -265,7 +273,15 @@ pub fn all() -> List(Op) {
       path: "/api/v1/loops",
       success_status: 200,
       summary: "List all configured optimization loops",
-      params: [],
+      params: [
+        Param(
+          "workspace_id",
+          Query,
+          Str,
+          False,
+          "Optional target workspace ID (for multi-workspace tokens/sessions; must match token scope for ol_mcp_* / ol_conn_*)",
+        ),
+      ],
       run: run_loop_list,
     ),
     Op(
@@ -276,6 +292,13 @@ pub fn all() -> List(Op) {
       success_status: 201,
       summary: "Create a new continuous optimization loop",
       params: [
+        Param(
+          "workspace_id",
+          Body,
+          Str,
+          False,
+          "Optional target workspace ID (for multi-workspace tokens/sessions; must match token scope for ol_mcp_* / ol_conn_*)",
+        ),
         Param("name", Body, Str, True, "Human-readable loop name"),
         Param("repo", Body, Str, True, "Target repository (owner/name)"),
         Param(
@@ -813,16 +836,39 @@ fn trim_trailing_slash(s: String) -> String {
   }
 }
 
+fn resolve_workspace_id_from_args(
+  ctx: Context,
+  args: Dict(String, Dynamic),
+) -> Result(#(String, Option(String)), Failure) {
+  use arg_ws <- result.try(opt_string(args, "workspace_id"))
+  use effective_ws <- result.try(case ctx.active_workspace, arg_ws {
+    Some(hdr), Some(arg) if hdr != arg ->
+      Error(InvalidArgument(
+        "workspace_id argument does not match X-Open-Loop-Workspace header",
+      ))
+    Some(hdr), _ -> Ok(Some(hdr))
+    None, Some(arg) -> Ok(Some(arg))
+    None, None -> Ok(None)
+  })
+  use ws_id <- result.try(resolve_workspace_id(
+    Context(..ctx, active_workspace: effective_ws),
+  ))
+  Ok(#(ws_id, effective_ws))
+}
+
 fn run_monoid_status(
   ctx: Context,
-  _args: Dict(String, Dynamic),
+  args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   let connect_url = case ctx.auth.public_url {
     Some(url) -> json.string(trim_trailing_slash(url))
     None -> json.null()
   }
-  case resolve_workspace_id(ctx) {
-    Error(Forbidden(_)) if ctx.active_workspace == None ->
+  use arg_ws <- result.try(opt_string(args, "workspace_id"))
+  let has_explicit =
+    option.is_some(ctx.active_workspace) || option.is_some(arg_ws)
+  case resolve_workspace_id_from_args(ctx, args) {
+    Error(Forbidden(_)) if !has_explicit ->
       Ok(OpResult(
         status: 200,
         body: json.object([
@@ -836,7 +882,7 @@ fn run_monoid_status(
         ]),
       ))
     Error(e) -> Error(e)
-    Ok(ws_id) -> {
+    Ok(#(ws_id, _)) -> {
       let stations = connector.list_stations_for_workspace(ctx.connector, ws_id)
       Ok(OpResult(
         status: 200,
@@ -1082,12 +1128,23 @@ fn run_workspace_token_create(
       json.string("comma " <> trim_trailing_slash(url) <> " " <> plaintext)
     _, _ -> json.null()
   }
+  let mcp_url = case kind, ctx.auth.public_url {
+    workspace.McpToken, Some(url) ->
+      json.string(trim_trailing_slash(url) <> "/mcp")
+    _, _ -> json.null()
+  }
+  let auth_header = case kind {
+    workspace.McpToken -> json.string("Authorization: Bearer " <> plaintext)
+    ConnectorToken -> json.null()
+  }
   Ok(OpResult(
     status: 201,
     body: json.object([
       #("token_info", workspace.token_to_json(tok)),
       #("token", json.string(plaintext)),
       #("connect_command", connect_command),
+      #("mcp_url", mcp_url),
+      #("auth_header", auth_header),
     ]),
   ))
 }
@@ -1134,16 +1191,19 @@ fn run_template_list(
 
 fn run_loop_list(
   ctx: Context,
-  _args: Dict(String, Dynamic),
+  args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  case resolve_workspace_id(ctx) {
-    Error(Forbidden(_)) if ctx.active_workspace == None ->
+  use arg_ws <- result.try(opt_string(args, "workspace_id"))
+  let has_explicit =
+    option.is_some(ctx.active_workspace) || option.is_some(arg_ws)
+  case resolve_workspace_id_from_args(ctx, args) {
+    Error(Forbidden(_)) if !has_explicit ->
       Ok(OpResult(
         status: 200,
         body: json.object([#("loops", json.array([], model.loop_to_json))]),
       ))
     Error(e) -> Error(e)
-    Ok(ws_id) -> {
+    Ok(#(ws_id, _)) -> {
       use loops <- result.try(
         store.list_loops(ctx.store) |> result.map_error(map_store_error),
       )
@@ -1160,7 +1220,7 @@ fn run_loop_create(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  use ws_id <- result.try(resolve_workspace_id(ctx))
+  use #(ws_id, _) <- result.try(resolve_workspace_id_from_args(ctx, args))
   use name <- result.try(req_string_bounded(args, "name", 120))
   use repo_raw <- result.try(req_string_bounded(args, "repo", 160))
   use repo <- result.try(
@@ -1813,8 +1873,33 @@ fn op_openapi(op: Op) -> Json {
 
 // --- MCP Streamable HTTP JSON-RPC 2.0 mechanical projection ------------------
 
+fn is_op_allowed_for_actor(op: Op, actor: Principal) -> Bool {
+  case actor {
+    ScopedMcp(_, _) ->
+      case op.id {
+        "workspace.create"
+        | "workspace.rename"
+        | "workspace.delete"
+        | "workspace.member_remove"
+        | "workspace.invite_create"
+        | "workspace.invite_accept"
+        | "workspace.invite_revoke"
+        | "workspace.token_create"
+        | "workspace.token_revoke" -> False
+        _ -> True
+      }
+    _ -> True
+  }
+}
+
 pub fn mcp_tools_json() -> Json {
-  json.array(all(), fn(op) {
+  mcp_tools_json_for(LocalAdmin)
+}
+
+pub fn mcp_tools_json_for(actor: Principal) -> Json {
+  all()
+  |> list.filter(fn(op) { is_op_allowed_for_actor(op, actor) })
+  |> json.array(fn(op) {
     json.object([
       #("name", json.string(op.mcp_name)),
       #("description", json.string(op.summary)),
@@ -1864,7 +1949,10 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
     Ok(#(Some(id_val), "tools/list", _)) ->
       McpJson(
         200,
-        rpc_ok(Some(id_val), json.object([#("tools", mcp_tools_json())])),
+        rpc_ok(
+          Some(id_val),
+          json.object([#("tools", mcp_tools_json_for(ctx.actor))]),
+        ),
       )
     Ok(#(Some(id_val), "tools/call", params)) -> {
       let id = Some(id_val)

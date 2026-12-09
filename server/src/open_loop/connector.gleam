@@ -287,6 +287,7 @@ pub fn handle_ws(
   hub: ConnectorHub,
   events: EventsHub,
   workspace_id: String,
+  workspace_name: Option(String),
   token_id: Option(String),
 ) -> Response(mist.ResponseData) {
   let query = case req.query {
@@ -354,6 +355,20 @@ pub fn handle_ws(
             #("product", json.string("comma")),
             #("tenant_name", json.string("Open Loop")),
             #("group_name", json.string("Open Loop")),
+            #(
+              "mcp",
+              json.object([
+                #("name", json.string("open-loop")),
+                #("type", json.string("http")),
+                #("url", json.string("/mcp")),
+                #("shared", json.bool(True)),
+                #("workspace_id", json.string(workspace_id)),
+                #("workspace_name", case workspace_name {
+                  Some(n) -> json.string(n)
+                  None -> json.null()
+                }),
+              ]),
+            ),
           ]),
         )
       let _ = mist.send_text_frame(conn, connected_frame)

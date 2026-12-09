@@ -1787,6 +1787,16 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                       .ground(view::Live::By(fn() { pal(app).bg_secondary }))
                       .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
                       <Words in={card} text=>{"One-time secret — \{sec.label} (shown once):"} size={t_sm} weight={500} ink=>{pal(app).text_primary} wrap />
+                      let sec_hint = if sec.kind == "mcp" {
+                        let base = app.monoid_public_url.untracked()
+                        let mcp_target = if base != "" { "\{base}/mcp" } else { "/mcp" }
+                        "Paste into Monoid Settings -> MCP Headers (Type: HTTP, URL: \{mcp_target}, Shared: On)."
+                      } else if sec.kind == "connector" {
+                        "Paste into Monoid Settings -> Connects -> Comma (auto-mounts workspace MCP on supported stations)."
+                      } else {
+                        "Share this single-use link to invite an equal workspace member."
+                      }
+                      <Words in={card} text=>{sec_hint} size={t_sm} ink=>{pal(app).text_tertiary} wrap />
                       DsCodeChip(card, app, sec.command_or_url)
                       <ui::Row in={card} gap={s8} align={.Middle} rigid>
                         <DsButton app={app} label=>{if app.copied_hint.get() != "" { app.copied_hint.get() } else { "Copy" }} size={.Xs} tone={.Primary} on_press=>{app.copy_minted_secret()} />

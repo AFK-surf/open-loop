@@ -1018,13 +1018,16 @@ pub fn decode_token_created(raw : String, fallback_origin : String) -> Result[Mi
         None => ("connector", "Workspace token")
       }
       let cmd_raw = str_or(doc, "connect_command", "")
+      let auth_hdr_raw = str_or(doc, "auth_header", "")
       let cmd = if cmd_raw != "" {
         cmd_raw
       } else if kind == "connector" {
         let host = if fallback_origin != "" { fallback_origin } else { "https://your-open-loop-host" }
         "comma \{host} \{token}"
+      } else if auth_hdr_raw != "" {
+        auth_hdr_raw
       } else {
-        token
+        "Authorization: Bearer \{token}"
       }
       Ok({ kind: kind, label: label, secret: token, command_or_url: cmd })
     }
