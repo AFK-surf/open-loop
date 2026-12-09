@@ -709,7 +709,8 @@ pub fn can_access_workspace_principal(
 ) -> Bool {
   case actor {
     LocalAdmin | GlobalToken -> True
-    ScopedMcp(scoped_ws, _) -> scoped_ws == ws_id
+    ScopedMcp(scoped_ws, tok_id) ->
+      scoped_ws == ws_id && workspace.is_token_active(ws, scoped_ws, tok_id)
     User(user_id, _) -> workspace.is_member(ws, ws_id, user_id)
   }
 }
@@ -769,13 +770,9 @@ fn resolve_workspace_id(ctx: Context) -> Result(String, Failure) {
             Error(e) -> Error(map_ws_error(e))
           }
         None ->
-          case workspace.list_all(ctx.workspaces) {
-            [first, ..] -> Ok(first.id)
-            [] ->
-              workspace.ensure_local(ctx.workspaces)
-              |> result.map(fn(w) { w.id })
-              |> result.map_error(map_ws_error)
-          }
+          workspace.ensure_local(ctx.workspaces)
+          |> result.map(fn(w) { w.id })
+          |> result.map_error(map_ws_error)
       }
   }
 }
@@ -973,10 +970,13 @@ fn run_workspace_member_remove(
   use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
   use _ <- result.try(authorize_workspace(ctx, ws_id))
   use target_uid <- result.try(req_string_bounded(args, "user_id", 96))
-  use updated <- result.try(
+  use #(updated, revoked_conn_ids) <- result.try(
     workspace.remove_member(ctx.workspaces, ws_id, target_uid)
     |> result.map_error(map_ws_error),
   )
+  list.each(revoked_conn_ids, fn(tid) {
+    connector.disconnect_token(ctx.connector, tid)
+  })
   Ok(OpResult(
     status: 200,
     body: json.object([#("workspace", workspace.detail_to_json(updated))]),

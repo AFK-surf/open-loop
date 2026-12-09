@@ -22,7 +22,10 @@ pub const local_workspace_id = "ws_local"
 
 pub const invite_ttl_ms = 604_800_000
 
-type ReadError
+type ReadError {
+  ReadNotFound
+  ReadIoError(String)
+}
 
 pub type TokenKind {
   ConnectorToken
@@ -91,7 +94,7 @@ pub opaque type Message {
   Get(ws_id: String, reply: Subject(Result(Workspace, WorkspaceError)))
   IsMember(ws_id: String, user_id: String, reply: Subject(Bool))
   IsKnownMember(user_id: String, reply: Subject(Bool))
-  EnsureLocal(reply: Subject(Workspace))
+  EnsureLocal(reply: Subject(Result(Workspace, WorkspaceError)))
   EnsureUser(user_id: String, login: String, reply: Subject(List(Workspace)))
   Create(
     name: String,
@@ -108,7 +111,7 @@ pub opaque type Message {
   RemoveMember(
     ws_id: String,
     target_user_id: String,
-    reply: Subject(Result(Workspace, WorkspaceError)),
+    reply: Subject(Result(#(Workspace, List(String)), WorkspaceError)),
   )
   CreateInvite(
     ws_id: String,
@@ -143,6 +146,7 @@ pub opaque type Message {
     kind: TokenKind,
     reply: Subject(Option(#(String, String))),
   )
+  IsTokenActive(ws_id: String, token_id: String, reply: Subject(Bool))
 }
 
 type State {
@@ -174,24 +178,29 @@ fn start_with_options(
   data_dir: Option(String),
   name: Option(process.Name(Message)),
 ) -> Result(actor.Started(WorkspaceStore), actor.StartError) {
-  let loaded = case data_dir {
+  let loaded_res = case data_dir {
     Some(dir) -> load_workspaces(dir)
-    None -> []
+    None -> Ok([])
   }
-  let builder =
-    actor.new_with_initialiser(1000, fn(self) {
-      let handle = case name {
-        Some(n) -> from_name(n)
-        None -> WorkspaceStore(self)
+  case loaded_res {
+    Error(msg) -> Error(actor.InitFailed(msg))
+    Ok(loaded) -> {
+      let builder =
+        actor.new_with_initialiser(1000, fn(self) {
+          let handle = case name {
+            Some(n) -> from_name(n)
+            None -> WorkspaceStore(self)
+          }
+          actor.initialised(State(data_dir:, workspaces: loaded))
+          |> actor.returning(handle)
+          |> Ok
+        })
+        |> actor.on_message(handle)
+      case name {
+        Some(n) -> builder |> actor.named(n) |> actor.start
+        None -> builder |> actor.start
       }
-      actor.initialised(State(data_dir:, workspaces: loaded))
-      |> actor.returning(handle)
-      |> Ok
-    })
-    |> actor.on_message(handle)
-  case name {
-    Some(n) -> builder |> actor.named(n) |> actor.start
-    None -> builder |> actor.start
+    }
   }
 }
 
@@ -235,7 +244,7 @@ pub fn ensure_local(ws: WorkspaceStore) -> Result(Workspace, WorkspaceError) {
   let reply = process.new_subject()
   process.send(ws.subject, EnsureLocal(reply))
   case process.receive(reply, 3000) {
-    Ok(w) -> Ok(w)
+    Ok(res) -> res
     Error(_) -> Error(WsIoError("workspace store timeout"))
   }
 }
@@ -293,7 +302,7 @@ pub fn remove_member(
   ws: WorkspaceStore,
   ws_id: String,
   target_user_id: String,
-) -> Result(Workspace, WorkspaceError) {
+) -> Result(#(Workspace, List(String)), WorkspaceError) {
   let reply = process.new_subject()
   process.send(ws.subject, RemoveMember(ws_id, target_user_id, reply))
   case process.receive(reply, 3000) {
@@ -378,6 +387,16 @@ pub fn verify_token(
   let reply = process.new_subject()
   process.send(ws.subject, VerifyToken(plaintext, kind, reply))
   process.receive(reply, 3000) |> result.unwrap(None)
+}
+
+pub fn is_token_active(
+  ws: WorkspaceStore,
+  ws_id: String,
+  token_id: String,
+) -> Bool {
+  let reply = process.new_subject()
+  process.send(ws.subject, IsTokenActive(ws_id, token_id, reply))
+  process.receive(reply, 3000) |> result.unwrap(False)
 }
 
 pub fn token_kind_to_string(kind: TokenKind) -> String {
@@ -498,7 +517,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     EnsureLocal(reply) ->
       case find_ws(state.workspaces, local_workspace_id) {
         Some(w) -> {
-          process.send(reply, w)
+          process.send(reply, Ok(w))
           actor.continue(state)
         }
         None -> {
@@ -515,9 +534,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               tokens: [],
             )
           let next_ws = [local_ws, ..state.workspaces]
-          persist_workspaces(state.data_dir, next_ws)
-          process.send(reply, local_ws)
-          actor.continue(State(..state, workspaces: next_ws))
+          case persist_workspaces(state.data_dir, next_ws) {
+            Ok(_) -> {
+              process.send(reply, Ok(local_ws))
+              actor.continue(State(..state, workspaces: next_ws))
+            }
+            Error(err) -> {
+              process.send(reply, Error(err))
+              actor.continue(state)
+            }
+          }
         }
       }
     EnsureUser(user_id, login, reply) -> {
@@ -557,12 +583,26 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         _ -> updated_logins
       }
       case next_ws == state.workspaces {
-        True -> Nil
-        False -> persist_workspaces(state.data_dir, next_ws)
+        True -> {
+          let mine = list.filter(next_ws, fn(w) { has_member(w, user_id) })
+          process.send(reply, mine)
+          actor.continue(state)
+        }
+        False ->
+          case persist_workspaces(state.data_dir, next_ws) {
+            Ok(_) -> {
+              let mine = list.filter(next_ws, fn(w) { has_member(w, user_id) })
+              process.send(reply, mine)
+              actor.continue(State(..state, workspaces: next_ws))
+            }
+            Error(_) -> {
+              let mine =
+                list.filter(state.workspaces, fn(w) { has_member(w, user_id) })
+              process.send(reply, mine)
+              actor.continue(state)
+            }
+          }
       }
-      let mine = list.filter(next_ws, fn(w) { has_member(w, user_id) })
-      process.send(reply, mine)
-      actor.continue(State(..state, workspaces: next_ws))
     }
     Create(raw_name, creator_id, creator_login, reply) -> {
       let name = string.trim(raw_name)
@@ -595,9 +635,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               tokens: [],
             )
           let next_ws = list.append(state.workspaces, [created])
-          persist_workspaces(state.data_dir, next_ws)
-          process.send(reply, Ok(created))
-          actor.continue(State(..state, workspaces: next_ws))
+          case persist_workspaces(state.data_dir, next_ws) {
+            Ok(_) -> {
+              process.send(reply, Ok(created))
+              actor.continue(State(..state, workspaces: next_ws))
+            }
+            Error(err) -> {
+              process.send(reply, Error(err))
+              actor.continue(state)
+            }
+          }
         }
       }
     }
@@ -620,9 +667,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
             Some(w) -> {
               let updated = Workspace(..w, name:, updated_at_ms: now_ms())
               let next_ws = replace_ws(state.workspaces, updated)
-              persist_workspaces(state.data_dir, next_ws)
-              process.send(reply, Ok(updated))
-              actor.continue(State(..state, workspaces: next_ws))
+              case persist_workspaces(state.data_dir, next_ws) {
+                Ok(_) -> {
+                  process.send(reply, Ok(updated))
+                  actor.continue(State(..state, workspaces: next_ws))
+                }
+                Error(err) -> {
+                  process.send(reply, Error(err))
+                  actor.continue(state)
+                }
+              }
             }
           }
       }
@@ -635,9 +689,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         }
         Some(_) -> {
           let next_ws = list.filter(state.workspaces, fn(w) { w.id != ws_id })
-          persist_workspaces(state.data_dir, next_ws)
-          process.send(reply, Ok(Nil))
-          actor.continue(State(..state, workspaces: next_ws))
+          case persist_workspaces(state.data_dir, next_ws) {
+            Ok(_) -> {
+              process.send(reply, Ok(Nil))
+              actor.continue(State(..state, workspaces: next_ws))
+            }
+            Error(err) -> {
+              process.send(reply, Error(err))
+              actor.continue(state)
+            }
+          }
         }
       }
     RemoveMember(ws_id, target_user_id, reply) ->
@@ -667,14 +728,60 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
                   actor.continue(state)
                 }
                 False -> {
+                  let now = now_ms()
                   let kept =
                     list.filter(w.members, fn(m) { m.user_id != target_user_id })
+                  let next_invites =
+                    list.map(w.invites, fn(i) {
+                      case
+                        i.created_by == target_user_id
+                        && option.is_none(i.revoked_at_ms)
+                        && option.is_none(i.used_by)
+                      {
+                        True -> Invite(..i, revoked_at_ms: Some(now))
+                        False -> i
+                      }
+                    })
+                  let revoked_conn_ids =
+                    list.filter_map(w.tokens, fn(t) {
+                      case
+                        t.created_by == target_user_id
+                        && t.kind == ConnectorToken
+                        && option.is_none(t.revoked_at_ms)
+                      {
+                        True -> Ok(t.id)
+                        False -> Error(Nil)
+                      }
+                    })
+                  let next_tokens =
+                    list.map(w.tokens, fn(t) {
+                      case
+                        t.created_by == target_user_id
+                        && option.is_none(t.revoked_at_ms)
+                      {
+                        True -> WorkspaceToken(..t, revoked_at_ms: Some(now))
+                        False -> t
+                      }
+                    })
                   let updated =
-                    Workspace(..w, members: kept, updated_at_ms: now_ms())
+                    Workspace(
+                      ..w,
+                      members: kept,
+                      invites: next_invites,
+                      tokens: next_tokens,
+                      updated_at_ms: now,
+                    )
                   let next_ws = replace_ws(state.workspaces, updated)
-                  persist_workspaces(state.data_dir, next_ws)
-                  process.send(reply, Ok(updated))
-                  actor.continue(State(..state, workspaces: next_ws))
+                  case persist_workspaces(state.data_dir, next_ws) {
+                    Ok(_) -> {
+                      process.send(reply, Ok(#(updated, revoked_conn_ids)))
+                      actor.continue(State(..state, workspaces: next_ws))
+                    }
+                    Error(err) -> {
+                      process.send(reply, Error(err))
+                      actor.continue(state)
+                    }
+                  }
                 }
               }
           }
@@ -706,9 +813,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               updated_at_ms: now,
             )
           let next_ws = replace_ws(state.workspaces, updated)
-          persist_workspaces(state.data_dir, next_ws)
-          process.send(reply, Ok(#(inv, plaintext)))
-          actor.continue(State(..state, workspaces: next_ws))
+          case persist_workspaces(state.data_dir, next_ws) {
+            Ok(_) -> {
+              process.send(reply, Ok(#(inv, plaintext)))
+              actor.continue(State(..state, workspaces: next_ws))
+            }
+            Error(err) -> {
+              process.send(reply, Error(err))
+              actor.continue(state)
+            }
+          }
         }
       }
     AcceptInvite(plaintext, user_id, login, reply) -> {
@@ -753,9 +867,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               updated_at_ms: now,
             )
           let next_ws = replace_ws(state.workspaces, updated)
-          persist_workspaces(state.data_dir, next_ws)
-          process.send(reply, Ok(updated))
-          actor.continue(State(..state, workspaces: next_ws))
+          case persist_workspaces(state.data_dir, next_ws) {
+            Ok(_) -> {
+              process.send(reply, Ok(updated))
+              actor.continue(State(..state, workspaces: next_ws))
+            }
+            Error(err) -> {
+              process.send(reply, Error(err))
+              actor.continue(state)
+            }
+          }
         }
       }
     }
@@ -783,9 +904,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               let updated =
                 Workspace(..w, invites: next_invites, updated_at_ms: now)
               let next_ws = replace_ws(state.workspaces, updated)
-              persist_workspaces(state.data_dir, next_ws)
-              process.send(reply, Ok(Nil))
-              actor.continue(State(..state, workspaces: next_ws))
+              case persist_workspaces(state.data_dir, next_ws) {
+                Ok(_) -> {
+                  process.send(reply, Ok(Nil))
+                  actor.continue(State(..state, workspaces: next_ws))
+                }
+                Error(err) -> {
+                  process.send(reply, Error(err))
+                  actor.continue(state)
+                }
+              }
             }
           }
       }
@@ -830,9 +958,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               updated_at_ms: now,
             )
           let next_ws = replace_ws(state.workspaces, updated)
-          persist_workspaces(state.data_dir, next_ws)
-          process.send(reply, Ok(#(tok, plaintext)))
-          actor.continue(State(..state, workspaces: next_ws))
+          case persist_workspaces(state.data_dir, next_ws) {
+            Ok(_) -> {
+              process.send(reply, Ok(#(tok, plaintext)))
+              actor.continue(State(..state, workspaces: next_ws))
+            }
+            Error(err) -> {
+              process.send(reply, Error(err))
+              actor.continue(state)
+            }
+          }
         }
       }
     RevokeToken(ws_id, token_id, reply) ->
@@ -859,9 +994,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               let updated =
                 Workspace(..w, tokens: next_tokens, updated_at_ms: now)
               let next_ws = replace_ws(state.workspaces, updated)
-              persist_workspaces(state.data_dir, next_ws)
-              process.send(reply, Ok(found_tok.kind))
-              actor.continue(State(..state, workspaces: next_ws))
+              case persist_workspaces(state.data_dir, next_ws) {
+                Ok(_) -> {
+                  process.send(reply, Ok(found_tok.kind))
+                  actor.continue(State(..state, workspaces: next_ws))
+                }
+                Error(err) -> {
+                  process.send(reply, Error(err))
+                  actor.continue(state)
+                }
+              }
             }
           }
       }
@@ -887,6 +1029,17 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         }
       }
       process.send(reply, found)
+      actor.continue(state)
+    }
+    IsTokenActive(ws_id, token_id, reply) -> {
+      let active = case find_ws(state.workspaces, ws_id) {
+        None -> False
+        Some(w) ->
+          list.any(w.tokens, fn(t) {
+            t.id == token_id && option.is_none(t.revoked_at_ms)
+          })
+      }
+      process.send(reply, active)
       actor.continue(state)
     }
   }
@@ -934,15 +1087,19 @@ fn store_path(data_dir: String) -> String {
   data_dir <> "/workspaces.json"
 }
 
-fn load_workspaces(data_dir: String) -> List(Workspace) {
-  case read_file(store_path(data_dir)) {
-    Error(_) -> []
+fn load_workspaces(data_dir: String) -> Result(List(Workspace), String) {
+  let path = store_path(data_dir)
+  case read_file(path) {
+    Error(ReadNotFound) -> Ok([])
+    Error(ReadIoError(msg)) -> Error("cannot read " <> path <> ": " <> msg)
     Ok(bits) ->
       case bit_array.to_string(bits) {
-        Error(_) -> []
+        Error(_) -> Error("non-utf8 workspaces file: " <> path)
         Ok(raw) ->
           json.parse(raw, decode.list(workspace_decoder()))
-          |> result.unwrap([])
+          |> result.map_error(fn(e) {
+            "corrupt workspaces file " <> path <> ": " <> string.inspect(e)
+          })
       }
   }
 }
@@ -950,14 +1107,19 @@ fn load_workspaces(data_dir: String) -> List(Workspace) {
 fn persist_workspaces(
   data_dir: Option(String),
   list_ws: List(Workspace),
-) -> Nil {
+) -> Result(Nil, WorkspaceError) {
   case data_dir {
-    None -> Nil
+    None -> Ok(Nil)
     Some(dir) -> {
-      let _ = ensure_dir(dir)
+      use _ <- result.try(
+        ensure_dir(dir)
+        |> result.map_error(fn(e) { WsIoError("cannot create data dir: " <> e) }),
+      )
       let body = json.to_string(json.array(list_ws, workspace_storage_json))
-      let _ = write_atomic(store_path(dir), <<body:utf8>>)
-      Nil
+      write_atomic(store_path(dir), <<body:utf8>>)
+      |> result.map_error(fn(e) {
+        WsIoError("cannot persist workspaces.json: " <> e)
+      })
     }
   }
 }

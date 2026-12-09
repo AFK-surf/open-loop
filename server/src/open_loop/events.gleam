@@ -1,4 +1,8 @@
 //// Live SSE event hub backed by an OTP actor.
+////
+//// Design rule: Hub fan-out is strictly non-blocking (never calls other actors
+//// inside `Publish`); workspace access filtering runs inside each subscriber's
+//// own SSE connection process on `Deliver`.
 
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/http/request.{type Request}
@@ -31,22 +35,12 @@ pub opaque type Hub {
 
 pub opaque type Message {
   Publish(event: Event)
-  Subscribe(
-    pid: Pid,
-    allow_workspace: fn(String) -> Bool,
-    send: fn(Delivery) -> Nil,
-    done: Subject(Nil),
-  )
+  Subscribe(pid: Pid, send: fn(Delivery) -> Nil, done: Subject(Nil))
   Gone(process.Down)
 }
 
 type Subscriber {
-  Subscriber(
-    pid: Pid,
-    allow_workspace: fn(String) -> Bool,
-    send: fn(Delivery) -> Nil,
-    monitor: process.Monitor,
-  )
+  Subscriber(pid: Pid, send: fn(Delivery) -> Nil, monitor: process.Monitor)
 }
 
 type State {
@@ -97,14 +91,9 @@ pub fn publish(hub: Hub, event: Event) -> Nil {
   process.send(hub.subject, Publish(event))
 }
 
-pub fn subscribe(
-  hub: Hub,
-  pid: Pid,
-  allow_workspace: fn(String) -> Bool,
-  send: fn(Delivery) -> Nil,
-) -> Nil {
+pub fn subscribe(hub: Hub, pid: Pid, send: fn(Delivery) -> Nil) -> Nil {
   let done = process.new_subject()
-  process.send(hub.subject, Subscribe(pid:, allow_workspace:, send:, done:))
+  process.send(hub.subject, Subscribe(pid:, send:, done:))
   let _ = process.receive(done, 5000)
   Nil
 }
@@ -115,17 +104,11 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       let seq = state.seq + 1
       let delivery =
         Delivery(id: state.epoch <> "-" <> int.to_string(seq), event:)
-      list.each(state.subscribers, fn(s) {
-        case s.allow_workspace(event.workspace_id) {
-          True -> s.send(delivery)
-          False -> Nil
-        }
-      })
+      list.each(state.subscribers, fn(s) { s.send(delivery) })
       actor.continue(State(..state, seq:))
     }
-    Subscribe(pid, allow_workspace, send, done) -> {
-      let sub =
-        Subscriber(pid:, allow_workspace:, send:, monitor: process.monitor(pid))
+    Subscribe(pid, send, done) -> {
+      let sub = Subscriber(pid:, send:, monitor: process.monitor(pid))
       process.send(done, Nil)
       actor.continue(State(..state, subscribers: [sub, ..state.subscribers]))
     }
@@ -163,7 +146,11 @@ type SseMsg {
 }
 
 type SseState {
-  SseState(self: Subject(SseMsg), keepalive_ms: Int)
+  SseState(
+    self: Subject(SseMsg),
+    keepalive_ms: Int,
+    allow_workspace: fn(String) -> Bool,
+  )
 }
 
 pub fn stream(
@@ -181,15 +168,17 @@ pub fn stream(
     request: req,
     response: headers,
     init: fn(self) {
-      subscribe(hub, process.self(), allow_workspace, fn(d) {
-        process.send(self, Deliver(d))
-      })
+      subscribe(hub, process.self(), fn(d) { process.send(self, Deliver(d)) })
       process.send(self, Tick)
-      SseState(self:, keepalive_ms:)
+      SseState(self:, keepalive_ms:, allow_workspace:)
     },
     loop: fn(state: SseState, msg, conn) {
       let sent = case msg {
-        Deliver(delivery) -> mist.send_chunk(conn, <<frame(delivery):utf8>>)
+        Deliver(delivery) ->
+          case state.allow_workspace(delivery.event.workspace_id) {
+            True -> mist.send_chunk(conn, <<frame(delivery):utf8>>)
+            False -> Ok(Nil)
+          }
         Tick -> {
           process.send_after(state.self, state.keepalive_ms, Tick)
           mist.send_chunk(conn, <<": keepalive\n\n":utf8>>)

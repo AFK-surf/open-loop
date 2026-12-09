@@ -2119,12 +2119,13 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
 
   // SSE event isolation: subscriber scoped to `ws_team` ignores `ws_a` events
   let ev_sub = process.new_subject()
-  events.subscribe(
-    ctx.hub,
-    process.self(),
-    fn(ev_ws) { ev_ws == ws_team_id },
-    fn(d) { process.send(ev_sub, d.event.workspace_id <> ":" <> d.event.kind) },
-  )
+  events.subscribe(ctx.hub, process.self(), fn(d) {
+    case d.event.workspace_id == ws_team_id {
+      True ->
+        process.send(ev_sub, d.event.workspace_id <> ":" <> d.event.kind)
+      False -> Nil
+    }
+  })
   let _ =
     http_req(
       ctx,
@@ -2217,7 +2218,40 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
     )
   assert mcp_admin_blocked.status == 403
 
-  // Equal member Bob can remove creator Alice; cannot remove last remaining member (409)
+  // Alice mints an MCP token + unused invite in `ws_team` before being removed
+  let alice_mcp_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/tokens",
+      "{\"kind\":\"mcp\",\"label\":\"Alice CLI\"}",
+      [
+        #("cookie", alice_cookie),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert alice_mcp_resp.status == 201
+  let assert Ok(alice_mcp_tok) =
+    json.parse(
+      simulate.read_body(alice_mcp_resp),
+      decode.at(["token"], decode.string),
+    )
+  let alice_inv2_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_team_id <> "/invites",
+      "",
+      [#("cookie", alice_cookie)],
+    )
+  assert alice_inv2_resp.status == 201
+  let assert Ok(alice_inv2_tok) =
+    json.parse(
+      simulate.read_body(alice_inv2_resp),
+      decode.at(["token"], decode.string),
+    )
+
+  // Equal member Bob can remove creator Alice; revokes Alice's tokens & unused invites
   let rem_alice =
     http_req(
       ctx,
@@ -2230,6 +2264,39 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       ],
     )
   assert rem_alice.status == 200
+  let alice_revoked_mcp =
+    http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
+      #("authorization", "Bearer " <> alice_mcp_tok),
+    ])
+  assert alice_revoked_mcp.status == 401
+  assert workspace.accept_invite(ctx.workspaces, alice_inv2_tok, "gh:1001", "alice")
+    == Error(workspace.WsNotFound(
+      "invite token is invalid, expired, or already used",
+    ))
+
+  // Fail-closed: corrupt workspaces.json refuses actor startup without overwriting
+  let bad_ws_dir = "/tmp/open_loop_bad_ws_" <> random_hex(6)
+  let assert Ok(_) = ensure_dir_erl(bad_ws_dir)
+  let assert Ok(_) = write_atomic_erl(bad_ws_dir <> "/workspaces.json", "{bad")
+  assert case workspace.start_with_dir(bad_ws_dir) {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+  let _ = remove_dir_erl(bad_ws_dir)
+
+  // Incompatible legacy loop JSON file is skipped in list_loops without breaking valid loops
+  let assert Ok(_) =
+    write_atomic_erl(
+      data_dir <> "/loops/loop_legacy_broken.json",
+      "{\"id\":\"loop_legacy_broken\",\"name\":\"Legacy\"}",
+    )
+  let bob_list_after_legacy =
+    http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
+      #("cookie", bob_cookie),
+      #("x-open-loop-workspace", ws_team_id),
+    ])
+  assert bob_list_after_legacy.status == 200
+  assert string.contains(simulate.read_body(bob_list_after_legacy), "Team Loop")
 
   let rem_last =
     http_req(

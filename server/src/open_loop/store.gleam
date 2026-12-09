@@ -10,6 +10,7 @@ import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
 import gleam/string
+import logging
 import open_loop/model.{
   type BuildRun, type Loop, type Reflection, type Signal, type Solution,
   type Suggestion,
@@ -399,11 +400,36 @@ fn list_entities(
 ) -> Result(List(a), StoreError) {
   use files <- result.try(list_json_files(dir) |> result.map_error(IoError))
   files
-  |> list.try_map(fn(file) {
-    use raw <- result.try(read_text(dir <> "/" <> file))
-    json.parse(raw, decoder)
-    |> result.map_error(fn(e) { DecodeError(string.inspect(e)) })
+  |> list.try_fold([], fn(acc, file) {
+    let path = dir <> "/" <> file
+    case read_text(path) {
+      Error(IoError(msg)) -> Error(IoError(msg))
+      Error(NotFound) -> Ok(acc)
+      Error(DecodeError(msg)) -> {
+        logging.log(
+          logging.Warning,
+          "skipping unreadable store file " <> path <> ": " <> msg,
+        )
+        Ok(acc)
+      }
+      Error(_) -> Ok(acc)
+      Ok(raw) ->
+        case json.parse(raw, decoder) {
+          Ok(item) -> Ok([item, ..acc])
+          Error(e) -> {
+            logging.log(
+              logging.Warning,
+              "skipping incompatible store file "
+                <> path
+                <> ": "
+                <> string.inspect(e),
+            )
+            Ok(acc)
+          }
+        }
+    }
   })
+  |> result.map(list.reverse)
 }
 
 fn list_children(
