@@ -425,7 +425,7 @@ fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
           app={app}
           label=>{app.monoid_footer_label()}
           size={.Xs}
-          tone={.Ghost}
+          tone={.Tertiary}
           on_press=>{app.open_monoid()}
         />
         <ui::Spacer />

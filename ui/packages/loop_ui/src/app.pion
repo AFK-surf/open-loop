@@ -883,6 +883,16 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
           has_token: false,
         }),
       )
+      ApiCmd::FetchMonoidStatus =>
+      emit(
+        ApiEvent::MonoidLoaded({
+          mode: "local",
+          connected: false,
+          station_count: 0L,
+          primary_station: "",
+          public_url: "",
+        }),
+      )
       ApiCmd::SignInToken(_) => emit(ApiEvent::SignedIn("token"))
       ApiCmd::SignOut => emit(ApiEvent::SignedOut)
       ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
