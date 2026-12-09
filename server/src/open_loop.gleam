@@ -143,6 +143,14 @@ fn start_server() -> Nil {
     Some("true") | Some("1") | Some("TRUE") -> True
     _ -> option.is_some(opt_env("OPEN_LOOP_CONNECTOR_TOKEN")) || !is_loopback
   }
+  case connector_enabled && option.is_none(connector_token) && !is_loopback {
+    True ->
+      logging.log(
+        logging.Warning,
+        "Monoid connector enabled without OPEN_LOOP_CONNECTOR_TOKEN or OPEN_LOOP_TOKEN; /v1/connect will reject all stations (fail-closed)",
+      )
+    False -> Nil
+  }
   let monoid_client = case opt_env("OPEN_LOOP_MONOID_MCP_URL") {
     Some(url) -> monoid.mcp_client(url, opt_env("OPEN_LOOP_MONOID_TOKEN"))
     None ->
@@ -206,7 +214,7 @@ fn start_server() -> Nil {
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(data_dir, store_name))
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(connector.supervised(connector_name))
+    |> supervisor.add(connector.supervised(data_dir, connector_name))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))
     |> supervisor.add(

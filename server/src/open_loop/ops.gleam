@@ -555,7 +555,6 @@ fn run_health(
   ctx: Context,
   _args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
-  let stations = connector.list_stations(ctx.connector)
   Ok(OpResult(
     status: 200,
     body: json.object([
@@ -563,8 +562,6 @@ fn run_health(
       #("service", json.string("open-loop")),
       #("version", json.string(ctx.version)),
       #("monoid_mode", json.string(ctx.monoid_mode)),
-      #("monoid_connected", json.bool(stations != [])),
-      #("monoid_station_count", json.int(list.length(stations))),
       #("auto_merge_default", json.bool(True)),
     ]),
   ))

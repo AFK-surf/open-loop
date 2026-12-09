@@ -34,7 +34,11 @@ pub fn serve(
     Get, ["v1", "connect"] ->
       case
         check_host(req, ctx),
-        connector.verify_connector_auth(req, ctx.connector_token)
+        connector.verify_connector_auth(
+          req,
+          ctx.connector_token,
+          auth.is_required(ctx.auth),
+        )
       {
         Error(resp), _ ->
           mist_json_error(

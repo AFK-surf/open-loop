@@ -1639,7 +1639,7 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     title="New optimization loop"
     subtitle="1 Loop = 1 Monoid Chat · Auto-merge by default"
     footer={fn(ft : view::View) -> Unit {
-      <ui::Row in={ft} pad_x={s8} pad_y={s8} gap={s8} align={.Middle} rigid>
+      <ui::Row in={ft} gap={s8} align={.Middle} rigid>
         <ui::Spacer />
         <DsButton app={app} label=>{"Cancel"} size={.Sm} tone={.Secondary} on_press=>{app.close_create()} />
         <DsButton app={app} label=>{"Create Loop"} size={.Sm} tone={.Primary} disabled=>{app.is_busy()} on_press=>{app.submit_create()} />
@@ -1707,12 +1707,6 @@ fn build_monoid_dialog(root : view::View, app : App) -> Unit {
     on_close=>{app.close_monoid()}
     title="Monoid Station Connector"
     subtitle="1 Loop = 1 persistent Monoid Agent Chat over outbound WebSocket"
-    footer={fn(ft : view::View) -> Unit {
-      <ui::Row in={ft} pad_x={s8} pad_y={s8} gap={s8} align={.Middle} rigid>
-        <ui::Spacer />
-        <DsButton app={app} label=>{"Done"} size={.Sm} tone={.Primary} on_press=>{app.close_monoid()} />
-      </ui::Row>
-    }}
     children={fn(body : view::View) -> Unit {
       <ui::Col
         in={body}
@@ -1747,12 +1741,20 @@ fn build_monoid_dialog(root : view::View, app : App) -> Unit {
                     HLine(inner, app)
                     <Words
                       in={inner}
-                      text=>{"Add this line in Monoid Settings -> Connects -> Comma:"}
+                      text=>{"1. Connect station (Monoid Settings -> Connects -> Comma):"}
                       size={t_sm}
                       ink=>{pal(app).text_secondary}
                       wrap
                     />
                     DsCodeChip(inner, app, "comma \{target} <OPEN_LOOP_CONNECTOR_TOKEN>")
+                    <Words
+                      in={inner}
+                      text=>{"2. Enable MCP write-back on station (Streamable HTTP + Bearer OPEN_LOOP_TOKEN):"}
+                      size={t_sm}
+                      ink=>{pal(app).text_secondary}
+                      wrap
+                    />
+                    DsCodeChip(inner, app, "\{target}/mcp")
                   }}
                 />
               },

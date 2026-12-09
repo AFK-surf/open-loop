@@ -4,7 +4,7 @@
 
 1. **Fully Autonomous `1 Loop = 1 Monoid Chat` Architecture (Zero Internal LLM, Zero Sandbox)**:
    - Open Loop NEVER calls any LLM internally and NEVER manages standalone build sandboxes.
-   - Each loop binds 1:1 to a persistent [`Monoid`](https://github.com/AFK-surf/monoid) Agent Chat (`chat_create`, `session_send`, `chat_archive`). All intelligent work (measuring arbitrary product metrics, root-cause suggestions, solution plans, coding/testing/opening PRs, and post-merge reflections) runs inside that Monoid Chat and writes back via Open Loop's MCP tools (`signal_ingest`, `suggestion_create`, `solution_create`, `run_report_pr`, `reflection_create`).
+   - Each loop binds 1:1 to a persistent [`Monoid`](https://github.com/AFK-surf/monoid) Agent Chat via outbound station WebSocket connector (`GET /v1/connect`, native `comma <server> <token>` Tasks RPC: `task.invite`, `task.put`, `task.post`, `task.leave`) or optional direct Streamable HTTP MCP (`chat_create`, `session_send`, `chat_archive`). All intelligent work (measuring arbitrary product metrics, root-cause suggestions, solution plans, coding/testing/opening PRs, and post-merge reflections) runs inside that Monoid Chat and writes back via Open Loop's MCP tools (`signal_ingest`, `suggestion_create`, `solution_create`, `run_report_pr`, `reflection_create`).
    - PR merging defaults to `merge_policy = "auto"` (fully autonomous squash merge via `VcsProvider.merge_pr`). `manual` is opt-in only.
 2. **Self-Developed Core Stack**:
    - Backend (`server/`): Gleam + OTP 29 compiled to a single native executable via `AFK-surf/beamc`.
@@ -13,7 +13,7 @@
 3. **Agent-First Single Source of Truth (`server/src/open_loop/ops.gleam`)**:
    - Every user-facing capability MUST be declared once in `ops.gleam`.
    - REST (`/api/v1/*`), OpenAPI 3.1 (`/openapi.json`), and MCP (`/mcp`) are mechanically projected from `ops.gleam`.
-   - Tests enforce route parity: no business endpoint may bypass `ops.gleam` (transport-level `/api/v1/events` SSE and browser session/OAuth `/api/v1/auth/*` are the only allowed exceptions).
+   - Tests enforce route parity: no business endpoint may bypass `ops.gleam` (transport-level `/api/v1/events` SSE, `/v1/connect` Monoid outbound WebSocket, and browser session/OAuth `/api/v1/auth/*` are the only allowed exceptions).
 4. **Invar Componentized Control-Plane UI Discipline (`ui/packages/loop_ui/src/look.pion`)**:
    - All UI elements MUST be built through the centralized component library in `ui/packages/loop_ui/src/look.pion` (`Palette`, `Words`, `SectionLabel`, `DsBrandMark`, `DsStageGlyph`, `DsButton`, `DsIconButton`, `DsCodeChip`, `DsExternalLink`, `DsField`, `DsNavItem`, `MobileListRow`, `DsSegmentedFilter`, `DsTimelineEntry`, `DsPropRow`, `DsPipelineList`, `DsChart`, `DsErrorBanner`, `HLine`, `VLine`) plus `packages/lg` mobile-native chrome & overlays (`lg::PageShell`, `lg::BackButton`, `lg::BarPillGroup`, `lg::Sheet`, `lg::Icon`, `lg::provide_dark_by`). Never scatter ad-hoc colors, font sizes, or off-scale spacing inside `shell.pion`.
    - Adaptive platform architecture:

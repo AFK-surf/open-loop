@@ -92,7 +92,7 @@ fn start_test_ctx_full(
     supervisor.new(supervisor.RestForOne)
     |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(connector.supervised(conn_name))
+    |> supervisor.add(connector.supervised(tmp_dir, conn_name))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -1754,7 +1754,8 @@ pub fn auth_session_cookie_and_github_oauth_test() {
 }
 
 pub fn monoid_connector_websocket_and_rpc_test() {
-  let assert Ok(started_conn) = connector.start()
+  let conn_dir = "/tmp/open_loop_conn_test_" <> random_hex(6)
+  let assert Ok(started_conn) = connector.start_with_dir(conn_dir)
   let conn_hub = started_conn.data
   let client =
     connector.monoid_client(conn_hub, Some("https://loop.example.com"))
@@ -1771,6 +1772,13 @@ pub fn monoid_connector_websocket_and_rpc_test() {
       connector: conn_hub,
       connector_token: Some("conn-secret-123"),
       monoid_mode: "monoid_connector",
+    )
+
+  // 0. Fail-closed: OAuth-only deployment with no connector_token rejects /v1/connect
+  let oauth_only_req = simulate.request(ghttp.Get, "/v1/connect?name=attacker")
+  assert connector.verify_connector_auth(oauth_only_req, None, True)
+    == Error(
+      "connector token not configured (set OPEN_LOOP_CONNECTOR_TOKEN)",
     )
 
   let port = free_port()
@@ -1796,7 +1804,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   assert string.contains(connected_raw, "\"type\":\"connected\"")
   assert string.contains(connected_raw, "\"tenant_name\":\"Open Loop\"")
 
-  // 3. Station sends metadata + task.hello; server updates /api/v1/monoid and replies {}
+  // 3. Station sends metadata + task.hello (with fetched=4 to test monotonic sync); server replies {}
   let assert Ok(_) =
     ws_send_text_erl(
       sock,
@@ -1805,7 +1813,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   let assert Ok(_) =
     ws_send_text_erl(
       sock,
-      "{\"id\":\"h1\",\"type\":\"request\",\"method\":\"task.hello\",\"params\":{\"tasks\":[]}}",
+      "{\"id\":\"h1\",\"type\":\"request\",\"method\":\"task.hello\",\"params\":{\"tasks\":[{\"task\":\"open-loop-loop_test_1\",\"fetched\":4}]}}",
     )
   let assert Ok(hello_resp) = ws_recv_text_erl(sock, 3000)
   assert string.contains(hello_resp, "\"id\":\"h1\"")
@@ -1822,7 +1830,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   assert string.contains(monoid_body, "office-mac")
   assert string.contains(monoid_body, "claude/opus")
 
-  // 4. ensure_chat sends task.invite then task.put (seq 1)
+  // 4. ensure_chat sends task.invite then task.put (seq 5 > fetched 4)
   let res_sub = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
@@ -1843,7 +1851,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
 
   let assert Ok(put1_raw) = ws_recv_text_erl(sock, 3000)
   assert string.contains(put1_raw, "\"method\":\"task.put\"")
-  assert string.contains(put1_raw, "\"seq\":1")
+  assert string.contains(put1_raw, "\"seq\":5")
   assert string.contains(put1_raw, "https://loop.example.com/mcp")
   let assert Ok(put1_id) =
     json.parse(put1_raw, decode.at(["id"], decode.string))
@@ -1852,12 +1860,12 @@ pub fn monoid_connector_websocket_and_rpc_test() {
       sock,
       "{\"id\":\""
         <> put1_id
-        <> "\",\"type\":\"response\",\"result\":{\"through\":1}}",
+        <> "\",\"type\":\"response\",\"result\":{\"through\":5}}",
     )
   let assert Ok(Ok(chat_ref)) = process.receive(res_sub, 3000)
   assert chat_ref == "monoid://connector/office-mac/open-loop-loop_test_1"
 
-  // 5. Station sends task.post -> server replies with monotonic seq 2
+  // 5. Station sends task.post -> server replies with monotonic seq 6 (and deduplicates retries by key)
   let assert Ok(_) =
     ws_send_text_erl(
       sock,
@@ -1865,16 +1873,25 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     )
   let assert Ok(post_resp) = ws_recv_text_erl(sock, 3000)
   assert string.contains(post_resp, "\"id\":\"p1\"")
-  assert string.contains(post_resp, "\"seq\":2")
+  assert string.contains(post_resp, "\"seq\":6")
 
-  // 6. send_turn sends task.put with monotonic seq 3, archive_chat sends task.leave
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\"p1-dup\",\"type\":\"request\",\"method\":\"task.post\",\"params\":{\"task\":\"open-loop-loop_test_1\",\"session\":\"sess_1\",\"text\":\"Measured 340 bps\",\"key\":\"k1\",\"declared\":null}}",
+    )
+  let assert Ok(post_dup_resp) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(post_dup_resp, "\"id\":\"p1-dup\"")
+  assert string.contains(post_dup_resp, "\"seq\":6")
+
+  // 6. send_turn sends task.put with monotonic seq 7, archive_chat sends task.leave
   let turn_sub = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
       process.send(turn_sub, client.send_turn(chat_ref, "plan fix"))
     })
   let assert Ok(put2_raw) = ws_recv_text_erl(sock, 3000)
-  assert string.contains(put2_raw, "\"seq\":3")
+  assert string.contains(put2_raw, "\"seq\":7")
   let assert Ok(put2_id) =
     json.parse(put2_raw, decode.at(["id"], decode.string))
   let assert Ok(_) =
@@ -1882,7 +1899,7 @@ pub fn monoid_connector_websocket_and_rpc_test() {
       sock,
       "{\"id\":\""
         <> put2_id
-        <> "\",\"type\":\"response\",\"result\":{\"through\":3}}",
+        <> "\",\"type\":\"response\",\"result\":{\"through\":7}}",
     )
   assert process.receive(turn_sub, 3000) == Ok(Ok(Nil))
 
@@ -1902,11 +1919,39 @@ pub fn monoid_connector_websocket_and_rpc_test() {
     )
   assert process.receive(arch_sub, 3000) == Ok(Ok(Nil))
 
-  // 7. Disconnecting cleans up station registry automatically
+  // 7. Disconnecting cleans up station registry automatically; restarting hub preserves persisted seq (> 7)
   ws_close_erl(sock)
   process.sleep(100)
   assert connector.list_stations(conn_hub) == []
 
+  let assert Ok(restarted_conn) = connector.start_with_dir(conn_dir)
+  let restarted_hub = restarted_conn.data
+  let restarted_client =
+    connector.monoid_client(restarted_hub, Some("https://loop.example.com"))
+  let port2 = free_port()
+  let ctx2 = ops.Context(..ctx, connector: restarted_hub)
+  let assert Ok(_) =
+    mist.new(http.serve(_, ctx2, "test-secret-key-base-0123456789abcdef"))
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port2)
+    |> mist.start
+  let assert Ok(sock2) =
+    ws_connect_erl(
+      port2,
+      "/v1/connect?name=office-mac",
+      "Bearer conn-secret-123",
+    )
+  let assert Ok(_) = ws_recv_text_erl(sock2, 3000)
+  let turn2_sub = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(turn2_sub, restarted_client.send_turn(chat_ref, "after restart"))
+    })
+  let assert Ok(put_after_restart) = ws_recv_text_erl(sock2, 3000)
+  assert string.contains(put_after_restart, "\"seq\":8")
+  ws_close_erl(sock2)
+
+  let _ = remove_dir_erl(conn_dir)
   let _ = remove_dir_erl(data_dir)
 }
 
