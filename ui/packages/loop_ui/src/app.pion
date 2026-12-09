@@ -736,14 +736,14 @@ pub fn App::toggle_dark(self : App) -> Unit {
 
 pub fn App::open_create(self : App) -> Unit {
   self.sheet_error.set("")
+  self.extra_metrics.v = []
+  self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
   self.create_open.set(true)
 }
 
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
-  self.extra_metrics.v = []
-  self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
 }
 
 pub fn App::add_extra_metric(self : App) -> Unit {
@@ -1331,8 +1331,6 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         self.create_open.set(false)
         self.field_name.set("")
         self.field_repo.set("")
-        self.extra_metrics.v = []
-        self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
       }
       self.silent_refresh()
     }
