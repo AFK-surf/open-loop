@@ -1,0 +1,246 @@
+name: deploy
+
+# https://loop.afk.surf on Railway: every push to main (and any manual run) builds the
+# single-file `open-loop` exactly as ci.yml does, checks it alone in an empty directory, and
+# uploads only that file with deploy/railway/{Dockerfile,railway.toml} to the `open-loop`
+# service. RAILWAY_TOKEN is the project token of open-loop / production. Forks never deploy.
+#
+# A deployment, not CI: never on pull requests, may run past 3 minutes, and is checked by
+# scripts/ci-policy/open_loop_rules.py instead of the Pion CI linter (AGENTS.md §1.5).
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "LICENSE"
+      - "README.md"
+      - "DESIGN.md"
+      - "AGENTS.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-railway
+  cancel-in-progress: false
+
+env:
+  OTP_VERSION: "29.1.2"
+  GLEAM_VERSION: "1.19.2"
+  REBAR3_VERSION: "3.27.3"
+  RAILWAY_VERSION: "5.75.0"
+  RAILWAY_NO_TELEMETRY: "1"
+  OPEN_LOOP_URL: https://loop.afk.surf
+
+jobs:
+  deploy:
+    if: github.repository == 'AFK-surf/open-loop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # --- the same toolchains and build caches as ci.yml, restored only (ci.yml saves them)
+      - name: Restore OTP, Gleam and rebar3
+        id: beam
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/.setup-beam
+          key: beam-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
+
+      - name: Install OTP, Gleam and rebar3 (cache miss only)
+        if: steps.beam.outputs.cache-hit != 'true'
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          version-type: strict
+          otp-version: ${{ env.OTP_VERSION }}
+          gleam-version: ${{ env.GLEAM_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      - name: Put OTP, Gleam and rebar3 on PATH
+        run: |
+          for tool in otp gleam rebar3; do
+            echo "$RUNNER_TEMP/.setup-beam/$tool/bin" >> "$GITHUB_PATH"
+          done
+
+      - name: Restore beamc
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/beamc-*
+          key: beamc-v1-${{ runner.os }}-${{ hashFiles('scripts/fetch-beamc.sh') }}
+
+      - name: Restore OTP source (static crypto/asn1 NIFs)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/otp-src-*
+          key: otp-src-v1-${{ hashFiles('scripts/fetch-otp-src.sh') }}
+
+      - name: Restore pionc and invar
+        id: pion
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/open-loop/pion-*
+            ~/.cache/open-loop/invar-*
+          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
+
+      - name: Restore Gleam packages, build and beamc objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            server/build/packages
+            server/build/dev
+            server/build/beamc-cache
+            ~/.cache/gleam
+            ~/.cache/rebar3
+          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml', 'scripts/build-static-nifs.sh') }}
+          restore-keys: |
+            server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
+
+      - name: Restore Pion object cache
+        id: pion-cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/cas
+          key: pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-${{ hashFiles('ui/**/pion.toml', 'ui/**/pion.lock', 'ui/**/*.pion') }}
+          restore-keys: |
+            pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-
+
+      - name: Ensure static OpenSSL link libraries
+        run: |
+          if ! dpkg -s libssl-dev libzstd-dev zlib1g-dev > /dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends -qq libssl-dev libzstd-dev zlib1g-dev
+          fi
+
+      - name: Build single-file open-loop
+        run: |
+          export PION_CACHE_DIR="$HOME/.cache/open-loop/cas"
+          export OPEN_LOOP_VERSION="v$(sed -n 's/^version = "\(.*\)"$/\1/p' server/gleam.toml)"
+          export OPEN_LOOP_OUT="$RUNNER_TEMP/open-loop"
+          # Leave OPEN_LOOP_WEB_DIR unset so build-server-beamc.sh runs fetch-pion + build-web
+          # in parallel with build-static-nifs.sh and gleam export.
+          bash scripts/build-server-beamc.sh
+          echo "OPEN_LOOP_BIN=$OPEN_LOOP_OUT" >> "$GITHUB_ENV"
+          echo "OPEN_LOOP_VERSION=$OPEN_LOOP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Check pionc and invar completeness before saving
+        id: pion-ready
+        if: steps.pion.outputs.cache-hit != 'true'
+        run: |
+          source scripts/pion-env.sh
+          if [ -x "$PIONC" ] && [ -f "$INVAR_ROOT/scripts/invar" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save pionc and invar (cache miss only)
+        if: steps.pion-ready.outputs.ok == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/open-loop/pion-*
+            ~/.cache/open-loop/invar-*
+          key: ${{ steps.pion.outputs.cache-primary-key }}
+
+      - name: Save Pion object cache (web seed)
+        if: steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}-web
+
+      - name: Gate - the file alone in an empty directory
+        run: |
+          gate="$(mktemp -d)" work="$(mktemp -d)"
+          trap 'rm -rf "$gate" "$work"' EXIT
+          cd "$gate"
+          native=(env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin)
+          version="$("${native[@]}" "$OPEN_LOOP_BIN" version)"
+          echo "$version"
+          if [ "$version" != "open-loop $OPEN_LOOP_VERSION" ]; then
+            echo "::error::open-loop version printed '$version', expected open-loop $OPEN_LOOP_VERSION"
+            exit 1
+          fi
+          "${native[@]}" "$OPEN_LOOP_BIN" smoke
+          if [ -n "$(ls -A)" ]; then
+            echo "::error::open-loop wrote beside itself: $(ls -A)"
+            exit 1
+          fi
+
+      - name: Assemble the Railway upload (open-loop, Dockerfile, railway.toml only)
+        run: |
+          mkdir -p deploy-ctx
+          cp "$OPEN_LOOP_BIN" deploy-ctx/open-loop
+          cp deploy/railway/Dockerfile deploy/railway/railway.toml deploy-ctx/
+          ls -l deploy-ctx
+
+      - name: Cache Railway CLI
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.railway/bin
+          key: railway-v1-${{ runner.os }}-${{ env.RAILWAY_VERSION }}
+
+      - name: Install the Railway CLI
+        run: |
+          if [ ! -x "$HOME/.railway/bin/railway" ]; then
+            curl -fsSL https://railway.com/install.sh -o "$RUNNER_TEMP/railway-install.sh"
+            RAILWAY_BIN_DIR="$HOME/.railway/bin" sh "$RUNNER_TEMP/railway-install.sh" --yes
+          fi
+          echo "$HOME/.railway/bin" >> "$GITHUB_PATH"
+          "$HOME/.railway/bin/railway" --version
+
+      # --ci streams the build and exits with the deployment's verdict (SUCCESS, which
+      # includes Railway's /healthz check, or FAILED/CRASHED).
+      - name: Deploy to Railway
+        working-directory: deploy-ctx
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          if [ -z "${RAILWAY_TOKEN:-}" ]; then
+            echo "::error::RAILWAY_TOKEN secret is not configured in repository Actions secrets"
+            exit 1
+          fi
+          railway up --ci --service open-loop --no-gitignore --message "${GITHUB_SHA::7} $OPEN_LOOP_VERSION"
+
+      - name: Check ${{ env.OPEN_LOOP_URL }}
+        run: |
+          code=000
+          deadline=$((SECONDS + 60))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            code="$(curl -s -o "$RUNNER_TEMP/healthz.json" -w '%{http_code}' --max-time 5 "$OPEN_LOOP_URL/healthz")" || code=000
+            if [ "$code" = 200 ]; then break; fi
+            echo "healthz: $code"
+            sleep 2
+          done
+          if [ "$code" != 200 ]; then
+            echo "::error::$OPEN_LOOP_URL/healthz answered $code"
+            exit 1
+          fi
+          python3 -I - "$RUNNER_TEMP/healthz.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          print("healthz:", data)
+          if data.get("ok") is not True or data.get("service") != "open-loop":
+              print("::error::unexpected /healthz payload")
+              sys.exit(1)
+          PY
+          curl -fsS --max-time 10 "$OPEN_LOOP_URL/" > "$RUNNER_TEMP/index.html"
+          if ! grep -q "open_loop.js" "$RUNNER_TEMP/index.html"; then
+            echo "::error::$OPEN_LOOP_URL/ did not serve embedded Open Loop UI"
+            exit 1
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job deploy duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::deploy took ${ELAPSED}s (a deployment, not CI)"
+          fi

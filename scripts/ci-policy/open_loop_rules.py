@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Open Loop CI and version-pin consistency checks: open_loop_rules.py ROOT [--self-test]"""
+"""Open Loop CI, deploy, and version-pin consistency checks: open_loop_rules.py ROOT [--self-test]"""
 import pathlib
 import re
 import sys
 
 CI = ".github/workflows/ci.yml"
+DEPLOY = ".github/workflows/deploy.yml"
 LANES = "scripts/ci-lanes.sh"
 BEAMC = "scripts/fetch-beamc.sh"
 BUILD = "scripts/build-server-beamc.sh"
@@ -15,7 +16,24 @@ WEB = "ui/packages/loop_web/pion.toml"
 AGENTS = "AGENTS.md"
 HTTP_GLEAM = "server/src/open_loop/http.gleam"
 UI_MODEL = "ui/packages/loop_core/src/model.pion"
-FILES = [CI, LANES, BEAMC, BUILD, OTP_SRC, PION, UI, WEB, AGENTS, HTTP_GLEAM, UI_MODEL]
+DOCKERFILE = "deploy/railway/Dockerfile"
+RAILWAY_TOML = "deploy/railway/railway.toml"
+FILES = [
+    CI,
+    DEPLOY,
+    LANES,
+    BEAMC,
+    BUILD,
+    OTP_SRC,
+    PION,
+    UI,
+    WEB,
+    AGENTS,
+    HTTP_GLEAM,
+    UI_MODEL,
+    DOCKERFILE,
+    RAILWAY_TOML,
+]
 
 
 def strip_kills(text: str) -> str:
@@ -36,13 +54,36 @@ def check(files: dict[str, str]) -> list[str]:
         if not ok:
             errors.append(msg)
 
-    ci, lanes, agents = files[CI], files[LANES], files[AGENTS]
+    workflows = sorted(f for f in files if f.startswith(".github/workflows/"))
+    need(workflows == [CI, DEPLOY], f"workflows must be {[CI, DEPLOY]}, found {workflows}")
+
+    ci, deploy, lanes, agents = files[CI], files[DEPLOY], files[LANES], files[AGENTS]
     jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)
     need(jobs == ["ci"], f"ci.yml must have single job `ci`, found {jobs}")
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "ci.yml must not use strategy/matrix")
     need(re.findall(r"timeout-minutes: *(\S+)", ci) == ["3"], "ci.yml timeout-minutes must be 3")
     need("continue-on-error" not in ci, "ci.yml must not use continue-on-error")
     need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run bash scripts/ci-lanes.sh")
+
+    # deploy.yml is a deployment workflow (not PR CI): main + workflow_dispatch only,
+    # fork-guarded, single job, non-cancelling concurrency, 10m timeout, never builds beamc.
+    deploy_on = deploy.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
+    need(
+        re.findall(r"^  ([\w-]+):", deploy_on, re.M) == ["push", "workflow_dispatch"]
+        and re.findall(r"^    ([\w-]+):", deploy_on, re.M) == ["branches", "paths-ignore"]
+        and "    branches: [main]\n" in deploy_on,
+        f"{DEPLOY} must trigger only on push to main and workflow_dispatch",
+    )
+    deploy_jobs = re.findall(r"^  ([\w-]+):\s*$", deploy.split("\njobs:\n", 1)[-1], re.M)
+    need(deploy_jobs == ["deploy"], f"{DEPLOY} must have single job `deploy`, found {deploy_jobs}")
+    need(not re.search(r"^\s*(strategy|matrix):", deploy, re.M), f"{DEPLOY} must not use strategy/matrix")
+    need("continue-on-error" not in deploy, f"{DEPLOY} must not use continue-on-error")
+    need("    if: github.repository == 'AFK-surf/open-loop'\n" in deploy, f"{DEPLOY}: forks must never deploy")
+    need("cancel-in-progress: false" in deploy, f"{DEPLOY}: never cancel a deployment in progress")
+    need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["10"], f"{DEPLOY}: timeout-minutes must be 10")
+    need("cargo" not in deploy, f"{DEPLOY}: beamc must never be built from source")
+    need('healthcheckPath = "/healthz"' in files[RAILWAY_TOML], f"{RAILWAY_TOML} must check /healthz")
+    need("ca-certificates" in files[DOCKERFILE], f"{DOCKERFILE} must install ca-certificates for TLS")
 
     for name in (CI, LANES, BEAMC, BUILD):
         need("cargo" not in files[name], f"{name}: beamc must never be built from source")
@@ -73,9 +114,10 @@ def check(files: dict[str, str]) -> list[str]:
     pion_rev = extract_pin(agents, "PION_REV")
     invar_rev = extract_pin(agents, "INVAR_REV")
 
-    need(f'OTP_VERSION: "{otp_ver}"' in ci, f"ci.yml OTP_VERSION != {otp_ver}")
-    need(f'GLEAM_VERSION: "{gleam_ver}"' in ci, f"ci.yml GLEAM_VERSION != {gleam_ver}")
-    need(f'REBAR3_VERSION: "{rebar_ver}"' in ci, f"ci.yml REBAR3_VERSION != {rebar_ver}")
+    for wf_name, wf_text in ((CI, ci), (DEPLOY, deploy)):
+        need(f'OTP_VERSION: "{otp_ver}"' in wf_text, f"{wf_name} OTP_VERSION != {otp_ver}")
+        need(f'GLEAM_VERSION: "{gleam_ver}"' in wf_text, f"{wf_name} GLEAM_VERSION != {gleam_ver}")
+        need(f'REBAR3_VERSION: "{rebar_ver}"' in wf_text, f"{wf_name} REBAR3_VERSION != {rebar_ver}")
     need(f"VERSION={otp_ver}\n" in files[OTP_SRC], f"fetch-otp-src.sh VERSION != {otp_ver}")
     need(f"VERSION={beamc_ver}\n" in files[BEAMC], f"fetch-beamc.sh VERSION != {beamc_ver}")
     need(f"beamc-{beamc_ver}" in files[BUILD], f"build-server-beamc.sh beamc version != {beamc_ver}")
@@ -103,13 +145,28 @@ def check(files: dict[str, str]) -> list[str]:
     return errors
 
 
+def load_files(root: pathlib.Path) -> dict[str, str]:
+    files = {f: (root / f).read_text(encoding="utf-8") for f in FILES}
+    for path in sorted((root / ".github/workflows").iterdir()):
+        if path.is_file():
+            files.setdefault(f".github/workflows/{path.name}", path.read_text(encoding="utf-8"))
+    return files
+
+
 def self_test(root: pathlib.Path) -> int:
-    base = {f: (root / f).read_text(encoding="utf-8") for f in FILES}
+    base = load_files(root)
     assert not check(base), f"expected clean repo, got {check(base)}"
 
     muts = [
         ("matrix rejected", CI, lambda s: s + "\n    strategy:\n      matrix: { a: [1] }\n"),
         ("timeout > 3 rejected", CI, lambda s: s.replace("timeout-minutes: 3", "timeout-minutes: 10")),
+        ("deploy on PR rejected", DEPLOY, lambda s: s.replace("  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n")),
+        ("deploy on any branch rejected", DEPLOY, lambda s: s.replace("    branches: [main]\n", "    branches: ['**']\n")),
+        ("deploy from forks rejected", DEPLOY, lambda s: s.replace("    if: github.repository == 'AFK-surf/open-loop'\n", "")),
+        ("deploy cancel midway rejected", DEPLOY, lambda s: s.replace("cancel-in-progress: false", "cancel-in-progress: true")),
+        ("second deploy job rejected", DEPLOY, lambda s: s + "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("deploy timeout drift rejected", DEPLOY, lambda s: s.replace("timeout-minutes: 10", "timeout-minutes: 30")),
+        ("deploy pin drift rejected", DEPLOY, lambda s: s.replace('OTP_VERSION: "', 'OTP_VERSION: "9')),
         ("pin drift rejected", PION, lambda s: s.replace("export PION_REV=", "export PION_REV=deadbeef")),
         ("cargo rejected", BUILD, lambda s: s + "\ncargo build\n"),
         ("hand-written api route rejected", HTTP_GLEAM, lambda s: s + '\n    Get, ["api", "v1", "secret"] -> todo\n'),
@@ -131,7 +188,7 @@ def main() -> int:
     root = pathlib.Path(sys.argv[1])
     if len(sys.argv) > 2 and sys.argv[2] == "--self-test":
         return self_test(root)
-    files = {f: (root / f).read_text(encoding="utf-8") for f in FILES}
+    files = load_files(root)
     errs = check(files)
     if errs:
         for e in errs:
