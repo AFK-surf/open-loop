@@ -150,7 +150,7 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
       )
     Get, ["readyz"] -> {
       let st = store.health(ctx.store)
-      let ready = st.writable && st.skipped_records == 0
+      let ready = st.writable && st.active_skipped_records == 0
       let status = case ready {
         True -> 200
         False -> 503
@@ -164,12 +164,9 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
             #("vcs_mode", json.string(ctx.vcs_mode)),
             #("monoid_mode", json.string(ctx.monoid_mode)),
             #("store_writable", json.bool(st.writable)),
-            #("skipped_records", json.int(st.skipped_records)),
+            #("active_skipped_records", json.int(st.active_skipped_records)),
+            #("quarantined_records", json.int(st.quarantined_records)),
             #("migrated_records", json.int(st.migrated_records)),
-            #(
-              "quarantined_files",
-              json.array(st.quarantined_files, json.string),
-            ),
           ]),
         ),
         status,

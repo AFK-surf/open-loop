@@ -516,7 +516,6 @@ pub struct App {
   pub field_baseline : ui::Field
   pub field_target : ui::Field
   pub field_cadence : ui::Field
-  pub field_merge_policy : ui::Field
   pub field_token : ui::Field
   pub field_ws_create : ui::Field
   pub field_ws_rename : ui::Field
@@ -606,7 +605,6 @@ pub fn App::new(
     field_baseline: ui::Field::new(text="320"),
     field_target: ui::Field::new(text="450"),
     field_cadence: ui::Field::new(text="300"),
-    field_merge_policy: ui::Field::new(text="auto"),
     field_token: ui::Field::new(text=""),
     field_ws_create: ui::Field::new(text=""),
     field_ws_rename: ui::Field::new(text=""),
@@ -1073,7 +1071,6 @@ pub fn App::disconnect_github_installation(self : App, inst_id : Int64) -> Unit 
 
 pub fn App::set_create_merge_policy(self : App, policy : String) -> Unit {
   self.create_merge_policy.set(policy)
-  self.field_merge_policy.set(policy)
 }
 
 pub fn App::close_monoid(self : App) -> Unit {
@@ -1295,7 +1292,7 @@ pub fn App::submit_create(self : App) -> Unit {
   for extra in self.extra_metrics.v {
     let ename = extra.field_name.text().trim()
     if ename == "" {
-      self.sheet_error.set("Every added metric dimension needs a name (or remove blank rows).")
+      self.sheet_error.set("Every added metric needs a name (or remove blank rows).")
       return
     }
     let ebase = match parse_i64_strict(extra.field_baseline.text()) {

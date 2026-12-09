@@ -1,6 +1,6 @@
 //// Serialized OTP-actor atomic file-backed durable store (zero external database required).
 //// Includes startup schema migration (v1 -> v2), quarantine of unrecoverable records,
-//// single-file IO fault isolation, non-crashing timeouts, and live readiness probing.
+//// single-file IO fault isolation, non-crashing timeouts, and TTL-cached readiness probing.
 
 import gleam/bit_array
 import gleam/dynamic/decode.{type Decoder}
@@ -16,8 +16,11 @@ import gleam/string
 import logging
 import open_loop/model.{
   type BuildRun, type Loop, type Reflection, type Signal, type Solution,
-  type Suggestion, Loop,
+  type Suggestion, Converged, Exhausted, Loop, Paused,
 }
+
+/// Minimum interval between disk-write readiness probes inside the serialized store actor.
+const health_probe_ttl_ms = 5000
 
 pub opaque type Store {
   Store(subject: Subject(Message))
@@ -26,9 +29,9 @@ pub opaque type Store {
 pub type StoreHealth {
   StoreHealth(
     writable: Bool,
-    skipped_records: Int,
+    active_skipped_records: Int,
+    quarantined_records: Int,
     migrated_records: Int,
-    quarantined_files: List(String),
   )
 }
 
@@ -48,9 +51,11 @@ type ReadError {
 type StoreState {
   StoreState(
     data_dir: String,
-    skipped_records: Int,
+    active_skipped_records: Int,
+    quarantined_records: Int,
     migrated_records: Int,
-    quarantined_files: List(String),
+    last_probe_ms: Int,
+    last_writable: Bool,
   )
 }
 
@@ -103,9 +108,24 @@ pub fn prepare_dirs(data_dir: String) -> Result(Nil, StoreError) {
   Ok(Nil)
 }
 
-fn migrate_loops_on_boot(data_dir: String) -> StoreState {
+fn migrate_loops_on_boot(
+  data_dir: String,
+  legacy_workspace_opt: Option(String),
+) -> StoreState {
   let loops_dir = data_dir <> "/loops"
   let quarantine_dir = data_dir <> "/quarantine/loops"
+  let existing_quarantined = case list_json_files(quarantine_dir) {
+    Ok(files) -> list.length(files)
+    Error(_) -> 0
+  }
+  let target_legacy_ws = case legacy_workspace_opt {
+    Some(ws) if ws != "" -> ws
+    _ -> "ws_local"
+  }
+  let pause_fallback_legacy = case legacy_workspace_opt {
+    Some(ws) if ws != "" -> False
+    _ -> True
+  }
   case list_json_files(loops_dir) {
     Error(reason) -> {
       logging.log(
@@ -114,27 +134,50 @@ fn migrate_loops_on_boot(data_dir: String) -> StoreState {
       )
       StoreState(
         data_dir:,
-        skipped_records: 1,
+        active_skipped_records: 1,
+        quarantined_records: existing_quarantined,
         migrated_records: 0,
-        quarantined_files: [],
+        last_probe_ms: 0,
+        last_writable: False,
       )
     }
     Ok(files) -> {
-      let #(migrated, quarantined) =
-        list.fold(files, #(0, []), fn(acc, file) {
-          let #(mig_count, q_files) = acc
+      let #(migrated, newly_quarantined, active_skipped) =
+        list.fold(files, #(0, 0, 0), fn(acc, file) {
+          let #(mig_count, q_count, skip_count) = acc
           let path = loops_dir <> "/" <> file
+          let try_quarantine = fn(reason_label: String) {
+            let dst = quarantine_dir <> "/" <> file
+            case rename_file(path, dst) {
+              Ok(_) -> {
+                logging.log(
+                  logging.Warning,
+                  "quarantined "
+                    <> reason_label
+                    <> " store file "
+                    <> path
+                    <> " -> "
+                    <> dst,
+                )
+                #(mig_count, q_count + 1, skip_count)
+              }
+              Error(mv_err) -> {
+                logging.log(
+                  logging.Warning,
+                  "failed to quarantine "
+                    <> reason_label
+                    <> " store file "
+                    <> path
+                    <> ": "
+                    <> mv_err,
+                )
+                #(mig_count, q_count, skip_count + 1)
+              }
+            }
+          }
           case read_text(path) {
             Error(NotFound) -> acc
-            Error(_) -> {
-              let dst = quarantine_dir <> "/" <> file
-              let _ = rename_file(path, dst)
-              logging.log(
-                logging.Warning,
-                "quarantined unreadable store file " <> path <> " -> " <> dst,
-              )
-              #(mig_count, [file, ..q_files])
-            }
+            Error(_) -> try_quarantine("unreadable")
             Ok(raw) ->
               case json.parse(raw, model.loop_decoder()) {
                 Ok(loop)
@@ -153,7 +196,7 @@ fn migrate_loops_on_boot(data_dir: String) -> StoreState {
                           <> " to schema v"
                           <> int.to_string(model.current_schema_version),
                       )
-                      #(mig_count + 1, q_files)
+                      #(mig_count + 1, q_count, skip_count)
                     }
                     Error(reason) -> {
                       logging.log(
@@ -163,16 +206,35 @@ fn migrate_loops_on_boot(data_dir: String) -> StoreState {
                           <> ": "
                           <> reason,
                       )
-                      acc
+                      #(mig_count, q_count, skip_count + 1)
                     }
                   }
                 }
                 Error(_) ->
-                  case json.parse(raw, model.legacy_loop_decoder("ws_local")) {
+                  case
+                    json.parse(raw, model.legacy_loop_decoder(target_legacy_ws))
+                  {
                     Ok(legacy) -> {
+                      // When a pre-multi-tenant loop without workspace_id falls back into the
+                      // unowned "ws_local" workspace, pause active stages so BootAutonomous does
+                      // not spawn an invisible ghost background worker in OAuth deployments.
+                      let safe_stage_loop = case
+                        pause_fallback_legacy,
+                        legacy.stage
+                      {
+                        True, Paused | True, Converged | True, Exhausted ->
+                          legacy
+                        True, active_stage ->
+                          Loop(
+                            ..legacy,
+                            stage: Paused,
+                            paused_from: Some(active_stage),
+                          )
+                        False, _ -> legacy
+                      }
                       let upgraded =
                         Loop(
-                          ..legacy,
+                          ..safe_stage_loop,
                           schema_version: model.current_schema_version,
                         )
                       let payload = json.to_string(model.loop_to_json(upgraded))
@@ -183,12 +245,17 @@ fn migrate_loops_on_boot(data_dir: String) -> StoreState {
                             "migrated legacy loop "
                               <> legacy.id
                               <> " into workspace "
-                              <> legacy.workspace_id
+                              <> upgraded.workspace_id
                               <> " (schema v"
                               <> int.to_string(model.current_schema_version)
+                              <> ", paused_fallback="
+                              <> case pause_fallback_legacy {
+                              True -> "true"
+                              False -> "false"
+                            }
                               <> ")",
                           )
-                          #(mig_count + 1, q_files)
+                          #(mig_count + 1, q_count, skip_count)
                         }
                         Error(reason) -> {
                           logging.log(
@@ -198,34 +265,23 @@ fn migrate_loops_on_boot(data_dir: String) -> StoreState {
                               <> ": "
                               <> reason,
                           )
-                          #(mig_count, [file, ..q_files])
+                          #(mig_count, q_count, skip_count + 1)
                         }
                       }
                     }
-                    Error(e) -> {
-                      let dst = quarantine_dir <> "/" <> file
-                      let _ = rename_file(path, dst)
-                      logging.log(
-                        logging.Warning,
-                        "quarantined corrupt store file "
-                          <> path
-                          <> " -> "
-                          <> dst
-                          <> ": "
-                          <> string.inspect(e),
-                      )
-                      #(mig_count, [file, ..q_files])
-                    }
+                    Error(e) ->
+                      try_quarantine("corrupt (" <> string.inspect(e) <> ")")
                   }
               }
           }
         })
-      let q_sorted = list.reverse(quarantined)
       StoreState(
         data_dir:,
-        skipped_records: list.length(q_sorted),
+        active_skipped_records: active_skipped,
+        quarantined_records: existing_quarantined + newly_quarantined,
         migrated_records: migrated,
-        quarantined_files: q_sorted,
+        last_probe_ms: 0,
+        last_writable: False,
       )
     }
   }
@@ -238,6 +294,7 @@ pub fn from_name(name: process.Name(Message)) -> Store {
 fn start_with_name(
   data_dir: String,
   name: Option(process.Name(Message)),
+  legacy_workspace_opt: Option(String),
 ) -> Result(actor.Started(Store), actor.StartError) {
   let builder =
     actor.new_with_initialiser(5000, fn(self) {
@@ -245,7 +302,7 @@ fn start_with_name(
         Some(n) -> from_name(n)
         None -> Store(subject: self)
       }
-      let init_state = migrate_loops_on_boot(data_dir)
+      let init_state = migrate_loops_on_boot(data_dir, legacy_workspace_opt)
       actor.initialised(init_state)
       |> actor.returning(handle)
       |> Ok
@@ -260,17 +317,25 @@ fn start_with_name(
 pub fn start_actor(
   data_dir: String,
 ) -> Result(actor.Started(Store), actor.StartError) {
-  start_with_name(data_dir, None)
+  start_with_name(data_dir, None, None)
 }
 
 pub fn supervised(
   data_dir: String,
   name: process.Name(Message),
 ) -> supervision.ChildSpecification(Store) {
+  supervised_with_legacy_workspace(data_dir, name, None)
+}
+
+pub fn supervised_with_legacy_workspace(
+  data_dir: String,
+  name: process.Name(Message),
+  legacy_workspace_opt: Option(String),
+) -> supervision.ChildSpecification(Store) {
   supervision.worker(fn() {
     case prepare_dirs(data_dir) {
       Error(e) -> Error(actor.InitFailed(string.inspect(e)))
-      Ok(_) -> start_with_name(data_dir, Some(name))
+      Ok(_) -> start_with_name(data_dir, Some(name), legacy_workspace_opt)
     }
   })
 }
@@ -319,9 +384,9 @@ pub fn health(store: Store) -> StoreHealth {
     Error(_) ->
       StoreHealth(
         writable: False,
-        skipped_records: 0,
+        active_skipped_records: 0,
+        quarantined_records: 0,
         migrated_records: 0,
-        quarantined_files: [],
       )
   }
 }
@@ -406,24 +471,40 @@ fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
   let data_dir = state.data_dir
   case msg {
     CheckHealth(reply) -> {
-      let probe = data_dir <> "/.health_probe"
-      let writable = case write_atomic(probe, <<"ok":utf8>>) {
-        Ok(_) -> {
-          let _ = delete_file(probe)
-          True
+      let now = now_ms()
+      let #(writable, next_probe_ms) = case
+        state.last_probe_ms > 0
+        && now - state.last_probe_ms < health_probe_ttl_ms
+      {
+        True -> #(state.last_writable, state.last_probe_ms)
+        False -> {
+          let probe = data_dir <> "/.health_probe"
+          let ok = case write_atomic(probe, <<"ok":utf8>>) {
+            Ok(_) -> {
+              let _ = delete_file(probe)
+              True
+            }
+            Error(_) -> False
+          }
+          #(ok, now)
         }
-        Error(_) -> False
       }
+      let next_state =
+        StoreState(
+          ..state,
+          last_probe_ms: next_probe_ms,
+          last_writable: writable,
+        )
       process.send(
         reply,
         StoreHealth(
           writable:,
-          skipped_records: state.skipped_records,
-          migrated_records: state.migrated_records,
-          quarantined_files: state.quarantined_files,
+          active_skipped_records: next_state.active_skipped_records,
+          quarantined_records: next_state.quarantined_records,
+          migrated_records: next_state.migrated_records,
         ),
       )
-      actor.continue(state)
+      actor.continue(next_state)
     }
     PutLoop(loop, reply) -> {
       process.send(
@@ -443,8 +524,7 @@ fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
       let #(res, skipped) =
         list_entities(data_dir <> "/loops", model.loop_decoder())
       process.send(reply, res)
-      let next_skipped = int.max(state.skipped_records, skipped)
-      actor.continue(StoreState(..state, skipped_records: next_skipped))
+      actor.continue(StoreState(..state, active_skipped_records: skipped))
     }
     PutSignal(s, reply) -> {
       process.send(
@@ -662,6 +742,9 @@ fn read_text(path: String) -> Result(String, StoreError) {
     Error(ReadIoError(msg)) -> Error(IoError(msg))
   }
 }
+
+@external(erlang, "open_loop_ffi", "now_ms")
+fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "ensure_dir")
 fn ensure_dir(dir: String) -> Result(Nil, String)

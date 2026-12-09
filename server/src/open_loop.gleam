@@ -269,11 +269,16 @@ fn start_server() -> Nil {
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
+  let legacy_ws_opt = opt_env("OPEN_LOOP_LEGACY_WORKSPACE_ID")
   // Single-root OTP RestForOne supervision tree:
   //   store -> workspaces -> [github_app] -> events -> connector -> registry -> workers -> mist
   let sup0 =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised(data_dir, store_name))
+    |> supervisor.add(store.supervised_with_legacy_workspace(
+      data_dir,
+      store_name,
+      legacy_ws_opt,
+    ))
     |> supervisor.add(workspace.supervised(data_dir, ws_name))
   let sup1 = case gh_app_cfg {
     Some(cfg) -> supervisor.add(sup0, github_app.supervised(cfg, gh_app_name))

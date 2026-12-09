@@ -92,6 +92,11 @@ test "decode_loop_detail, sparkline_bars, and decode_error_message work end-to-e
     == "Waiting for GitHub checks to finish on this pull request.",
     "decode_advance_status surfaces real wait detail",
   )
+  debug_assert(
+    decode_advance_status("{\"action\":\"awaiting_manual_pr_merge\"}")
+    == "Awaiting manual merge review",
+    "decode_advance_status maps awaiting_manual_pr_merge action",
+  )
 }
 
 test "decode_auth_status parses GitHub and token providers cleanly" {

@@ -759,11 +759,17 @@ pub fn manual_merge_policy_and_one_click_merge_test() {
       json_headers(),
     )
 
-  // Manual policy holds in AwaitingPrReview on advance
+  // Manual policy holds in AwaitingPrReview on advance and persists awaiting_human_review wait (P1-1)
   let held =
     http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
   assert held.status == 200
-  assert string.contains(simulate.read_body(held), "awaiting_manual_pr_merge")
+  let held_body = simulate.read_body(held)
+  assert string.contains(held_body, "awaiting_manual_pr_merge")
+  assert json.parse(
+      held_body,
+      decode.at(["loop", "wait", "code"], decode.string),
+    )
+    == Ok("awaiting_human_review")
 
   // One-click merge with EMPTY body and NO Content-Type header works!
   let mrg =
@@ -781,6 +787,27 @@ pub fn manual_merge_policy_and_one_click_merge_test() {
       decode.at(["loop", "stage"], decode.string),
     )
   assert st == "reflecting"
+
+  // Reflecting advance sets awaiting_post_merge_signal wait; ingesting required metric clears it (P2-1)
+  let refl_adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
+  assert refl_adv.status == 200
+  assert json.parse(
+      simulate.read_body(refl_adv),
+      decode.at(["loop", "wait", "code"], decode.string),
+    )
+    == Ok("awaiting_post_merge_signal")
+  let post_sig =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop_id <> "/signals",
+      "{\"summary\":\"Post-merge scan\",\"metrics\":{\"open_vulns\":0}}",
+      json_headers(),
+    )
+  assert post_sig.status == 201
+  let assert Ok(after_sig) = store.get_loop(ctx.store, loop_id)
+  assert after_sig.wait == None
 }
 
 // --- 5. HTTP ergonomics, CSRF/auth, OpenAPI 3.1, and MCP parity --------------
@@ -3559,17 +3586,28 @@ pub fn storage_migration_quarantine_readyz_and_persistent_wait_test() {
   let h = store.health(st)
   assert h.writable == True
   assert h.migrated_records == 1
-  assert h.skipped_records == 1
-  assert h.quarantined_files == ["loop_corrupt.json"]
+  assert h.active_skipped_records == 0
+  assert h.quarantined_records == 1
 
   let assert Ok(migrated) = store.get_loop(st, "loop_legacy_v1")
   assert migrated.workspace_id == "ws_local"
   assert migrated.schema_version == model.current_schema_version
+  // P1-3: Active legacy loops falling back to ws_local are paused so they don't spawn ghost workers
+  assert migrated.stage == Paused
+  assert migrated.paused_from == Some(Observing)
   let assert Ok(loops) = store.list_loops(st)
   assert list.length(loops) == 1
+
+  // P1-2: Quarantined count persists across restart without breaking readiness
+  let assert Ok(st2) = store.open(tmp_dir)
+  let h2 = store.health(st2)
+  assert h2.writable == True
+  assert h2.active_skipped_records == 0
+  assert h2.quarantined_records == 1
+  assert h2.migrated_records == 0
   let _ = remove_dir_erl(tmp_dir)
 
-  // 2. P1-8 + P2-13: /readyz returns 200 on healthy store with security headers, and /api/v1/health exposes storage summary
+  // 2. P1-8 + P2-13: /readyz returns 200 on healthy store with security headers, and /api/v1/health exposes sanitized storage summary
   let #(ctx, _) =
     start_test_ctx_custom(
       None,
@@ -3581,14 +3619,16 @@ pub fn storage_migration_quarantine_readyz_and_persistent_wait_test() {
   assert response.get_header(ready_resp, "x-content-type-options")
     == Ok("nosniff")
   assert response.get_header(ready_resp, "x-frame-options") == Ok("DENY")
-  assert string.contains(simulate.read_body(ready_resp), "\"ready\":true")
+  let ready_body = simulate.read_body(ready_resp)
+  assert string.contains(ready_body, "\"ready\":true")
+  assert string.contains(ready_body, "\"active_skipped_records\":0")
+  assert !string.contains(ready_body, "quarantined_files")
 
   let health_resp = http_req(ctx, ghttp.Get, "/api/v1/health", "", [])
   assert health_resp.status == 200
-  assert string.contains(
-    simulate.read_body(health_resp),
-    "\"skipped_records\":0",
-  )
+  let health_body = simulate.read_body(health_resp)
+  assert string.contains(health_body, "\"active_skipped_records\":0")
+  assert !string.contains(health_body, "quarantined_files")
 
   // 3. P1-1: Persistent Loop.wait saved on advance and automatically cleared on forward transition
   let create_resp =

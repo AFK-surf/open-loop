@@ -848,11 +848,23 @@ fn do_ingest_signal(
     Reflecting -> dict.merge(loop.post_merge_metrics, defined_updates)
     _ -> loop.post_merge_metrics
   }
+  let all_post_present =
+    loop.stage == Reflecting
+    && next_metrics != []
+    && list.all(next_metrics, fn(m) { dict.has_key(next_post_merge, m.name) })
+  let #(next_wait, cleared_wait) = case all_post_present, loop.wait {
+    True, Some(LoopWait(code: "awaiting_post_merge_signal", ..)) -> #(
+      None,
+      True,
+    )
+    _, cur -> #(cur, False)
+  }
   let updated =
     Loop(
       ..loop,
       metrics: next_metrics,
       post_merge_metrics: next_post_merge,
+      wait: next_wait,
       updated_at_ms: now,
     )
     |> model.sync_primary_fields
@@ -867,6 +879,10 @@ fn do_ingest_signal(
       at_ms: now,
     ),
   )
+  case cleared_wait {
+    True -> publish_loop(state, "loop.updated", saved_loop, now)
+    False -> Nil
+  }
   Ok(#(saved_sig, saved_loop))
 }
 
@@ -1219,7 +1235,7 @@ fn wait_for_action(action: String, now: Int) -> Option(LoopWait) {
         since_ms: now,
         detail: "Waiting for GitHub checks to finish on this pull request.",
       ))
-    "awaiting_human_review" ->
+    "awaiting_manual_pr_merge" | "awaiting_human_review" ->
       Some(LoopWait(
         code: "awaiting_human_review",
         since_ms: now,
@@ -2277,8 +2293,16 @@ fn on_build_dispatch_failed(
           }
           case model.transition(fresh_loop, BuildFailed(reason), finished) {
             Ok(recovered) -> {
-              let _ = save_loop(state, recovered)
-              Nil
+              let with_wait =
+                Loop(
+                  ..recovered,
+                  wait: Some(wait_for_internal(reason, finished)),
+                )
+              case save_loop(state, with_wait) {
+                Ok(saved) ->
+                  publish_loop(state, "loop.updated", saved, finished)
+                Error(_) -> Nil
+              }
             }
             Error(_) -> Nil
           }

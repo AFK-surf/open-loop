@@ -794,12 +794,12 @@ fn run_health(
         "storage",
         json.object([
           #("writable", json.bool(st_health.writable)),
-          #("skipped_records", json.int(st_health.skipped_records)),
-          #("migrated_records", json.int(st_health.migrated_records)),
           #(
-            "quarantined_files",
-            json.array(st_health.quarantined_files, json.string),
+            "active_skipped_records",
+            json.int(st_health.active_skipped_records),
           ),
+          #("quarantined_records", json.int(st_health.quarantined_records)),
+          #("migrated_records", json.int(st_health.migrated_records)),
         ]),
       ),
     ]),

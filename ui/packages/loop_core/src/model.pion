@@ -307,7 +307,7 @@ pub fn decode_advance_status(raw : String) -> String {
           "awaiting_pr_checks" => "Waiting for GitHub checks to pass"
           "awaiting_github_app_install" => "Connect GitHub in Workspace Settings to merge"
           "awaiting_github_integration" => "Merge pull request on GitHub to continue"
-          "awaiting_human_review" => "Awaiting manual merge review"
+          "awaiting_manual_pr_merge" | "awaiting_human_review" => "Awaiting manual merge review"
           "awaiting_monoid_suggestion" => "Waiting for workspace agent suggestion"
           "awaiting_monoid_solution" => "Waiting for workspace agent plan"
           "awaiting_monoid_pr" => "Waiting for workspace agent pull request"
