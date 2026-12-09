@@ -446,6 +446,14 @@ pub fn DsCodeChip(parent : view::View, app : App, text : String, size~ : Double 
   })
 }
 
+// ── Quiet Tabular Activity Timestamp ──
+pub fn DsTimestamp(parent : view::View, app : App, ms : Int64, size~ : Double = t_sm) -> Unit {
+  let txt = app.format_ts(ms)
+  if txt != "" {
+    let _ = Words(parent, text=fn() { txt }, size=size, weight=400, ink=fn() { pal(app).text_quaternary }, tabular=true)
+  }
+}
+
 // ── Quiet External PR Action Button (44pt mobile touch target wrapping sleek 32pt pill) ──
 pub fn DsExternalLink(
   parent : view::View,

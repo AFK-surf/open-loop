@@ -399,6 +399,8 @@
       if (name === 'open_loop.github_notice') { const v = initialGitHubNotice; initialGitHubNotice = ''; return v; }
       if (name === 'open_loop.pending_invite') return pendingInvite;
       if (name === 'open_loop.pathname') return location.pathname || '/';
+      if (name === 'open_loop.tz_offset_min') return String(-new Date().getTimezoneOffset());
+      if (name === 'open_loop.ref_year') return String(new Date().getFullYear());
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {

@@ -79,6 +79,7 @@ pub struct SuggestionItem {
   pub expected_impact : String
   pub confidence_pct : Int64
   pub status : String
+  pub created_at_ms : Int64
 }
 
 pub struct SolutionItem {
@@ -90,6 +91,7 @@ pub struct SolutionItem {
   pub tradeoffs : String
   pub verification_plan : String
   pub status : String
+  pub created_at_ms : Int64
 }
 
 pub struct BuildRunItem {
@@ -101,6 +103,8 @@ pub struct BuildRunItem {
   pub pr_url : Option[String]
   pub test_summary : String
   pub status : String
+  pub started_at_ms : Int64
+  pub finished_at_ms : Option[Int64]
 }
 
 pub struct ReflectionItem {
@@ -116,6 +120,15 @@ pub struct ReflectionItem {
   pub verdict : MetricVerdict
   pub learning : String
   pub next_action : String
+  pub created_at_ms : Int64
+}
+
+pub enum ActivityItem {
+  Run(BuildRunItem)
+  Solution(SolutionItem)
+  Suggestion(SuggestionItem)
+  Reflection(ReflectionItem)
+  Signal(SignalItem)
 }
 
 pub struct WorkspaceSummary {
@@ -556,10 +569,321 @@ fn find_metric_reading(pairs : Array[(String, Int64)], name : String) -> Option[
   None
 }
 
+pub fn run_timestamp_ms(run : BuildRunItem) -> Int64 {
+  match run.finished_at_ms {
+    Some(fin) if fin > run.started_at_ms => fin
+    _ => run.started_at_ms
+  }
+}
+
+pub fn activity_timestamp_ms(item : ActivityItem) -> Int64 {
+  match item {
+    ActivityItem::Run(r) => run_timestamp_ms(r)
+    ActivityItem::Solution(s) => s.created_at_ms
+    ActivityItem::Suggestion(s) => s.created_at_ms
+    ActivityItem::Reflection(r) => r.created_at_ms
+    ActivityItem::Signal(s) => s.created_at_ms
+  }
+}
+
+pub fn activity_cycle(item : ActivityItem) -> Int64 {
+  match item {
+    ActivityItem::Run(r) => r.cycle
+    ActivityItem::Solution(s) => s.cycle
+    ActivityItem::Suggestion(s) => s.cycle
+    ActivityItem::Reflection(r) => r.cycle
+    ActivityItem::Signal(_) => 0L
+  }
+}
+
+fn activity_stage_rank(item : ActivityItem) -> Int {
+  match item {
+    ActivityItem::Reflection(_) => 5
+    ActivityItem::Run(_) => 4
+    ActivityItem::Solution(_) => 3
+    ActivityItem::Suggestion(_) => 2
+    ActivityItem::Signal(_) => 1
+  }
+}
+
+pub fn activity_id(item : ActivityItem) -> String {
+  match item {
+    ActivityItem::Run(r) => r.id
+    ActivityItem::Solution(s) => s.id
+    ActivityItem::Suggestion(s) => s.id
+    ActivityItem::Reflection(r) => r.id
+    ActivityItem::Signal(s) => s.id
+  }
+}
+
+fn activity_comes_before(a : ActivityItem, b : ActivityItem) -> Bool {
+  let ta = activity_timestamp_ms(a)
+  let tb = activity_timestamp_ms(b)
+  if ta != tb {
+    return ta > tb
+  }
+  let ca = activity_cycle(a)
+  let cb = activity_cycle(b)
+  if ca != cb {
+    return ca > cb
+  }
+  let ra = activity_stage_rank(a)
+  let rb = activity_stage_rank(b)
+  if ra != rb {
+    return ra > rb
+  }
+  activity_id(a) > activity_id(b)
+}
+
+fn sort_activities(items : Array[ActivityItem]) -> Array[ActivityItem] {
+  let out : Array[ActivityItem] = []
+  for it in items {
+    out.push(it)
+  }
+  let n = out.length()
+  let mut i = 1
+  while i < n {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 && activity_comes_before(cur, out[j - 1]) {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+pub fn unified_activity(detail : LoopDetail, include_active_pr_runs~ : Bool = false) -> Array[ActivityItem] {
+  let items : Array[ActivityItem] = []
+  for r in detail.runs {
+    if include_active_pr_runs || (r.status != "pr_opened" && r.status != "dry_run_ready") {
+      items.push(ActivityItem::Run(r))
+    }
+  }
+  for sol in detail.solutions {
+    items.push(ActivityItem::Solution(sol))
+  }
+  for sug in detail.suggestions {
+    items.push(ActivityItem::Suggestion(sug))
+  }
+  for rf in detail.reflections {
+    items.push(ActivityItem::Reflection(rf))
+  }
+  for sig in detail.signals {
+    items.push(ActivityItem::Signal(sig))
+  }
+  sort_activities(items)
+}
+
+pub fn sorted_runs(runs : Array[BuildRunItem]) -> Array[BuildRunItem] {
+  let out : Array[BuildRunItem] = []
+  for r in runs {
+    out.push(r)
+  }
+  let n = out.length()
+  let mut i = 1
+  while i < n {
+    let cur = out[i]
+    let cur_ts = run_timestamp_ms(cur)
+    let mut j = i
+    while j > 0 {
+      let prev = out[j - 1]
+      let prev_ts = run_timestamp_ms(prev)
+      let before = if cur_ts != prev_ts {
+        cur_ts > prev_ts
+      } else if cur.cycle != prev.cycle {
+        cur.cycle > prev.cycle
+      } else {
+        cur.id > prev.id
+      }
+      if !before {
+        break
+      }
+      out[j] = prev
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+pub fn sorted_proposals(detail : LoopDetail) -> Array[ActivityItem] {
+  let items : Array[ActivityItem] = []
+  for sol in detail.solutions {
+    items.push(ActivityItem::Solution(sol))
+  }
+  for sug in detail.suggestions {
+    items.push(ActivityItem::Suggestion(sug))
+  }
+  sort_activities(items)
+}
+
+pub fn sorted_reflections(reflections : Array[ReflectionItem]) -> Array[ReflectionItem] {
+  let out : Array[ReflectionItem] = []
+  for r in reflections {
+    out.push(r)
+  }
+  let n = out.length()
+  let mut i = 1
+  while i < n {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 {
+      let prev = out[j - 1]
+      let before = if cur.created_at_ms != prev.created_at_ms {
+        cur.created_at_ms > prev.created_at_ms
+      } else if cur.cycle != prev.cycle {
+        cur.cycle > prev.cycle
+      } else {
+        cur.id > prev.id
+      }
+      if !before {
+        break
+      }
+      out[j] = prev
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+pub fn sorted_signals_desc(signals : Array[SignalItem]) -> Array[SignalItem] {
+  let out : Array[SignalItem] = []
+  for s in signals {
+    out.push(s)
+  }
+  let n = out.length()
+  let mut i = 1
+  while i < n {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 {
+      let prev = out[j - 1]
+      let before = if cur.created_at_ms != prev.created_at_ms {
+        cur.created_at_ms > prev.created_at_ms
+      } else {
+        cur.id > prev.id
+      }
+      if !before {
+        break
+      }
+      out[j] = prev
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+pub fn sorted_signals_asc(signals : Array[SignalItem]) -> Array[SignalItem] {
+  let out : Array[SignalItem] = []
+  for s in signals {
+    out.push(s)
+  }
+  let n = out.length()
+  let mut i = 1
+  while i < n {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 {
+      let prev = out[j - 1]
+      let before = if cur.created_at_ms != prev.created_at_ms {
+        cur.created_at_ms < prev.created_at_ms
+      } else {
+        cur.id < prev.id
+      }
+      if !before {
+        break
+      }
+      out[j] = prev
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+fn pad2(n : Int64) -> String {
+  if n < 10L {
+    "0\{n}"
+  } else {
+    "\{n}"
+  }
+}
+
+fn month_short(m : Int) -> String {
+  match m {
+    1 => "Jan"
+    2 => "Feb"
+    3 => "Mar"
+    4 => "Apr"
+    5 => "May"
+    6 => "Jun"
+    7 => "Jul"
+    8 => "Aug"
+    9 => "Sep"
+    10 => "Oct"
+    11 => "Nov"
+    _ => "Dec"
+  }
+}
+
+///| Format a Unix millisecond timestamp as compact local wall-clock time (`MMM D, HH:MM:SS`).
+///| Returns `""` when `ms <= 0` so missing timestamps never render epoch zero.
+pub fn format_timestamp_ms(ms : Int64, tz_offset_min~ : Int64 = 0L, ref_year~ : Int64 = 0L) -> String {
+  if ms <= 0L {
+    return ""
+  }
+  let tz = if tz_offset_min < -840L {
+    -840L
+  } else if tz_offset_min > 840L {
+    840L
+  } else {
+    tz_offset_min
+  }
+  let local_sec = ms / 1000L + tz * 60L
+  let mut days = local_sec / 86400L
+  let mut rem = local_sec % 86400L
+  if rem < 0L {
+    rem = rem + 86400L
+    days = days - 1L
+  }
+  let hour = rem / 3600L
+  let minute = (rem % 3600L) / 60L
+  let second = rem % 60L
+  // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+  let z = days + 719468L
+  let era = if z >= 0L { z / 146097L } else { (z - 146096L) / 146097L }
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let day = doy - (153L * mp + 2L) / 5L + 1L
+  let month = if mp < 10L { mp + 3L } else { mp - 9L }
+  let year = if month <= 2L { y + 1L } else { y }
+  let mon = month_short(month.to_int())
+  let hh = pad2(hour)
+  let mm = pad2(minute)
+  let ss = pad2(second)
+  if ref_year > 0L && year != ref_year {
+    "\{mon} \{day}, \{year}, \{hh}:\{mm}:\{ss}"
+  } else {
+    "\{mon} \{day}, \{hh}:\{mm}:\{ss}"
+  }
+}
+
 pub fn metric_series_for(detail : LoopDetail, m : LoopMetric) -> Array[Int64] {
   let vals : Array[Int64] = []
   vals.push(m.baseline_value)
-  for s in detail.signals {
+  for s in sorted_signals_asc(detail.signals) {
     match find_metric_reading(s.metrics, m.name) {
       Some(v) => vals.push(v)
       None =>
@@ -596,7 +920,7 @@ pub fn is_http_url(url : String) -> Bool {
 pub fn sparkline_bars(detail : LoopDetail) -> Array[Double] {
   let vals : Array[Int64] = []
   vals.push(detail.loop_item.baseline_value)
-  for s in detail.signals {
+  for s in sorted_signals_asc(detail.signals) {
     match s.metric_value {
       Some(v) => vals.push(v)
       None => ()
@@ -819,6 +1143,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           expected_impact: "Eliminate final 1 security audit finding",
           confidence_pct: 91L,
           status: "selected",
+          created_at_ms: 1796729700000L,
         },
       ],
       solutions: [
@@ -831,6 +1156,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           tradeoffs: "Requires explicit allowlist for embedded payment iframe origin.",
           verification_plan: "Run header compliance suite and verify 0 open findings.",
           status: "approved",
+          created_at_ms: 1796729880000L,
         },
       ],
       runs: [
@@ -843,6 +1169,8 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           pr_url: Some("https://github.com/acme/gateway/pull/88"),
           test_summary: "42 header compliance tests passed in Monoid chat",
           status: "merged",
+          started_at_ms: 1796728700000L,
+          finished_at_ms: Some(1796729200000L),
         },
       ],
       reflections: [
@@ -859,6 +1187,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           verdict: MetricVerdict::Improved,
           learning: "Middleware enforcement eliminated 2 legacy header gaps without regression.",
           next_action: "Schedule cycle 3 to close final wildcard route exception.",
+          created_at_ms: 1796729520000L,
         },
       ],
     }
@@ -895,6 +1224,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           expected_impact: "Reduce search p95 latency from 290ms toward 185ms",
           confidence_pct: 91L,
           status: "proposed",
+          created_at_ms: 1796729040000L,
         },
       ],
       solutions: [],
@@ -949,7 +1279,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           metric_value: Some(418L),
           metrics: [("checkout_conversion_bps", 418L), ("checkout_p95_ms", 265L), ("payment_error_bps", 4L)],
           severity: "info",
-          created_at_ms: 1796730000000L,
+          created_at_ms: 1796729400000L,
         },
       ],
       suggestions: [
@@ -961,6 +1291,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           expected_impact: "Lift checkout conversion from 418 bps past 450 bps target",
           confidence_pct: 89L,
           status: "selected",
+          created_at_ms: 1796729580000L,
         },
       ],
       solutions: [
@@ -973,6 +1304,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           tradeoffs: "Keeps multi-address fallback behind secondary link; zero schema change.",
           verification_plan: "Run 64 checkout E2E tests and re-measure mobile funnel conversion.",
           status: "approved",
+          created_at_ms: 1796729760000L,
         },
       ],
       runs: [
@@ -985,6 +1317,8 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           pr_url: Some("https://github.com/acme/storefront/pull/104"),
           test_summary: "64 checkout E2E tests passed in Monoid chat; ready for auto-merge",
           status: "pr_opened",
+          started_at_ms: 1796729820000L,
+          finished_at_ms: None,
         },
       ],
       reflections: [
@@ -1001,6 +1335,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
           verdict: MetricVerdict::Improved,
           learning: "Removing friction modals lifted conversion +82 bps; multi-step transition now dominates drop-off.",
           next_action: "Proceed to cycle 2 collapsing shipping and payment into one sheet.",
+          created_at_ms: 1796728920000L,
         },
       ],
     }
@@ -1197,6 +1532,7 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
               expected_impact: str_or(s, "expected_impact", ""),
               confidence_pct: i64_or(s, "confidence_pct", 0L),
               status: str_or(s, "status", "proposed"),
+              created_at_ms: i64_or(s, "created_at_ms", 0L),
             })
           }
         }
@@ -1215,6 +1551,7 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
               tradeoffs: str_or(s, "tradeoffs", ""),
               verification_plan: str_or(s, "verification_plan", ""),
               status: str_or(s, "status", "draft"),
+              created_at_ms: i64_or(s, "created_at_ms", 0L),
             })
           }
         }
@@ -1233,6 +1570,8 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
               pr_url: opt_str(r, "pr_url"),
               test_summary: str_or(r, "test_summary", ""),
               status: str_or(r, "status", "running"),
+              started_at_ms: i64_or(r, "started_at_ms", 0L),
+              finished_at_ms: r.get_i64("finished_at_ms"),
             })
           }
         }
@@ -1255,6 +1594,7 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
               verdict: verdict_from_wire(str_or(r, "verdict", "neutral")),
               learning: str_or(r, "learning", ""),
               next_action: str_or(r, "next_action", ""),
+              created_at_ms: i64_or(r, "created_at_ms", 0L),
             })
           }
         }

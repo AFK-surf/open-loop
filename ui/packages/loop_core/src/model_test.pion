@@ -193,3 +193,81 @@ test "multi-dimensional metrics decode, evaluate goals/guardrails, and build per
     Err(e) => debug_assert(false, e)
   }
 }
+
+test "activity timeline decodes timestamps, sorts newest-first across cycles, and keeps chart signals chronological" {
+  let raw = "{\"loop\":{\"id\":\"loop_t\",\"name\":\"Perf\",\"repo\":\"acme/perf\",\"template\":\"latency\",\"stage\":\"building\",\"metric_name\":\"p95_us\",\"metric_unit\":\"us\",\"target_value\":5000,\"baseline_value\":16000,\"current_value\":7000,\"cycle\":2,\"max_cycles\":10,\"cadence_ms\":60000,\"merge_policy\":\"auto\",\"updated_at_ms\":1796829800000},\"signals\":[{\"id\":\"sig_2\",\"source\":\"agent\",\"summary\":\"post-merge 7000us\",\"metric_value\":7000,\"severity\":\"info\",\"created_at_ms\":1796829300000},{\"id\":\"sig_1\",\"source\":\"agent\",\"summary\":\"baseline 16000us\",\"metric_value\":16000,\"severity\":\"warn\",\"created_at_ms\":1796829000000}],\"suggestions\":[{\"id\":\"sug_1\",\"cycle\":1,\"title\":\"C1 sug\",\"rationale\":\"r1\",\"expected_impact\":\"i1\",\"confidence_pct\":85,\"status\":\"selected\",\"created_at_ms\":1796829060000},{\"id\":\"sug_2\",\"cycle\":2,\"title\":\"C2 sug\",\"rationale\":\"r2\",\"expected_impact\":\"i2\",\"confidence_pct\":90,\"status\":\"selected\",\"created_at_ms\":1796829420000}],\"solutions\":[{\"id\":\"sol_1\",\"suggestion_id\":\"sug_1\",\"cycle\":1,\"title\":\"C1 sol\",\"summary\":\"s1\",\"tradeoffs\":\"t1\",\"verification_plan\":\"v1\",\"status\":\"approved\",\"created_at_ms\":1796829120000},{\"id\":\"sol_2\",\"suggestion_id\":\"sug_2\",\"cycle\":2,\"title\":\"C2 sol\",\"summary\":\"s2\",\"tradeoffs\":\"t2\",\"verification_plan\":\"v2\",\"status\":\"approved\",\"created_at_ms\":1796829500000}],\"runs\":[{\"id\":\"run_1\",\"solution_id\":\"sol_1\",\"cycle\":1,\"branch\":\"open-loop/c1\",\"pr_url\":\"https://github.com/acme/perf/pull/1\",\"test_summary\":\"c1 merged\",\"status\":\"merged\",\"started_at_ms\":1796829130000,\"finished_at_ms\":1796829240000},{\"id\":\"run_2\",\"solution_id\":\"sol_2\",\"cycle\":2,\"branch\":\"open-loop/c2\",\"pr_url\":null,\"test_summary\":\"c2 running\",\"status\":\"running\",\"started_at_ms\":1796829500000,\"finished_at_ms\":null}],\"reflections\":[{\"id\":\"ref_1\",\"build_run_id\":\"run_1\",\"cycle\":1,\"merge_commit_sha\":\"abcdef1\",\"metric_before\":16000,\"metric_after\":7000,\"target_value\":5000,\"verdict\":\"improved\",\"learning\":\"cut latency\",\"next_action\":\"cycle 2\",\"created_at_ms\":1796829360000}]}"
+  match decode_loop_detail(raw) {
+    Ok(detail) => {
+      debug_assert(detail.runs[0].started_at_ms == 1796829130000L, "run_1 started_at_ms decoded")
+      debug_assert(detail.runs[0].finished_at_ms == Some(1796829240000L), "run_1 finished_at_ms decoded")
+      debug_assert(detail.runs[1].finished_at_ms is None, "run_2 null finished_at_ms decoded as None")
+      debug_assert(run_timestamp_ms(detail.runs[0]) == 1796829240000L, "finished run uses finished_at_ms")
+      debug_assert(run_timestamp_ms(detail.runs[1]) == 1796829500000L, "running run falls back to started_at_ms")
+
+      // Unified activity must be strictly newest-first, with same-ms tie-break putting Run ahead of Solution
+      let all = unified_activity(detail)
+      debug_assert(all.length() == 9, "expected all 9 activity entries")
+      let ids : Array[String] = []
+      for item in all {
+        ids.push(activity_id(item))
+      }
+      debug_assert(
+        ids[0] == "run_2"
+        && ids[1] == "sol_2"
+        && ids[2] == "sug_2"
+        && ids[3] == "ref_1"
+        && ids[4] == "sig_2"
+        && ids[5] == "run_1"
+        && ids[6] == "sol_1"
+        && ids[7] == "sug_1"
+        && ids[8] == "sig_1",
+        "unified timeline must be strictly reverse-chronological with causal tie-breaking",
+      )
+
+      // Sub-tabs must also be newest-first
+      let runs_desc = sorted_runs(detail.runs)
+      debug_assert(runs_desc[0].id == "run_2" && runs_desc[1].id == "run_1", "builds sorted newest-first")
+      let props_desc = sorted_proposals(detail)
+      debug_assert(
+        activity_id(props_desc[0]) == "sol_2"
+        && activity_id(props_desc[1]) == "sug_2"
+        && activity_id(props_desc[2]) == "sol_1"
+        && activity_id(props_desc[3]) == "sug_1",
+        "proposals interleave solutions and suggestions newest-first",
+      )
+      let sigs_desc = sorted_signals_desc(detail.signals)
+      debug_assert(sigs_desc[0].id == "sig_2" && sigs_desc[1].id == "sig_1", "signals tab sorted newest-first")
+
+      // Charts must always plot signals oldest-to-newest even when input array is out of order
+      let series = metric_series(detail)
+      debug_assert(
+        series.length() == 3 && series[0] == 16000L && series[1] == 16000L && series[2] == 7000L,
+        "chart series must remain chronological ascending",
+      )
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "format_timestamp_ms formats UTC, local timezone offsets, leap days, and cross-year dates" {
+  debug_assert(format_timestamp_ms(0L) == "", "zero timestamp returns empty")
+  debug_assert(format_timestamp_ms(-100L) == "", "negative timestamp returns empty")
+  debug_assert(format_timestamp_ms(1709208000000L) == "Feb 29, 12:00:00", "2024 leap day formats cleanly")
+  debug_assert(format_timestamp_ms(1796829792849L) == "Dec 9, 15:23:12", "UTC date/time formats cleanly")
+  debug_assert(
+    format_timestamp_ms(1796829792849L, tz_offset_min=540L) == "Dec 10, 00:23:12",
+    "positive timezone offset rolls over midnight",
+  )
+  debug_assert(
+    format_timestamp_ms(1796781600000L, tz_offset_min=-300L) == "Dec 8, 21:00:00",
+    "negative timezone offset rolls back midnight",
+  )
+  debug_assert(
+    format_timestamp_ms(1709208000000L, ref_year=2026L) == "Feb 29, 2024, 12:00:00",
+    "different reference year includes explicit year",
+  )
+  debug_assert(
+    format_timestamp_ms(1796829792849L, ref_year=2026L) == "Dec 9, 15:23:12",
+    "same reference year omits redundant year",
+  )
+}
