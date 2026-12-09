@@ -48,6 +48,7 @@ fn sample_loop() -> Loop {
     id: "loop_test_1",
     workspace_id: workspace.local_workspace_id,
     name: "Checkout Conversion",
+    instructions: "",
     repo: "acme/storefront",
     base_branch: "main",
     template: Custom,
@@ -1562,6 +1563,454 @@ pub fn expanded_loop_config_and_signal_source_test() {
   assert signal(string.repeat("x", 65)).status == 400
 }
 
+pub fn loop_update_in_place_and_auto_merge_wake_test() {
+  let prompts = process.new_subject()
+  let monoid_client =
+    monoid.MonoidClient(
+      ..monoid.local_client(),
+      ensure_chat: fn(loop: Loop, prompt) {
+        case string.starts_with(prompt, "Open Loop stage:") {
+          True -> process.send(prompts, prompt)
+          False -> Nil
+        }
+        Ok(#("https://monoid.example.com/c/" <> loop.id, None))
+      },
+      send_turn: fn(_, prompt) {
+        process.send(prompts, prompt)
+        Ok(Nil)
+      },
+    )
+  let port = free_port()
+  let github =
+    vcs.github_provider("ghp_test", "http://127.0.0.1:" <> int.to_string(port))
+  let #(ctx, tmp) =
+    start_test_ctx_custom(Some("test-global-token"), monoid_client, github)
+  let assert Ok(ws) =
+    workspace.create(ctx.workspaces, "Optimization", "gh:1", "alex")
+  let assert Ok(other) =
+    workspace.create(ctx.workspaces, "Other", "gh:2", "sam")
+  let assert Ok(#(_, token)) =
+    workspace.create_token(
+      ctx.workspaces,
+      ws.id,
+      workspace.McpToken,
+      "Agent",
+      "gh:1",
+    )
+  let assert Ok(#(_, connector_token)) =
+    workspace.create_token(
+      ctx.workspaces,
+      ws.id,
+      workspace.ConnectorToken,
+      "Station",
+      "gh:1",
+    )
+  let assert Ok(#(_, other_token)) =
+    workspace.create_token(
+      ctx.workspaces,
+      other.id,
+      workspace.McpToken,
+      "Agent",
+      "gh:2",
+    )
+  let headers = [
+    #("authorization", "Bearer test-global-token"),
+    ..json_headers()
+  ]
+  let created =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Latency\",\"repo\":\"acme/web\",\"metric_name\":\"p95\",\"metric_unit\":\"ms\",\"baseline_value\":200,\"target_value\":100,\"merge_policy\":\"manual\",\"merge_method\":\"squash\",\"cadence_seconds\":0,\"instructions\":\"  Measure p95 on the reference dataset.  \",\"monoid_station\":\"station-a\"}",
+      [#("x-open-loop-workspace", ws.id), ..headers],
+    )
+  assert created.status == 201
+  let assert Ok(initial) =
+    json.parse(
+      simulate.read_body(created),
+      decode.at(["loop"], model.loop_decoder()),
+    )
+  assert initial.instructions == "Measure p95 on the reference dataset."
+  // Start in cycle two so an otherwise valid positive budget can be below the current cycle.
+  let assert Ok(_) = store.put_loop(ctx.store, Loop(..initial, cycle: 2))
+  let id = initial.id
+  let path = "/api/v1/loops/" <> id
+  let post = fn(suffix, body) {
+    http_req(ctx, ghttp.Post, path <> suffix, body, headers)
+  }
+  let patch = fn(body) { http_req(ctx, ghttp.Patch, path, body, headers) }
+
+  let assert 200 = post("/advance", "").status
+  let assert Ok(observe) = process.receive(prompts, 1000)
+  assert string.contains(observe, "OBSERVE")
+  assert string.contains(observe, "Instructions:\n" <> initial.instructions)
+  let assert 201 =
+    post("/signals", "{\"summary\":\"Baseline verified\",\"metric_value\":180}").status
+  let suggestion =
+    post(
+      "/suggestions",
+      "{\"title\":\"Improve caching\",\"rationale\":\"Repeated lookups\",\"expected_impact\":\"Lower p95\"}",
+    )
+  assert suggestion.status == 201
+  let assert Ok(sid) =
+    json.parse(
+      simulate.read_body(suggestion),
+      decode.at(["suggestion", "id"], decode.string),
+    )
+  let assert 200 = post("/suggestions/" <> sid <> "/select", "").status
+  let assert Ok(plan) = process.receive(prompts, 1000)
+  assert string.contains(plan, "PLAN")
+  assert string.contains(plan, "Instructions:\n" <> initial.instructions)
+  let assert 201 =
+    post(
+      "/solutions",
+      "{\"title\":\"Cache lookups\",\"summary\":\"Add a bounded cache\",\"verification_plan\":\"Measure p95\"}",
+    ).status
+  let build = post("/advance", "")
+  assert build.status == 200
+  let assert Ok(run) =
+    json.parse(
+      simulate.read_body(build),
+      decode.at(["run"], model.build_run_decoder()),
+    )
+  let assert Ok(build_prompt) = process.receive(prompts, 1000)
+  assert string.contains(build_prompt, "BUILD")
+  assert string.contains(
+    build_prompt,
+    "Instructions:\n" <> initial.instructions,
+  )
+
+  let head_sha = "0123456789abcdef0123456789abcdef01234567"
+  let merge_sha = "1111111111111111111111111111111111111111"
+  let merge_requests = process.new_subject()
+  let github_handler = fn(req: request.Request(mist.Connection)) {
+    let #(status, body) = case req.method, request.path_segments(req) {
+      ghttp.Get, ["repos", "acme", "web", "pulls", "11"] -> #(
+        200,
+        "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"mergeable\":true,\"head\":{\"sha\":\""
+          <> head_sha
+          <> "\",\"ref\":\""
+          <> run.branch
+          <> "\",\"repo\":{\"full_name\":\"acme/web\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/web\"}}}",
+      )
+      ghttp.Get, ["repos", "acme", "web", "commits", sha, "check-runs"]
+        if sha == head_sha
+      -> #(
+        200,
+        "{\"total_count\":1,\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}",
+      )
+      ghttp.Get, ["repos", "acme", "web", "commits", sha, "status"]
+        if sha == head_sha
+      -> #(200, "{\"state\":\"success\",\"total_count\":1}")
+      ghttp.Put, ["repos", "acme", "web", "pulls", "11", "merge"] -> {
+        let assert Ok(payload) = mist.read_body(req, 65_536)
+        process.send(merge_requests, payload.body)
+        #(200, "{\"merged\":true,\"sha\":\"" <> merge_sha <> "\"}")
+      }
+      _, _ -> #(404, "{}")
+    }
+    response.new(status)
+    |> response.set_header("content-type", "application/json")
+    |> response.set_body(mist.Bytes(bytes_tree.from_string(body)))
+  }
+  let assert Ok(_) =
+    mist.new(github_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+
+  let report =
+    post(
+      "/runs/" <> run.id <> "/pr",
+      "{\"pr_url\":\"https://github.com/acme/web/pull/11\",\"pr_number\":11,\"head_sha\":\""
+        <> head_sha
+        <> "\",\"test_summary\":\"CI green\"}",
+    )
+  assert report.status == 200
+  let held = post("/advance", "")
+  assert held.status == 200
+  let assert Ok(before) =
+    json.parse(
+      simulate.read_body(held),
+      decode.at(["loop"], model.loop_decoder()),
+    )
+  assert before.stage == AwaitingPrReview
+  let assert Some(model.LoopWait(code: "awaiting_human_review", ..)) =
+    before.wait
+  let history = #(
+    store.list_signals(ctx.store, id),
+    store.list_suggestions(ctx.store, id),
+    store.list_solutions(ctx.store, id),
+    store.list_reflections(ctx.store, id),
+  )
+  let assert Ok([before_run]) = store.list_runs(ctx.store, id)
+
+  let empty = patch("{}")
+  assert empty.status == 400
+  assert string.contains(
+    simulate.read_body(empty),
+    "at least one updatable field is required",
+  )
+  assert patch("").status == 400
+  assert patch("{\"max_cycles\":1}").status == 400
+  assert patch("{\"cadence_seconds\":29}").status == 400
+  assert patch("{\"base_branch\":\"bad branch\"}").status == 400
+  let denied =
+    http_req(ctx, ghttp.Patch, path, "{\"name\":\"Wrong workspace\"}", [
+      #("authorization", "Bearer " <> other_token),
+      ..json_headers()
+    ])
+  assert denied.status == 403
+
+  let change_policy = "{\"merge_policy\":\"auto\"}"
+  let token_patch =
+    http_req(ctx, ghttp.Patch, path, change_policy, [
+      #("authorization", "Bearer " <> token),
+      ..json_headers()
+    ])
+  assert token_patch.status == 403
+  let mcp_change_policy =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_update\",\"arguments\":{\"id\":\""
+    <> id
+    <> "\",\"merge_policy\":\"auto\"}}}"
+  list.each([token, connector_token], fn(scoped) {
+    let res =
+      http_req(ctx, ghttp.Post, "/mcp", mcp_change_policy, [
+        #("authorization", "Bearer " <> scoped),
+        ..json_headers()
+      ])
+    let body = simulate.read_body(res)
+    assert res.status == 200
+    assert json.parse(body, decode.at(["result", "isError"], decode.bool))
+      == Ok(True)
+    assert string.contains(body, "scoped MCP tokens cannot change merge_policy")
+  })
+  assert store.get_loop(ctx.store, id) == Ok(before)
+
+  let updates = process.new_subject()
+  let merges = process.new_subject()
+  events.subscribe(ctx.hub, process.self(), fn(delivery) {
+    let event = delivery.event
+    case event.kind {
+      "loop.updated" -> process.send(updates, event)
+      "loop.pr_merged" -> process.send(merges, event)
+      _ -> Nil
+    }
+  })
+  let updated_instructions = "Use the reference dataset. Verify cache hit rate."
+  let updated =
+    patch(
+      "{\"name\":\"Updated Loop\",\"merge_policy\":\"auto\",\"merge_method\":\"rebase\",\"cadence_seconds\":60,\"max_cycles\":25,\"instructions\":\""
+      <> updated_instructions
+      <> "\"}",
+    )
+  assert updated.status == 200
+  let assert Ok(saved) =
+    json.parse(
+      simulate.read_body(updated),
+      decode.at(["loop"], model.loop_decoder()),
+    )
+  assert saved.id == id
+  assert saved.stage == AwaitingPrReview
+  assert saved.wait == None
+  assert saved.monoid_chat == before.monoid_chat
+  assert saved.created_at_ms == initial.created_at_ms
+  assert saved.updated_at_ms >= before.updated_at_ms
+  assert saved.name == "Updated Loop"
+  assert saved.merge_policy == AutoMerge
+  assert saved.merge_method == model.Rebase
+  assert saved.cadence_ms == 60_000
+  assert saved.max_cycles == 25
+  assert saved.instructions == updated_instructions
+  assert string.contains(
+    monoid.pr_feedback_prompt(
+      saved,
+      11,
+      before_run,
+      "checks_failed",
+      "CI retry",
+    ),
+    "Instructions:\n" <> updated_instructions,
+  )
+  let assert Ok(update_event) = process.receive(updates, 2000)
+  assert update_event.workspace_id == ws.id
+  assert update_event.loop_id == id
+  assert json.parse(json.to_string(update_event.payload), model.loop_decoder())
+    == Ok(saved)
+
+  let assert Ok(merge_body) = process.receive(merge_requests, 2000)
+  let assert Ok(raw) = bit_array_to_string(merge_body)
+  assert json.parse(raw, decode.dict(decode.string, decode.string))
+    == Ok(dict.from_list([#("merge_method", "rebase"), #("sha", head_sha)]))
+  let assert Ok(merge_event) = process.receive(merges, 2000)
+  assert merge_event.workspace_id == ws.id
+  let assert Ok(reflecting) = store.get_loop(ctx.store, id)
+  assert reflecting.stage == Reflecting
+  assert reflecting.monoid_chat == before.monoid_chat
+  assert history
+    == #(
+      store.list_signals(ctx.store, id),
+      store.list_suggestions(ctx.store, id),
+      store.list_solutions(ctx.store, id),
+      store.list_reflections(ctx.store, id),
+    )
+  let assert Ok([merged_run]) = store.list_runs(ctx.store, id)
+  assert merged_run.id == before_run.id
+  assert merged_run.head_sha == before_run.head_sha
+  assert merged_run.test_summary == before_run.test_summary
+  assert merged_run.merge_commit_sha == Some(merge_sha)
+  let assert Ok(reflect) = process.receive(prompts, 1000)
+  assert string.contains(reflect, "REFLECT")
+  assert string.contains(reflect, "Instructions:\n" <> updated_instructions)
+  let assert 200 = post("/rebind", "").status
+  let assert Ok(rebound) = process.receive(prompts, 1000)
+  assert string.contains(rebound, "Instructions:\n" <> updated_instructions)
+
+  let assert 201 =
+    post("/signals", "{\"summary\":\"After merge\",\"metric_value\":160}").status
+  let mcp_body =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_update\",\"arguments\":{\"id\":\""
+    <> id
+    <> "\",\"metrics\":[{\"name\":\"p95\",\"unit\":\"milliseconds\",\"baseline_value\":195,\"target_value\":90},{\"name\":\"error_bps\",\"baseline_value\":5,\"target_value\":10,\"role\":\"guardrail\",\"direction\":\"lower\"}],\"monoid_station\":\"\",\"instructions\":\"   \",\"cadence_seconds\":0}}}"
+  let mcp =
+    http_req(ctx, ghttp.Post, "/mcp", mcp_body, [
+      #("authorization", "Bearer " <> token),
+      ..json_headers()
+    ])
+  assert mcp.status == 200
+  assert json.parse(
+      simulate.read_body(mcp),
+      decode.at(["result", "isError"], decode.bool),
+    )
+    == Ok(False)
+  let assert Ok(revised) = store.get_loop(ctx.store, id)
+  assert revised.instructions == ""
+  assert revised.monoid.station == None
+  assert revised.cadence_ms == 0
+  let assert [p95, errors] = revised.metrics
+  assert p95.current_value == 160
+  assert errors.current_value == 5
+  assert revised.metric_name == "p95"
+  assert revised.metric_unit == "milliseconds"
+  assert revised.baseline_value == 195
+  assert revised.target_value == 90
+  assert revised.current_value == 160
+  assert revised.post_merge_metrics == dict.from_list([#("p95", 160)])
+  assert revised.post_merge_metric == Some(160)
+  assert !string.contains(monoid.observe_prompt(revised), "Instructions:")
+  let _ = remove_dir_erl(tmp)
+}
+
+pub fn loop_update_cadence_and_terminal_state_test() {
+  let observed = process.new_subject()
+  let monoid_client =
+    monoid.MonoidClient(..monoid.local_client(), ensure_chat: fn(loop: Loop, _) {
+      process.send(observed, loop.id)
+      Ok(#("monoid://local/" <> loop.id, None))
+    })
+  let #(ctx, tmp) =
+    start_test_ctx_custom(None, monoid_client, vcs.dry_run_vcs_provider())
+  let assert Ok(_) = workspace.ensure_local(ctx.workspaces)
+  let loop = sample_loop()
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+  let patch = fn(id, body) {
+    http_req(ctx, ghttp.Patch, "/api/v1/loops/" <> id, body, json_headers())
+  }
+
+  // An older tick must be ignored after resetting the cadence to zero.
+  assert patch(loop.id, "{\"cadence_seconds\":1}").status == 200
+  assert patch(loop.id, "{\"cadence_seconds\":0}").status == 200
+  assert process.receive(observed, 1100) == Error(Nil)
+  assert patch(loop.id, "{\"cadence_seconds\":1}").status == 200
+  assert process.receive(observed, 2000) == Ok(loop.id)
+  assert patch(loop.id, "{\"cadence_seconds\":0}").status == 200
+
+  let pr = Loop(..loop, id: "loop_pr", stage: AwaitingPrReview)
+  let assert Ok(_) = store.put_loop(ctx.store, pr)
+  let manual = patch(pr.id, "{\"merge_policy\":\"manual\"}")
+  assert manual.status == 200
+  assert json.parse(
+      simulate.read_body(manual),
+      decode.at(["loop", "wait", "code"], decode.string),
+    )
+    == Ok("awaiting_human_review")
+  assert patch(pr.id, "{\"merge_policy\":\"\"}").status == 400
+  assert patch(pr.id, "{\"merge_method\":\"\"}").status == 400
+
+  let active_states = [
+    Loop(..loop, id: "loop_build", stage: Building),
+    pr,
+    Loop(
+      ..loop,
+      id: "loop_paused_build",
+      stage: Paused,
+      paused_from: Some(Building),
+    ),
+    Loop(
+      ..loop,
+      id: "loop_paused_pr",
+      stage: Paused,
+      paused_from: Some(AwaitingPrReview),
+      merge_policy: ManualReview,
+      wait: Some(model.LoopWait("awaiting_human_review", 1, "")),
+    ),
+    Loop(
+      ..loop,
+      id: "loop_reflect",
+      stage: Reflecting,
+      active_pr_url: Some("https://github.com/acme/storefront/pull/11"),
+    ),
+  ]
+  list.each(active_states, fn(active) {
+    case active.id == pr.id {
+      True -> Nil
+      False -> {
+        let assert Ok(_) = store.put_loop(ctx.store, active)
+        Nil
+      }
+    }
+    let conflict = patch(active.id, "{\"base_branch\":\"trunk\"}")
+    assert conflict.status == 409
+    assert string.contains(
+      simulate.read_body(conflict),
+      "cannot change base_branch while a build or pull request is active",
+    )
+  })
+  assert patch(loop.id, "{\"base_branch\":\"trunk\"}").status == 200
+  assert patch(pr.id, "{\"base_branch\":\"main\"}").status == 200
+  let resumed_policy = patch("loop_paused_pr", "{\"merge_policy\":\"auto\"}")
+  assert resumed_policy.status == 200
+  let assert Ok(paused) =
+    json.parse(
+      simulate.read_body(resumed_policy),
+      decode.at(["loop"], model.loop_decoder()),
+    )
+  assert paused.stage == Paused
+  assert paused.paused_from == Some(AwaitingPrReview)
+  assert paused.wait == None
+
+  list.each(
+    ["monoid_station", "monoid_runtime", "monoid_model", "monoid_preset"],
+    fn(field) {
+      let body = fn(size) {
+        json.object([#(field, json.string(string.repeat("x", size)))])
+        |> json.to_string
+      }
+      assert patch(loop.id, body(256)).status == 200
+      assert patch(loop.id, body(257)).status == 400
+    },
+  )
+  list.each([Converged, model.Exhausted], fn(stage) {
+    let id = "loop_" <> model.stage_to_string(stage)
+    let assert Ok(finished) =
+      store.put_loop(ctx.store, Loop(..loop, id:, stage:, cycle: 3))
+    assert patch(id, "{\"cadence_seconds\":60,\"max_cycles\":12}").status == 409
+    assert store.get_loop(ctx.store, id) == Ok(finished)
+  })
+  let _ = remove_dir_erl(tmp)
+}
+
 pub fn openapi_and_mcp_project_string_constraints_test() {
   let decode_methods = decode.list(decode.string)
   let methods = ["squash", "rebase", "merge"]
@@ -1574,6 +2023,7 @@ pub fn openapi_and_mcp_project_string_constraints_test() {
   let assert Ok(tools) = json.parse(tools_json, decode.list(tool))
   let tools = dict.from_list(tools)
   let assert Ok(create) = dict.get(tools, "loop_create")
+  let assert Ok(update) = dict.get(tools, "loop_update")
   let assert Ok(signal) = dict.get(tools, "signal_ingest")
   assert decode.run(
       create,
@@ -1586,7 +2036,34 @@ pub fn openapi_and_mcp_project_string_constraints_test() {
     )
     == Ok(65_536)
 
+  list.each([create, update], fn(schema) {
+    assert decode.run(
+        schema,
+        decode.at(["properties", "merge_policy", "enum"], decode_methods),
+      )
+      == Ok(["auto", "manual"])
+    assert decode.run(
+        schema,
+        decode.at(["properties", "instructions", "maxLength"], decode.int),
+      )
+      == Ok(65_536)
+  })
+  assert decode.run(update, decode.at(["required"], decode_methods))
+    == Ok(["id"])
+  let assert Some(#(route, path_args)) =
+    ops.match_route(ghttp.Patch, ["api", "v1", "loops", "loop_example"])
+  assert route.id == "loop.update"
+  assert dict.get(path_args, "id") == Ok("loop_example")
   let openapi = json.to_string(ops.openapi_json("test"))
+  assert json.parse(
+      openapi,
+      decode.at(
+        ["paths", "/api/v1/loops/{id}", "patch", "operationId"],
+        decode.string,
+      ),
+    )
+    == Ok("loop.update")
+
   assert json.parse(
       openapi,
       decode.at(
@@ -2465,6 +2942,17 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       #("cookie", bob_cookie),
     ])
   assert bob_get_la.status == 404
+  let bob_patch_la =
+    http_req(
+      ctx,
+      ghttp.Patch,
+      "/api/v1/loops/" <> la_id,
+      "{\"name\":\"Wrong workspace\"}",
+      [#("cookie", bob_cookie), ..json_headers()],
+    )
+  assert bob_patch_la.status == 404
+  assert string.contains(simulate.read_body(bob_patch_la), "resource not found")
+
   let bob_list_wsa =
     http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
       #("cookie", bob_cookie),
@@ -2841,7 +3329,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(g_tools) == 40
+  assert list.length(g_tools) == 41
   assert list.contains(g_tools, "workspace_create")
   assert list.contains(g_tools, "workspace_invite_preview")
   assert list.contains(g_tools, "loop_rebind_chat")
@@ -2861,7 +3349,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(m_tools) == 27
+  assert list.length(m_tools) == 28
   assert !list.contains(m_tools, "loop_recommend_metrics")
   assert list.contains(m_tools, "loop_recommendation_get")
   assert list.contains(m_tools, "loop_recommendation_submit")
@@ -2870,6 +3358,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
   assert list.contains(m_tools, "workspace_list")
   assert list.contains(m_tools, "workspace_get")
   assert list.contains(m_tools, "loop_list")
+  assert list.contains(m_tools, "loop_update")
 
   // Connector token (ol_conn_*) works on POST /mcp as ScopedMcp(ws_a), blocked on REST /api/v1/loops (401)
   let c_list_resp =
@@ -3828,6 +4317,7 @@ pub fn storage_migration_quarantine_readyz_and_persistent_wait_test() {
   let assert Ok(migrated) = store.get_loop(st, "loop_legacy_v1")
   assert migrated.workspace_id == "ws_local"
   assert migrated.merge_method == model.Squash
+  assert migrated.instructions == ""
   assert migrated.schema_version == model.current_schema_version
   // P1-3: Active legacy loops falling back to ws_local are paused so they don't spawn ghost workers
   assert migrated.stage == Paused

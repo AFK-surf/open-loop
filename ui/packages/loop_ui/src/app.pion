@@ -65,6 +65,7 @@ pub enum ApiCmd {
   FetchLoops
   FetchDetail(String)
   CreateLoop(CreateLoopInput)
+  UpdateLoop(String, String)
   AdvanceLoop(String)
   RebindChat(String)
   PauseLoop(String)
@@ -238,11 +239,8 @@ fn url_encode_segment(s : String) -> String {
   out.join("")
 }
 
-pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
-  self.sse_emit.v = Some(emit)
-  let id = self.next_id.v
-  self.next_id.v = id + 1
-  let (method, path, body, kind) = match cmd {
+fn api_request_parts(cmd : ApiCmd) -> (String, String, String, PendingKind) {
+  match cmd {
     ApiCmd::FetchAuthStatus => ("GET", "/api/v1/auth/status", "", PendingKind::ExpectAuthStatus)
     ApiCmd::FetchMonoidStatus => ("GET", "/api/v1/monoid", "", PendingKind::ExpectMonoidStatus)
     ApiCmd::SignInToken(tok) => ("POST", "/api/v1/auth/session", "{\"token\":\{json_quote(tok)}}", PendingKind::ExpectSignIn)
@@ -284,6 +282,8 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
       let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"base_branch\":\{json_quote(inp.base_branch)},\"template\":\{json_quote(inp.template)},\"metrics\":\{m_json},\"cadence_seconds\":\{inp.cadence_seconds},\"merge_policy\":\{json_quote(inp.merge_policy)},\"merge_method\":\{json_quote(inp.merge_method)}}"
       ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", true))
     }
+    ApiCmd::UpdateLoop(loop_id, body) =>
+    ("PATCH", "/api/v1/loops/\{url_encode_segment(loop_id)}", body, PendingKind::ExpectMutation("Loop updated", false))
     ApiCmd::AdvanceLoop(loop_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/advance", "{}", PendingKind::ExpectAdvance)
     ApiCmd::RebindChat(loop_id) =>
@@ -299,6 +299,13 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::MergePr(loop_id, run_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/runs/\{url_encode_segment(run_id)}/merged", "{}", PendingKind::ExpectMutation("Pull request merged", false))
   }
+}
+
+pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+  self.sse_emit.v = Some(emit)
+  let id = self.next_id.v
+  self.next_id.v = id + 1
+  let (method, path, body, kind) = api_request_parts(cmd)
   self.pending.set(id, PendingReq::{ kind: kind, emit: emit })
   let payload = if body == "" {
     "{\"id\":\{id},\"method\":\{json_quote(method)},\"path\":\{json_quote(path)}}"
@@ -1646,6 +1653,21 @@ pub fn App::submit_create(self : App) -> Unit {
   self.send_mutation(ApiCmd::CreateLoop(inp))
 }
 
+pub fn App::set_selected_merge_policy(self : App, policy : String) -> Unit {
+  self.patch_selected_merge_setting("merge_policy", policy)
+}
+
+pub fn App::set_selected_merge_method(self : App, method : String) -> Unit {
+  self.patch_selected_merge_setting("merge_method", method)
+}
+
+fn App::patch_selected_merge_setting(self : App, field : String, value : String) -> Unit {
+  let id = self.selected_id.untracked()
+  if id != "" && self.in_flight.untracked() == 0 {
+    self.send_mutation(ApiCmd::UpdateLoop(id, "{\{json_quote(field)}:\{json_quote(value)}}"))
+  }
+}
+
 pub fn App::advance_selected(self : App) -> Unit {
   let id = self.selected_id.untracked()
   if id != "" {
@@ -2099,6 +2121,7 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
   } else {
     None
   }
+  let loops = signals::ref_new(seed)
   let worker = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
     match cmd {
       ApiCmd::FetchAuthStatus =>
@@ -2206,13 +2229,40 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
       ApiCmd::DisconnectGitHub(_, _) => emit(ApiEvent::WorkspaceMutationOk("GitHub disconnected"))
       ApiCmd::SignInToken(_) => emit(ApiEvent::SignedIn("token"))
       ApiCmd::SignOut => emit(ApiEvent::SignedOut)
-      ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(seed))
-      ApiCmd::FetchDetail(id) => emit(ApiEvent::DetailLoaded(loop_core::showcase_detail(id)))
+      ApiCmd::FetchLoops => emit(ApiEvent::LoopsLoaded(loops.v))
+      ApiCmd::FetchDetail(id) => {
+        let detail = loop_core::showcase_detail(id)
+        let mut item = detail.loop_item
+        for candidate in loops.v {
+          if candidate.id == id {
+            item = candidate
+          }
+        }
+        emit(ApiEvent::DetailLoaded(loop_core::LoopDetail::{ ..detail, loop_item: item }))
+      }
       ApiCmd::FetchWorkspaceRepos(ws_id) => emit(ApiEvent::WorkspaceReposLoaded(ws_id, []))
       ApiCmd::RecommendMetrics(epoch, _, _, _, _) =>
       emit(ApiEvent::RecommendationFailed(epoch, true, 503, "Connect a workspace Station to analyze this repository."))
       ApiCmd::FetchRecommendation(_, _) => ()
       ApiCmd::CreateLoop(_) => emit(ApiEvent::CommandSucceeded("Loop created", true))
+      ApiCmd::UpdateLoop(id, body) =>
+      match json::parse(body) {
+        Ok(patch) => {
+          let next : Array[loop_core::LoopItem] = []
+          for item in loops.v {
+            if item.id == id {
+              let policy = match patch.get_str("merge_policy") { Some(p) => p None => item.merge_policy }
+              let method = match patch.get_str("merge_method") { Some(m) => m None => item.merge_method }
+              next.push(loop_core::LoopItem::{ ..item, merge_policy: policy, merge_method: method })
+            } else {
+              next.push(item)
+            }
+          }
+          loops.v = next
+          emit(ApiEvent::CommandSucceeded("Loop updated", false))
+        }
+        Err(_) => emit(ApiEvent::RequestFailed("Invalid loop update", true))
+      }
       ApiCmd::AdvanceLoop(_) => emit(ApiEvent::CommandSucceeded("Checked loop status", false))
       ApiCmd::RebindChat(_) => emit(ApiEvent::CommandSucceeded("Rebound workspace session", false))
       ApiCmd::PauseLoop(_) => emit(ApiEvent::CommandSucceeded("Loop paused", false))

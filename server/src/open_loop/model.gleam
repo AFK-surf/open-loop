@@ -105,6 +105,7 @@ pub type Loop {
     id: String,
     workspace_id: String,
     name: String,
+    instructions: String,
     repo: String,
     base_branch: String,
     template: LoopTemplate,
@@ -1217,6 +1218,7 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("id", json.string(l.id)),
     #("workspace_id", json.string(l.workspace_id)),
     #("name", json.string(l.name)),
+    #("instructions", json.string(l.instructions)),
     #("repo", json.string(l.repo)),
     #("base_branch", json.string(l.base_branch)),
     #("template", json.string(template_to_string(l.template))),
@@ -1279,6 +1281,7 @@ fn loop_decoder_with_default_workspace(
       }
     }
   use name <- decode.field("name", decode.string)
+  use instructions <- decode.optional_field("instructions", "", decode.string)
   use repo <- decode.field("repo", decode.string)
   use base_branch <- decode.optional_field("base_branch", "main", decode.string)
   use template_raw <- decode.field("template", decode.string)
@@ -1415,6 +1418,7 @@ fn loop_decoder_with_default_workspace(
         id:,
         workspace_id:,
         name:,
+        instructions:,
         repo:,
         base_branch:,
         template:,
@@ -1459,6 +1463,7 @@ fn placeholder_loop() -> Loop {
     id: "",
     workspace_id: "",
     name: "",
+    instructions: "",
     repo: "",
     base_branch: "main",
     template: Custom,

@@ -801,6 +801,34 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
   />
 }
 
+fn build_merge_properties(parent : view::View, app : App, item : loop_core::LoopItem, mobile~ : Bool = false) -> Unit {
+  let method_index = match item.merge_method {
+    "rebase" => 1
+    "merge" => 2
+    _ => 0
+  }
+  let method_labels = ["Squash", "Rebase", "Merge"]
+  if item.stage == loop_core::LoopStage::Converged || item.stage == loop_core::LoopStage::Exhausted {
+    DsPropRow(parent, app, "Merge policy", loop_core::merge_policy_label(item.merge_policy), mobile=mobile)
+    if mobile { HLine(parent, app) }
+    DsPropRow(parent, app, "Merge method", method_labels[method_index], mobile=mobile)
+  } else {
+    DsPropOptions(
+      parent, app, "Merge policy", ["Auto-merge", "Manual"],
+      if item.merge_policy == "manual" { 1 } else { 0 },
+      fn(idx : Int) { app.set_selected_merge_policy(if idx == 1 { "manual" } else { "auto" }) },
+      mobile=mobile,
+    )
+    if mobile { HLine(parent, app) }
+    let methods = ["squash", "rebase", "merge"]
+    DsPropOptions(
+      parent, app, "Merge method", method_labels, method_index,
+      fn(idx : Int) { app.set_selected_merge_method(methods[idx]) },
+      mobile=mobile,
+    )
+  }
+}
+
 fn build_inspector_rail(
   parent : view::View,
   app : App,
@@ -811,7 +839,6 @@ fn build_inspector_rail(
   let step = loop_core::pipeline_step(item.stage)
   let converged = item.stage == loop_core::LoopStage::Converged
   let chat_lbl = loop_core::monoid_chat_label(item.monoid_chat)
-  let policy_lbl = loop_core::merge_policy_label(item.merge_policy)
   let pad = if inline { s0 } else { s20 }
   <ui::Col
     in={parent}
@@ -860,8 +887,7 @@ fn build_inspector_rail(
             None => DsPropRow(pr, app, "Monoid chat", chat_lbl)
           }
           DsPropRow(pr, app, "Cycle", "\{item.cycle} / \{item.max_cycles}")
-          DsPropRow(pr, app, "Merge policy", policy_lbl)
-          DsPropRow(pr, app, "Merge method", loop_core::merge_method_label(item.merge_method))
+          build_merge_properties(pr, app, item)
         }}
       />
     }}
@@ -1098,7 +1124,6 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
 fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
   let item = detail.loop_item
   let chat_lbl = loop_core::monoid_chat_label(item.monoid_chat)
-  let policy_lbl = loop_core::merge_policy_label(item.merge_policy)
 
   <ui::Col
     in={parent}
@@ -1274,9 +1299,7 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
             HLine(card, app)
             DsPropRow(card, app, "Cycle", "\{item.cycle} / \{item.max_cycles}", mobile=true)
             HLine(card, app)
-            DsPropRow(card, app, "Merge policy", policy_lbl, mobile=true)
-            HLine(card, app)
-            DsPropRow(card, app, "Merge method", loop_core::merge_method_label(item.merge_method), mobile=true)
+            build_merge_properties(card, app, item, mobile=true)
           })
         }}
       />

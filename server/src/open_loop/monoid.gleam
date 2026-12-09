@@ -304,6 +304,7 @@ pub fn observe_prompt(loop: Loop) -> String {
   <> ")\nMetrics:\n"
   <> dims_block
   <> "\n\n1. Measure every metric dimension above directly and report via Open Loop MCP tool `signal_ingest` (pass `metrics: { \"<name>\": <int>, ... }`).\n2. Analyze root causes (plus any prior Loop Memory via `reflection_list`) and submit a concrete proposal via `suggestion_create`."
+  <> instructions_block(loop)
 }
 
 /// Prompt instructing the loop's Monoid Chat Agent to design a solution plan for a suggestion.
@@ -321,6 +322,7 @@ pub fn plan_prompt(loop: Loop, suggestion: Suggestion) -> String {
   <> "\nExpected impact: "
   <> suggestion.expected_impact
   <> "\n\nDesign the concrete engineering plan (scope, tradeoffs, verification plan) and submit it via Open Loop MCP tool `solution_create`."
+  <> instructions_block(loop)
 }
 
 /// Prompt instructing the loop's Monoid Chat Agent to implement the approved solution and open a PR.
@@ -354,6 +356,7 @@ pub fn build_prompt(loop: Loop, sol: Solution, run: BuildRun) -> String {
   <> "`, run verification tests, open a PR against `"
   <> loop.base_branch
   <> "`, and report `pr_url`, `pr_number`, and verified `head_sha` via Open Loop MCP tool `run_report_pr`."
+  <> instructions_block(loop)
 }
 
 /// Prompt instructing the loop's Monoid Chat Agent to fix a failing check, merge conflict,
@@ -405,6 +408,7 @@ pub fn pr_feedback_prompt(
   <> detail
   <> "\n\n"
   <> action_hint
+  <> instructions_block(loop)
 }
 
 /// Prompt instructing the loop's Monoid Chat Agent to measure post-merge impact and submit a reflection.
@@ -434,6 +438,14 @@ pub fn reflect_prompt(
   <> format_metrics_block(loop)
   <> observed
   <> "\nEvaluate the post-merge delta across all goals and guardrails, then record your learning, next_action, and `metrics_after` via Open Loop MCP tool `reflection_create`."
+  <> instructions_block(loop)
+}
+
+fn instructions_block(loop: Loop) -> String {
+  case loop.instructions {
+    "" -> ""
+    instructions -> "\n\nInstructions:\n" <> instructions
+  }
 }
 
 fn format_metrics_block(loop: Loop) -> String {
