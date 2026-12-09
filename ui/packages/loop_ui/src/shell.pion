@@ -748,7 +748,7 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
     build_wait_status_card(parent, app, item, false)
   }
 
-  for run in detail.runs {
+  for run in loop_core::sorted_runs(detail.runs) {
     if run.status == "pr_opened" || run.status == "dry_run_ready" {
       build_pr_action_card(parent, app, detail, run, false)
     }
@@ -1193,7 +1193,7 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
       })
 
       // 3. Active PR Card ABOVE THE FOLD (Auto-merge status + one-click Merge Now)
-      for run in detail.runs {
+      for run in loop_core::sorted_runs(detail.runs) {
         if run.status == "pr_opened" || run.status == "dry_run_ready" {
           build_pr_action_card(col, app, detail, run, true)
         }
@@ -1464,6 +1464,7 @@ fn build_pr_action_card(
           <Words in={top} text=>{pr_title} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
           if !mobile {
             DsCodeChip(top, app, run.branch, size=sub_sz)
+            DsTimestamp(top, app, loop_core::run_timestamp_ms(run), size=sub_sz)
           }
           <ui::Spacer in={top} />
           match run.pr_url {
@@ -1490,6 +1491,17 @@ fn build_pr_action_card(
             }
           }}
         />
+        if loop_core::run_timestamp_ms(run) > 0L {
+          <ui::Row
+            in={upper}
+            gap={s8}
+            align={.Middle}
+            rigid
+            children={fn(tr : view::View) -> Unit {
+              DsTimestamp(tr, app, loop_core::run_timestamp_ms(run), size=sub_sz)
+            }}
+          />
+        }
       }
       if run.test_summary != "" {
         <Words in={upper} text=>{run.test_summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
@@ -1586,11 +1598,12 @@ fn render_run_body(
   sub_sz : Double,
   mobile : Bool,
 ) -> Unit {
-  let status_txt = if run.status == "pr_opened" { "Awaiting review" } else if run.status == "merged" { "Merged" } else if run.status == "failed" { "Failed" } else { run.status }
+  let status_txt = if run.status == "pr_opened" { "Awaiting review" } else { loop_core::run_status_label(run.status) }
   let status_ink = fn() -> Int64 {
     let p = pal(app)
     if run.status == "merged" { p.success } else if run.status == "failed" { p.error } else { p.text_secondary }
   }
+  let ts_ms = loop_core::run_timestamp_ms(run)
   <ui::Row
     in={rc}
     gap={s8}
@@ -1600,11 +1613,26 @@ fn render_run_body(
       <Words in={hdr} text=>{"Cycle \{run.cycle} build"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} tabular />
       if !mobile {
         DsCodeChip(hdr, app, run.branch, size=sub_sz)
+        DsTimestamp(hdr, app, ts_ms, size=sub_sz)
       }
       <ui::Spacer in={hdr} />
       <Words in={hdr} text=>{status_txt} size={sub_sz} weight={500} ink={status_ink} />
     }}
   />
+  if mobile && (run.branch != "" || ts_ms > 0L) {
+    <ui::Row
+      in={rc}
+      gap={s8}
+      align={.Middle}
+      rigid
+      children={fn(meta : view::View) -> Unit {
+        if run.branch != "" {
+          DsCodeChip(meta, app, run.branch, size=sub_sz)
+        }
+        DsTimestamp(meta, app, ts_ms, size=sub_sz)
+      }}
+    />
+  }
   if run.test_summary != "" {
     <Words in={rc} text=>{run.test_summary} size={body_sz} ink=>{pal(app).text_primary} wrap />
   }
@@ -1633,24 +1661,46 @@ fn render_solution_body(
   sol : loop_core::SolutionItem,
   body_sz : Double,
   sub_sz : Double,
+  mobile : Bool,
 ) -> Unit {
   let sol_id = sol.id
-  <ui::Row in={rc} gap={s8} align={.Middle} rigid>
-    <Words text=>{"Solution"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} />
-    <ui::Spacer />
-    if sol.status == "approved" {
-      <Words text=>{"Approved"} size={sub_sz} weight={500} ink=>{pal(app).success} />
-    } else {
-      <DsButton
-        app={app}
-        label=>{"Approve & Build"}
-        size={.Xs}
-        tone={.Primary}
-        disabled=>{app.is_busy()}
-        on_press=>{app.approve_solution(sol_id)}
-      />
-    }
-  </ui::Row>
+  <ui::Row
+    in={rc}
+    gap={s8}
+    align={.Middle}
+    rigid
+    children={fn(hdr : view::View) -> Unit {
+      <Words in={hdr} text=>{"Cycle \{sol.cycle} solution"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} tabular />
+      if !mobile {
+        DsTimestamp(hdr, app, sol.created_at_ms, size=sub_sz)
+      }
+      <ui::Spacer in={hdr} />
+      if sol.status == "approved" {
+        <Words in={hdr} text=>{"Approved"} size={sub_sz} weight={500} ink=>{pal(app).success} />
+      } else {
+        <DsButton
+          in={hdr}
+          app={app}
+          label=>{"Approve & Build"}
+          size={.Xs}
+          tone={.Primary}
+          disabled=>{app.is_busy()}
+          on_press=>{app.approve_solution(sol_id)}
+        />
+      }
+    }}
+  />
+  if mobile && sol.created_at_ms > 0L {
+    <ui::Row
+      in={rc}
+      gap={s8}
+      align={.Middle}
+      rigid
+      children={fn(meta : view::View) -> Unit {
+        DsTimestamp(meta, app, sol.created_at_ms, size=sub_sz)
+      }}
+    />
+  }
   <Words in={rc} text=>{sol.title} size={body_sz} weight={500} ink=>{pal(app).text_primary} wrap />
   <Words in={rc} text=>{sol.summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
   <Words in={rc} text=>{"Verification: \{sol.verification_plan}"} size={sub_sz} ink=>{pal(app).text_quaternary} wrap />
@@ -1662,25 +1712,48 @@ fn render_suggestion_body(
   s : loop_core::SuggestionItem,
   body_sz : Double,
   sub_sz : Double,
+  mobile : Bool,
 ) -> Unit {
   let sid = s.id
-  <ui::Row in={rc} gap={s8} align={.Middle} rigid>
-    <Words text=>{"Suggestion"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} />
-    <Words text=>{"\{s.confidence_pct}% confidence"} size={sub_sz} ink=>{pal(app).text_quaternary} tabular />
-    <ui::Spacer />
-    if s.status == "selected" {
-      <Words text=>{"Selected"} size={sub_sz} weight={500} ink=>{pal(app).success} />
-    } else {
-      <DsButton
-        app={app}
-        label=>{"Select"}
-        size={.Xs}
-        tone={.Secondary}
-        disabled=>{app.is_busy()}
-        on_press=>{app.select_suggestion(sid)}
-      />
-    }
-  </ui::Row>
+  <ui::Row
+    in={rc}
+    gap={s8}
+    align={.Middle}
+    rigid
+    children={fn(hdr : view::View) -> Unit {
+      <Words in={hdr} text=>{"Cycle \{s.cycle} suggestion"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} tabular />
+      if !mobile {
+        <Words in={hdr} text=>{"\{s.confidence_pct}% confidence"} size={sub_sz} ink=>{pal(app).text_quaternary} tabular />
+        DsTimestamp(hdr, app, s.created_at_ms, size=sub_sz)
+      }
+      <ui::Spacer in={hdr} />
+      if s.status == "selected" {
+        <Words in={hdr} text=>{"Selected"} size={sub_sz} weight={500} ink=>{pal(app).success} />
+      } else {
+        <DsButton
+          in={hdr}
+          app={app}
+          label=>{"Select"}
+          size={.Xs}
+          tone={.Secondary}
+          disabled=>{app.is_busy()}
+          on_press=>{app.select_suggestion(sid)}
+        />
+      }
+    }}
+  />
+  if mobile {
+    <ui::Row
+      in={rc}
+      gap={s8}
+      align={.Middle}
+      rigid
+      children={fn(meta : view::View) -> Unit {
+        <Words in={meta} text=>{"\{s.confidence_pct}% confidence"} size={sub_sz} ink=>{pal(app).text_quaternary} tabular />
+        DsTimestamp(meta, app, s.created_at_ms, size=sub_sz)
+      }}
+    />
+  }
   <Words in={rc} text=>{s.title} size={body_sz} weight={500} ink=>{pal(app).text_primary} wrap />
   <Words in={rc} text=>{s.rationale} size={body_sz} ink=>{pal(app).text_secondary} wrap />
 }
@@ -1691,6 +1764,7 @@ fn render_reflection_body(
   rf : loop_core::ReflectionItem,
   body_sz : Double,
   sub_sz : Double,
+  mobile : Bool,
 ) -> Unit {
   let verdict_lbl = match rf.verdict {
     loop_core::MetricVerdict::Improved => "Improved"
@@ -1705,53 +1779,121 @@ fn render_reflection_body(
       loop_core::MetricVerdict::Neutral => p.text_tertiary
     }
   }
-  <ui::Row in={rc} gap={s8} align={.Middle} rigid>
-    <Words text=>{"Cycle \{rf.cycle} reflection"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} tabular />
-    <ui::Spacer />
-    <Words text=>{verdict_lbl} size={sub_sz} weight={500} ink={verdict_ink} />
-  </ui::Row>
+  <ui::Row
+    in={rc}
+    gap={s8}
+    align={.Middle}
+    rigid
+    children={fn(hdr : view::View) -> Unit {
+      <Words in={hdr} text=>{"Cycle \{rf.cycle} reflection"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} tabular />
+      if !mobile {
+        DsTimestamp(hdr, app, rf.created_at_ms, size=sub_sz)
+      }
+      <ui::Spacer in={hdr} />
+      <Words in={hdr} text=>{verdict_lbl} size={sub_sz} weight={500} ink={verdict_ink} />
+    }}
+  />
+  if mobile && rf.created_at_ms > 0L {
+    <ui::Row
+      in={rc}
+      gap={s8}
+      align={.Middle}
+      rigid
+      children={fn(meta : view::View) -> Unit {
+        DsTimestamp(meta, app, rf.created_at_ms, size=sub_sz)
+      }}
+    />
+  }
   <Words in={rc} text=>{"\{rf.metric_before} → \{rf.metric_after}"} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
   <Words in={rc} text=>{rf.learning} size={body_sz} ink=>{pal(app).text_secondary} wrap />
   <Words in={rc} text=>{"Next: \{rf.next_action}"} size={sub_sz} ink=>{pal(app).text_quaternary} wrap />
 }
 
-fn render_signals_compact(
+fn render_signal_body(
   rc : view::View,
   app : App,
-  detail : loop_core::LoopDetail,
+  sig : loop_core::SignalItem,
+  metric_unit : String,
   body_sz : Double,
   sub_sz : Double,
-  limit : Int,
+  mobile : Bool,
 ) -> Unit {
-  <Words in={rc} text=>{"Recent signals"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} />
-  let mut idx = 0
-  for sig in detail.signals {
-    if idx >= limit { break }
-    let val_txt = match sig.metric_value {
-      Some(v) => "\{v}"
-      None => "—"
-    }
-    <ui::Row in={rc} pad_y={s2} gap={s12} align={.Middle} rigid>
-      <Words text=>{sig.summary} size={body_sz} ink=>{pal(app).text_secondary} shrinks />
-      <ui::Spacer />
-      <Words text=>{sig.source} size={sub_sz} ink=>{pal(app).text_quaternary} />
-      <Words text=>{val_txt} size={sub_sz} weight={500} ink=>{pal(app).text_primary} tabular />
-    </ui::Row>
-    idx = idx + 1
+  let val_txt = match sig.metric_value {
+    Some(v) => loop_core::format_metric(v, metric_unit)
+    None => ""
+  }
+  <ui::Row
+    in={rc}
+    gap={s8}
+    align={.Middle}
+    rigid
+    children={fn(hdr : view::View) -> Unit {
+      <Words in={hdr} text=>{"Signal"} size={sub_sz} weight={500} ink=>{pal(app).text_quaternary} />
+      if sig.source != "" {
+        <Words in={hdr} text=>{sig.source} size={sub_sz} ink=>{pal(app).text_quaternary} />
+      }
+      if !mobile {
+        DsTimestamp(hdr, app, sig.created_at_ms, size=sub_sz)
+      }
+      <ui::Spacer in={hdr} />
+      if val_txt != "" {
+        <Words in={hdr} text=>{val_txt} size={sub_sz} weight={500} ink=>{pal(app).text_primary} tabular />
+      }
+    }}
+  />
+  if mobile && sig.created_at_ms > 0L {
+    <ui::Row
+      in={rc}
+      gap={s8}
+      align={.Middle}
+      rigid
+      children={fn(meta : view::View) -> Unit {
+        DsTimestamp(meta, app, sig.created_at_ms, size=sub_sz)
+      }}
+    />
+  }
+  <Words in={rc} text=>{sig.summary} size={body_sz} ink=>{pal(app).text_secondary} wrap />
+}
+
+fn render_activity_entry(
+  col : view::View,
+  app : App,
+  entry : loop_core::ActivityItem,
+  metric_unit : String,
+  body_sz : Double,
+  sub_sz : Double,
+  is_last : Bool,
+  mobile : Bool,
+) -> Unit {
+  match entry {
+    loop_core::ActivityItem::Run(run) =>
+    DsTimelineEntry(col, app, icon=lg::IconKind::Sliders, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
+      render_run_body(rc, app, run, body_sz, sub_sz, mobile)
+    })
+    loop_core::ActivityItem::Solution(sol) =>
+    DsTimelineEntry(col, app, icon=lg::IconKind::Layers, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
+      render_solution_body(rc, app, sol, body_sz, sub_sz, mobile)
+    })
+    loop_core::ActivityItem::Suggestion(s) =>
+    DsTimelineEntry(col, app, icon=lg::IconKind::Sparkles, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
+      render_suggestion_body(rc, app, s, body_sz, sub_sz, mobile)
+    })
+    loop_core::ActivityItem::Reflection(rf) =>
+    DsTimelineEntry(col, app, icon=lg::IconKind::Eye, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
+      render_reflection_body(rc, app, rf, body_sz, sub_sz, mobile)
+    })
+    loop_core::ActivityItem::Signal(sig) =>
+    DsTimelineEntry(col, app, icon=lg::IconKind::Bell, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
+      render_signal_body(rc, app, sig, metric_unit, body_sz, sub_sz, mobile)
+    })
   }
 }
 
 fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
-  let other_runs : Array[loop_core::BuildRunItem] = []
-  for r in detail.runs {
-    if r.status != "pr_opened" && r.status != "dry_run_ready" {
-      other_runs.push(r)
-    }
-  }
-  let has_sigs = detail.signals.length() > 0
-  let total = other_runs.length() + detail.solutions.length() + detail.suggestions.length() + detail.reflections.length() + (if has_sigs { 1 } else { 0 })
+  let items = loop_core::unified_activity(detail, include_active_pr_runs=false)
+  let total = items.length()
   if total == 0 {
     <Words
       in={parent}
@@ -1762,42 +1904,14 @@ fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::Lo
     />
     return
   }
+  let unit_str = detail.loop_item.metric_unit
   <ui::Col
     in={parent}
     children={fn(col : view::View) -> Unit {
       let mut pos = 0
-      for run in other_runs {
+      for entry in items {
         pos = pos + 1
-        let is_last = pos == total
-        DsTimelineEntry(col, app, icon=lg::IconKind::Sliders, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_run_body(rc, app, run, body_sz, sub_sz, mobile)
-        })
-      }
-      for sol in detail.solutions {
-        pos = pos + 1
-        let is_last = pos == total
-        DsTimelineEntry(col, app, icon=lg::IconKind::Layers, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_solution_body(rc, app, sol, body_sz, sub_sz)
-        })
-      }
-      for s in detail.suggestions {
-        pos = pos + 1
-        let is_last = pos == total
-        DsTimelineEntry(col, app, icon=lg::IconKind::Sparkles, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_suggestion_body(rc, app, s, body_sz, sub_sz)
-        })
-      }
-      for rf in detail.reflections {
-        pos = pos + 1
-        let is_last = pos == total
-        DsTimelineEntry(col, app, icon=lg::IconKind::Eye, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_reflection_body(rc, app, rf, body_sz, sub_sz)
-        })
-      }
-      if has_sigs {
-        DsTimelineEntry(col, app, icon=lg::IconKind::Bell, is_last=true, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_signals_compact(rc, app, detail, body_sz, sub_sz, 4)
-        })
+        render_activity_entry(col, app, entry, unit_str, body_sz, sub_sz, pos == total, mobile)
       }
     }}
   />
@@ -1806,7 +1920,8 @@ fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::Lo
 fn build_runs_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
-  let total = detail.runs.length()
+  let runs = loop_core::sorted_runs(detail.runs)
+  let total = runs.length()
   if total == 0 {
     <Words in={parent} text=>{"No builds yet. Approve a plan to start implementation."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
     return
@@ -1815,7 +1930,7 @@ fn build_runs_list(parent : view::View, app : App, detail : loop_core::LoopDetai
     in={parent}
     children={fn(col : view::View) -> Unit {
       let mut pos = 0
-      for run in detail.runs {
+      for run in runs {
         pos = pos + 1
         DsTimelineEntry(col, app, icon=lg::IconKind::Sliders, is_last=pos == total, mobile=mobile, body=fn(rc : view::View) -> Unit {
           render_run_body(rc, app, run, body_sz, sub_sz, mobile)
@@ -1828,26 +1943,20 @@ fn build_runs_list(parent : view::View, app : App, detail : loop_core::LoopDetai
 fn build_proposals_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
-  let total = detail.solutions.length() + detail.suggestions.length()
+  let items = loop_core::sorted_proposals(detail)
+  let total = items.length()
   if total == 0 {
     <Words in={parent} text=>{"No suggestions or solutions yet."} size={body_sz} ink=>{pal(app).text_tertiary} wrap />
     return
   }
+  let unit_str = detail.loop_item.metric_unit
   <ui::Col
     in={parent}
     children={fn(col : view::View) -> Unit {
       let mut pos = 0
-      for sol in detail.solutions {
+      for entry in items {
         pos = pos + 1
-        DsTimelineEntry(col, app, icon=lg::IconKind::Layers, is_last=pos == total, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_solution_body(rc, app, sol, body_sz, sub_sz)
-        })
-      }
-      for s in detail.suggestions {
-        pos = pos + 1
-        DsTimelineEntry(col, app, icon=lg::IconKind::Sparkles, is_last=pos == total, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_suggestion_body(rc, app, s, body_sz, sub_sz)
-        })
+        render_activity_entry(col, app, entry, unit_str, body_sz, sub_sz, pos == total, mobile)
       }
     }}
   />
@@ -1856,7 +1965,8 @@ fn build_proposals_list(parent : view::View, app : App, detail : loop_core::Loop
 fn build_reflections_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool) -> Unit {
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
-  let total = detail.reflections.length()
+  let reflections = loop_core::sorted_reflections(detail.reflections)
+  let total = reflections.length()
   if total == 0 {
     <Words
       in={parent}
@@ -1871,10 +1981,10 @@ fn build_reflections_list(parent : view::View, app : App, detail : loop_core::Lo
     in={parent}
     children={fn(col : view::View) -> Unit {
       let mut pos = 0
-      for rf in detail.reflections {
+      for rf in reflections {
         pos = pos + 1
         DsTimelineEntry(col, app, icon=lg::IconKind::Eye, is_last=pos == total, mobile=mobile, body=fn(rc : view::View) -> Unit {
-          render_reflection_body(rc, app, rf, body_sz, sub_sz)
+          render_reflection_body(rc, app, rf, body_sz, sub_sz, mobile)
         })
       }
     }}
@@ -1884,7 +1994,9 @@ fn build_reflections_list(parent : view::View, app : App, detail : loop_core::Lo
 fn build_signals_list(parent : view::View, app : App, detail : loop_core::LoopDetail, mobile : Bool, limit : Int) -> Unit {
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
-  if detail.signals.length() == 0 {
+  let signals = loop_core::sorted_signals_desc(detail.signals)
+  let total = if signals.length() > limit { limit } else { signals.length() }
+  if total == 0 {
     <Words
       in={parent}
       text=>{"No measurements recorded yet."}
@@ -1894,24 +2006,17 @@ fn build_signals_list(parent : view::View, app : App, detail : loop_core::LoopDe
     />
     return
   }
+  let unit_str = detail.loop_item.metric_unit
   <ui::Col
     in={parent}
-    gap={s4}
     children={fn(col : view::View) -> Unit {
       let mut idx = 0
-      for sig in detail.signals {
-        if idx >= limit { break }
-        if idx > 0 { HLine(col, app) }
-        let val_txt = match sig.metric_value {
-          Some(v) => "\{v}"
-          None => "—"
-        }
-        <ui::Row in={col} pad_y={s8} gap={s8} align={.Middle} rigid>
-          <Words text=>{sig.summary} size={body_sz} ink=>{pal(app).text_primary} shrinks />
-          <ui::Spacer />
-          <Words text=>{sig.source} size={sub_sz} ink=>{pal(app).text_quaternary} />
-          <Words text=>{val_txt} size={body_sz} weight={500} ink=>{pal(app).text_primary} tabular />
-        </ui::Row>
+      while idx < total {
+        let sig = signals[idx]
+        let is_last = idx + 1 == total
+        DsTimelineEntry(col, app, icon=lg::IconKind::Bell, is_last=is_last, mobile=mobile, body=fn(rc : view::View) -> Unit {
+          render_signal_body(rc, app, sig, unit_str, body_sz, sub_sz, mobile)
+        })
         idx = idx + 1
       }
     }}

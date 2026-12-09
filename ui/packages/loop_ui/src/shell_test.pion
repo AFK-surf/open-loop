@@ -465,3 +465,85 @@ test "URL path reflects UI state transitions and popstate restores UI state clea
   debug_assert(!has_text(rt, "Join Workspace"), "dismissing invite confirmation clears banner")
   rt.dispose()
 }
+
+fn text_top(t : ui::Tester, needle : String) -> Double {
+  for run in t.text_runs() {
+    if run.text.contains(needle) {
+      return run.top
+    }
+  }
+  -1.0
+}
+
+fn has_drawn_text(t : ui::Tester, needle : String) -> Bool {
+  text_top(t, needle) >= 0.0
+}
+
+test "activity timeline renders newest-first with timestamps across all tabs on desktop and mobile" {
+  let (t, app) = tester(1280.0, 1400.0)
+  app.select_loop("loop_demo_security")
+  t.frames(12)
+  lg::assert_apple_ui(t, label="open_loop_activity_all_desktop")
+  let sol_y = text_top(t, "Cycle 3 solution")
+  let sug_y = text_top(t, "Cycle 3 suggestion")
+  let ref_y = text_top(t, "Cycle 2 reflection")
+  let sig3_y = text_top(t, "Post-merge CSP strict-dynamic")
+  let run_y = text_top(t, "Cycle 2 build")
+  debug_assert(sol_y >= 0.0 && sug_y >= 0.0 && ref_y >= 0.0 && sig3_y >= 0.0 && run_y >= 0.0, "all timeline items rendered")
+  debug_assert(sol_y < sug_y, "Cycle 3 solution must render above Cycle 3 suggestion")
+  debug_assert(sug_y < ref_y, "Cycle 3 suggestion must render above Cycle 2 reflection")
+  debug_assert(ref_y < sig3_y, "Cycle 2 reflection must render above post-merge signal")
+  debug_assert(sig3_y < run_y, "post-merge signal must render above older Cycle 2 build")
+  debug_assert(has_drawn_text(t, "Dec 8, 11:38:00"), "solution timestamp rendered")
+  debug_assert(has_drawn_text(t, "Dec 8, 11:35:00"), "suggestion timestamp rendered")
+  debug_assert(has_drawn_text(t, "Dec 8, 11:32:00"), "reflection timestamp rendered")
+  debug_assert(has_drawn_text(t, "Dec 8, 11:30:00"), "signal timestamp rendered")
+  debug_assert(has_drawn_text(t, "Dec 8, 11:26:40"), "merged build finished timestamp rendered")
+
+  // Verify Builds, Proposals, Reflections, and Signals tabs all pass craft audit with timestamps
+  app.set_stage_tab(1)
+  t.frames(8)
+  debug_assert(has_drawn_text(t, "Dec 8, 11:26:40"), "Builds tab renders build timestamp")
+  lg::assert_apple_ui(t, label="open_loop_activity_builds_desktop")
+
+  app.set_stage_tab(2)
+  t.frames(8)
+  debug_assert(
+    has_drawn_text(t, "Dec 8, 11:38:00") && has_drawn_text(t, "Dec 8, 11:35:00"),
+    "Proposals tab renders solution and suggestion timestamps",
+  )
+  debug_assert(
+    text_top(t, "Cycle 3 solution") < text_top(t, "Cycle 3 suggestion"),
+    "Proposals tab renders newest proposal first",
+  )
+  lg::assert_apple_ui(t, label="open_loop_activity_proposals_desktop")
+
+  app.set_stage_tab(3)
+  t.frames(8)
+  debug_assert(has_drawn_text(t, "Dec 8, 11:32:00"), "Reflections tab renders reflection timestamp")
+  lg::assert_apple_ui(t, label="open_loop_activity_reflections_desktop")
+
+  app.set_stage_tab(4)
+  t.frames(8)
+  debug_assert(has_drawn_text(t, "Dec 8, 11:30:00"), "Signals tab renders newest signal timestamp")
+  debug_assert(
+    text_top(t, "Post-merge CSP strict-dynamic") < text_top(t, "Dependabot flagged 6"),
+    "Signals tab renders newest signal above oldest signal",
+  )
+  lg::assert_apple_ui(t, label="open_loop_activity_signals_desktop")
+  t.dispose()
+
+  let (mt, mapp) = tester(390.0, 844.0)
+  mapp.select_loop("loop_demo_security")
+  mapp.show_detail.set(true)
+  mt.frames(12)
+  debug_assert(
+    has_drawn_text(mt, "Cycle 3 solution") && has_drawn_text(mt, "Dec 8, 11:38:00"),
+    "mobile detail renders newest activity and timestamp",
+  )
+  lg::assert_apple_ui(mt, label="open_loop_activity_mobile_light")
+  mapp.toggle_dark()
+  mt.frames(8)
+  lg::assert_apple_ui(mt, label="open_loop_activity_mobile_dark")
+  mt.dispose()
+}

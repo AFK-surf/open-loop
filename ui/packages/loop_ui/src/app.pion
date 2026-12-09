@@ -530,6 +530,8 @@ pub struct App {
   pub auth_error : signals::Signal[String]
   pub auth_busy : signals::Signal[Bool]
   pub in_flight : signals::Signal[Int]
+  pub tz_offset_min : signals::Ref[Int64]
+  pub ref_year : signals::Ref[Int64]
   pub live_mode : Bool
   pub field_name : ui::Field
   pub field_repo : ui::Field
@@ -622,6 +624,8 @@ pub fn App::new(
     auth_error: signals::signal(""),
     auth_busy: signals::signal(false),
     in_flight: signals::signal(0),
+    tz_offset_min: signals::ref_new(0L),
+    ref_year: signals::ref_new(0L),
     live_mode: live_mode,
     field_name: ui::Field::new(text=""),
     field_repo: ui::Field::new(text=""),
@@ -701,8 +705,22 @@ pub fn App::needs_signin(self : App) -> Bool {
   self.auth_checked.get() && (self.auth_failed.get() || (self.auth_required.get() && !self.authenticated.get()))
 }
 
+pub fn App::format_ts(self : App, ms : Int64) -> String {
+  loop_core::format_timestamp_ms(ms, tz_offset_min=self.tz_offset_min.v, ref_year=self.ref_year.v)
+}
+
 pub fn App::start(self : App) -> Unit {
   if self.live_mode {
+    let tz_raw = hostapi::app_said("open_loop.tz_offset_min")
+    match parse_i64_strict(tz_raw) {
+      Some(off) if off >= -840L && off <= 840L => self.tz_offset_min.v = off
+      _ => ()
+    }
+    let yr_raw = hostapi::app_said("open_loop.ref_year")
+    match parse_i64_strict(yr_raw) {
+      Some(yr) if yr >= 1970L && yr <= 9999L => self.ref_year.v = yr
+      _ => ()
+    }
     let init_dark = hostapi::app_said("open_loop.initial_dark")
     if init_dark == "1" {
       self.dark.set(true)
