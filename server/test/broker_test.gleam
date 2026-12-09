@@ -4,6 +4,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import open_loop/broker/config
+import open_loop/broker/lease
 import open_loop/broker/port as broker
 import open_loop/events
 import open_loop/github_app
@@ -192,6 +193,46 @@ pub fn github_candidates_shared_and_atomically_consumed_test() {
   assert github_app.consume_connect_candidate(app_b.data, ws, user, 43)
     == Ok(second)
   assert github_app.get_connect_candidates(app_a.data, ws, user) == Ok([])
+  broker.stop(b)
+  broker.stop(a)
+  redis_mock.stop(mock)
+}
+
+pub fn loop_lease_renewal_takeover_and_release_over_resp_test() {
+  let #(mock, port) = redis_mock.start(["fixture", "fixture:password"])
+  let a = redis_mock.broker_on(port, "leases")
+  let b = redis_mock.broker_on(port, "leases")
+  let assert Ok(lease.Acquired(first)) = lease.acquire(a, "loop_demo", 30_000)
+  assert lease.acquire(b, "loop_demo", 30_000) == Ok(lease.Busy)
+  redis_mock.advance(mock, 10_000)
+  let assert Ok(lease.Renewed(first)) = lease.renew(a, first)
+  redis_mock.advance(mock, 20_000)
+  assert lease.acquire(b, "loop_demo", 30_000) == Ok(lease.Busy)
+  redis_mock.advance(mock, 10_000)
+  let assert Ok(lease.Acquired(second)) = lease.acquire(b, "loop_demo", 30_000)
+  assert lease.renew(a, first) == Ok(lease.Lost)
+  assert lease.release(a, first) == Ok(False)
+  assert lease.acquire(a, "loop_demo", 30_000) == Ok(lease.Busy)
+  assert lease.release(b, second) == Ok(True)
+  let assert Ok(lease.Acquired(third)) = lease.acquire(a, "loop_demo", 30_000)
+  assert lease.release(a, first) == Ok(False)
+  assert lease.release(a, third) == Ok(True)
+  broker.stop(b)
+  broker.stop(a)
+  redis_mock.stop(mock)
+}
+
+pub fn flushall_retires_previous_lease_token_over_resp_test() {
+  let #(mock, port) = redis_mock.start(["fixture", "fixture:password"])
+  let a = redis_mock.broker_on(port, "leases")
+  let b = redis_mock.broker_on(port, "leases")
+  let assert Ok(lease.Acquired(previous)) =
+    lease.acquire(a, "loop_demo", 30_000)
+  redis_mock.flush_all(mock)
+  let assert Ok(lease.Acquired(next)) = lease.acquire(b, "loop_demo", 30_000)
+  assert lease.renew(a, previous) == Ok(lease.Lost)
+  assert lease.release(a, previous) == Ok(False)
+  assert lease.release(b, next) == Ok(True)
   broker.stop(b)
   broker.stop(a)
   redis_mock.stop(mock)

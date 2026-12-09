@@ -2097,10 +2097,7 @@ fn run_loop_create(
     store.put_loop(ctx.store, loop) |> result.map_error(map_store_error),
   )
   case saved.cadence_ms > 0 {
-    True -> {
-      let _ = registry.worker_for(ctx.registry, saved.id)
-      Nil
-    }
+    True -> registry.discover(ctx.registry, saved.id)
     False -> Nil
   }
   events.publish(
@@ -3198,6 +3195,8 @@ fn map_store_error(e: store.StoreError) -> Failure {
 
 fn map_worker_error(e: WorkerError) -> Failure {
   case e {
+    worker.WorkerBusy ->
+      Unavailable("loop ownership changed; retry the request")
     WorkerNotFound(m) -> NotFound(m)
     WorkerInvalid(m) -> InvalidArgument(m)
     WorkerConflict(m) -> Conflict(m)

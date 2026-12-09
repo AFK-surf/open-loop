@@ -52,3 +52,6 @@ pub fn verify_resp() -> Bool
 
 @external(erlang, "open_loop_redis_mock", "verify_tls")
 pub fn verify_tls() -> Bool
+
+@external(erlang, "open_loop_redis_mock", "flush_all")
+pub fn flush_all(mock: Pid) -> Nil

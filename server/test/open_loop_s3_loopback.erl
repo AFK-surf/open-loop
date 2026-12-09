@@ -291,7 +291,7 @@ native_broker_smoke(Bin, Directory) ->
             try
                 native_broker_roundtrip(FirstUrl, SecondUrl, RedisUrl),
                 false = filelib:is_dir(Directory ++ "/must-not-exist"),
-                io:format("smoke-beamc: Redis fail-fast, dual-native SSE and storage after FLUSHALL ok~n")
+                io:format("smoke-beamc: Redis fail-fast, dual-native SSE, lease and durable progress after FLUSHALL ok~n")
             after stop_native(Second)
             end
         after stop_native(First)
@@ -319,12 +319,29 @@ native_broker_roundtrip(First, Second, RedisUrl) ->
                                 <<"name">> => <<"Native Redis Loop">>,
                                 <<"repo">> => <<"acme/demo">>,
                                 <<"metric_name">> => <<"ms">>,
-                                <<"baseline_value">> => 100, <<"target_value">> => 50}),
+                                <<"baseline_value">> => 100, <<"target_value">> => 50,
+                                <<"cadence_seconds">> => 1}),
         {ok, 201, Created} = web_request(post, First ++ "/api/v1/loops", Payload),
         #{<<"loop">> := #{<<"id">> := LoopId}} = json:decode(Created),
         Event = read_until(Stream, LoopId, <<>>),
         {_, _} = binary:match(Event, <<"event: loop.created">>),
+        Path = "/api/v1/loops/" ++ binary_to_list(LoopId),
+        #{<<"last_prompt_at_ms">> := PromptAt} =
+            await_native_loop(First ++ Path, fun(Loop) ->
+                is_integer(maps:get(<<"last_prompt_at_ms">>, Loop, null))
+            end, 100),
+        _ = await_native_lease(RedisUrl, LoopId, null),
+        {ok, 201, _} = web_request(post, Second ++ Path ++ "/signals",
+            json:encode(#{<<"summary">> => <<"Native observation">>, <<"metric_value">> => 90})),
+        {ok, 200, Signals} = web_request(get, First ++ Path ++ "/signals", ""),
+        {_, _} = binary:match(Signals, <<"Native observation">>),
+        ActiveLease = await_native_lease(RedisUrl, LoopId, null),
         ok = flush_redis(RedisUrl),
+        _ = await_native_lease(RedisUrl, LoopId, ActiveLease),
+        {ok, 200, _} = web_request(post, First ++ Path ++ "/advance", ""),
+        #{<<"current_value">> := 90, <<"last_prompt_at_ms">> := PromptAt} =
+            await_native_loop(Second ++ Path, fun(_) -> true end, 1),
+        {ok, 200, Signals} = web_request(get, Second ++ Path ++ "/signals", ""),
         lists:foreach(fun(Url) ->
             native_broker_ready(Url),
             {ok, 200, Record} = web_request(get, Url ++ "/api/v1/loops/" ++ binary_to_list(LoopId), ""),
@@ -333,6 +350,32 @@ native_broker_roundtrip(First, Second, RedisUrl) ->
             {_, _} = binary:match(Workspaces, WorkspaceId)
         end, [First, Second])
     after gen_tcp:close(Stream)
+    end.
+
+await_native_loop(_, _, 0) -> error(native_loop_progress_timeout);
+await_native_loop(Url, Matches, Left) ->
+    case web_request(get, Url, "") of
+        {ok, 200, Body} ->
+            #{<<"loop">> := Loop} = json:decode(Body),
+            case Matches(Loop) of
+                true -> Loop;
+                false -> timer:sleep(50), await_native_loop(Url, Matches, Left - 1)
+            end;
+        _ -> timer:sleep(50), await_native_loop(Url, Matches, Left - 1)
+    end.
+
+await_native_lease(Url, LoopId, Previous) ->
+    {ok, Config} = open_loop_redis_ffi:parse_url(list_to_binary(Url)),
+    {ok, {started, _, Client}} = open_loop_redis_ffi:start(Config, false),
+    try await_native_lease(Client, <<"native-smoke:lease:loop:", LoopId/binary>>, Previous, 150)
+    after open_loop_redis_ffi:stop(Client)
+    end.
+
+await_native_lease(_, _, _, 0) -> error(native_loop_lease_timeout);
+await_native_lease(Client, Key, Previous, Left) ->
+    case open_loop_redis_ffi:command(Client, [<<"GET">>, Key]) of
+        {ok, {text, Token}} when Token =/= Previous -> Token;
+        _ -> timer:sleep(50), await_native_lease(Client, Key, Previous, Left - 1)
     end.
 
 flush_redis(Url) ->

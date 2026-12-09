@@ -160,7 +160,7 @@ fn start_server() -> Nil {
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name_with_broker(connector_name, broker)
-  let reg = registry.from_name(reg_name)
+  let reg = registry.from_name_with_broker(reg_name, broker)
 
   let allow_no_ci = case opt_env("OPEN_LOOP_ALLOW_NO_CI") {
     Some("true") | Some("1") | Some("TRUE") -> True
@@ -335,7 +335,13 @@ fn start_server() -> Nil {
       storage,
       monoid_client.archive_chat,
     ))
-    |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
+    |> supervisor.add(registry.supervised_with_broker(
+      deps,
+      worker_sup_name,
+      reg_name,
+      broker,
+      5000,
+    ))
     |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))
     |> supervisor.add(
       mist.new(http.serve(_, ctx, secret_key_base))

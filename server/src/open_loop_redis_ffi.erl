@@ -4,7 +4,7 @@
 -behaviour(gen_server).
 
 -export([parse_url/1, valid_prefix/1, named/0, start/2, health/1, stop/1,
-         command/2, cast_command/2, subscribe/3, unsubscribe/2, json_value/1]).
+         command/2, cast_command/2, subscribe/3, unsubscribe/2, json_value/1, owner_alive_after/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 -export([encode/1, parse/1, now_ms/0]).
 
@@ -57,6 +57,15 @@ unquote(Data) ->
     Value = uri_string:percent_decode(Data),
     true = is_binary(Value),
     Value.
+
+owner_alive_after(Pid, Timeout) ->
+    Ref = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', Ref, process, Pid, _} -> false
+    after Timeout ->
+        erlang:demonitor(Ref, [flush]),
+        erlang:is_process_alive(Pid)
+    end.
 
 json_value(Value) -> json:encode(Value).
 

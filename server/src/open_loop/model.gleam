@@ -1213,7 +1213,11 @@ pub fn loop_wait_decoder() -> Decoder(LoopWait) {
 }
 
 pub fn loop_to_json(l: Loop) -> Json {
-  json.object([
+  json.object(loop_fields(l))
+}
+
+pub fn loop_fields(l: Loop) -> List(#(String, Json)) {
+  [
     #("schema_version", json.int(current_schema_version)),
     #("id", json.string(l.id)),
     #("workspace_id", json.string(l.workspace_id)),
@@ -1254,7 +1258,7 @@ pub fn loop_to_json(l: Loop) -> Json {
     #("prompt_retry_count", json.int(l.prompt_retry_count)),
     #("created_at_ms", json.int(l.created_at_ms)),
     #("updated_at_ms", json.int(l.updated_at_ms)),
-  ])
+  ]
 }
 
 pub fn loop_decoder() -> Decoder(Loop) {

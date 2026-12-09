@@ -20,6 +20,8 @@ import gleam/otp/actor
 import gleam/result
 import gleam/string
 import logging
+import open_loop/broker/lease
+import open_loop/broker/port as broker
 import open_loop/events.{type Hub, Event}
 import open_loop/model.{
   type BuildRun, type Loop, type LoopWait, type Reflection, type Signal,
@@ -41,7 +43,12 @@ pub type RuntimeDeps {
   RuntimeDeps(store: Store, hub: Hub, monoid: MonoidClient, vcs: VcsProvider)
 }
 
+pub type StartArgs {
+  StartArgs(String, RuntimeDeps, Option(#(broker.Broker, lease.Lease)))
+}
+
 pub type WorkerError {
+  WorkerBusy
   WorkerNotFound(String)
   WorkerConflict(String)
   WorkerInvalid(String)
@@ -145,6 +152,8 @@ type Message {
   BuildDispatchFailed(run_id: String, reason: String)
   ChatUrlResolved(expected_ref: String, outcome: Result(Option(String), String))
   Tick(epoch: Int)
+  YieldLease
+  LeaseLost
 }
 
 const max_log_excerpt_length = 16_384
@@ -171,6 +180,7 @@ type State {
   State(
     loop_id: String,
     deps: RuntimeDeps,
+    coordination: Option(#(broker.Broker, lease.Lease)),
     self: Subject(Message),
     last_prompt_key: Option(String),
     prompt_in_flight: Option(String),
@@ -180,6 +190,7 @@ type State {
     pr_feedback_key: Option(String),
     pr_feedback_count: Int,
     chat_rebind_attempts: Int,
+    yield_requested: Bool,
     tick_epoch: Int,
     cadence_ms: Int,
   )
@@ -188,10 +199,17 @@ type State {
 /// Entrypoint for `factory_supervisor.worker_child(worker.start_supervised)`.
 /// Arms the autonomous cadence timer when `model.is_autonomous_active(loop)` is true.
 pub fn start_supervised(
-  arg: #(String, RuntimeDeps),
+  arg: StartArgs,
 ) -> Result(actor.Started(Worker), actor.StartError) {
-  let #(loop_id, deps) = arg
+  let StartArgs(loop_id, deps, coordination) = arg
   actor.new_with_initialiser(2000, fn(self) {
+    case coordination {
+      Some(#(broker, held)) ->
+        lease.keep_alive(broker, held, process.self(), fn() {
+          process.send(self, LeaseLost)
+        })
+      None -> Nil
+    }
     let cadence_ms = case store.get_loop(deps.store, loop_id) {
       Ok(loop) -> {
         schedule_if_autonomous(self, deps, loop, 1, 0)
@@ -202,6 +220,7 @@ pub fn start_supervised(
     actor.initialised(State(
       loop_id:,
       deps:,
+      coordination:,
       self:,
       last_prompt_key: None,
       prompt_in_flight: None,
@@ -211,6 +230,7 @@ pub fn start_supervised(
       pr_feedback_key: None,
       pr_feedback_count: 0,
       chat_rebind_attempts: 0,
+      yield_requested: False,
       tick_epoch: 1,
       cadence_ms:,
     ))
@@ -402,7 +422,67 @@ pub fn rebind_chat(worker: Worker) -> Result(Loop, WorkerError) {
   process.call(worker.subject, 30_000, RebindChat(reply: _))
 }
 
+pub fn yield_lease(worker: Worker) -> Nil {
+  process.send(worker.subject, YieldLease)
+}
+
+fn lease_is_current(state: State) -> Bool {
+  case state.coordination {
+    None -> True
+    Some(#(broker, held)) -> lease.has_token(broker, held)
+  }
+}
+
+fn release_lease(state: State) -> actor.Next(State, Message) {
+  case state.coordination {
+    None -> actor.continue(state)
+    Some(#(broker, held)) -> {
+      let _ = lease.release(broker, held)
+      actor.stop()
+    }
+  }
+}
+
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
+  case msg, state.coordination {
+    LeaseLost, _ -> release_lease(state)
+    YieldLease, _ ->
+      case state.prompt_in_flight {
+        None -> release_lease(state)
+        Some(_) -> actor.continue(State(..state, yield_requested: True))
+      }
+    _, None -> handle_operation(state, msg)
+    _, Some(_) ->
+      case lease_is_current(state) {
+        True -> handle_operation(state, msg)
+        False -> {
+          reject_without_lease(msg)
+          release_lease(state)
+        }
+      }
+  }
+}
+
+fn reject_without_lease(msg: Message) -> Nil {
+  case msg {
+    IngestSignal(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    CreateSuggestion(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    SelectSuggestion(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    CreateSolution(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    ApproveSolution(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    ReportPr(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    RecordMerge(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    CreateReflection(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    UpdateLoop(reply:, ..) -> process.send(reply, Error(WorkerBusy))
+    Pause(reply) -> process.send(reply, Error(WorkerBusy))
+    Resume(reply) -> process.send(reply, Error(WorkerBusy))
+    Advance(reply) -> process.send(reply, Error(WorkerBusy))
+    RebindChat(reply) -> process.send(reply, Error(WorkerBusy))
+    _ -> Nil
+  }
+}
+
+fn handle_operation(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg {
     IngestSignal(source, summary, metric_value, metrics, severity, reply) -> {
       process.send(
@@ -614,14 +694,22 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(next_state)
     }
     PromptFinished(key, chat_ref, outcome) ->
-      actor.continue(on_prompt_finished(state, key, chat_ref, outcome))
+      finish_dispatch(on_prompt_finished(state, key, chat_ref, outcome))
     BuildDispatched(run_id) ->
-      actor.continue(on_build_dispatched(state, run_id))
+      finish_dispatch(on_build_dispatched(state, run_id))
     BuildDispatchFailed(run_id, reason) ->
-      actor.continue(on_build_dispatch_failed(state, run_id, reason))
+      finish_dispatch(on_build_dispatch_failed(state, run_id, reason))
     ChatUrlResolved(expected_ref, outcome) ->
       actor.continue(on_chat_url_resolved(state, expected_ref, outcome))
     Tick(epoch) -> actor.continue(on_tick(state, epoch))
+    YieldLease | LeaseLost -> actor.continue(state)
+  }
+}
+
+fn finish_dispatch(state: State) -> actor.Next(State, Message) {
+  case state.yield_requested && state.prompt_in_flight == None {
+    True -> release_lease(state)
+    False -> actor.continue(state)
   }
 }
 
@@ -732,7 +820,7 @@ fn do_update_loop(
         |> model.sync_primary_fields
       }
     }
-    use saved <- result.try(save_loop(state, updated))
+    use saved <- result.try(save_loop(state, loop, updated))
     publish_loop(state, "loop.updated", saved, now)
     Ok(#(saved, wake, saved.cadence_ms != loop.cadence_ms))
   }
@@ -827,7 +915,7 @@ fn mark_prompt_dispatched(
       prompt_retry_count: next_retry_count,
       updated_at_ms: now,
     )
-  case save_loop(state, updated) {
+  case save_loop(state, loop, updated) {
     Ok(saved) -> saved
     Error(_) -> loop
   }
@@ -874,7 +962,7 @@ fn do_rebind_chat(state: State) -> #(State, Result(Loop, WorkerError)) {
           prompt_retry_count: 0,
           updated_at_ms: now,
         )
-      case save_loop(state, cleared) {
+      case save_loop(state, loop, cleared) {
         Error(e) -> #(state, Error(e))
         Ok(saved_cleared) ->
           case ensure_monoid_chat(state, saved_cleared, now) {
@@ -1000,7 +1088,7 @@ fn on_prompt_finished(
                   prompt_retry_count: 0,
                   updated_at_ms: now,
                 )
-              case save_loop(state, cleared) {
+              case save_loop(state, loop, cleared) {
                 Ok(saved) -> publish_loop(state, "loop.updated", saved, now)
                 Error(_) -> Nil
               }
@@ -1137,6 +1225,19 @@ fn ensure_monoid_chat(
         <> model.stage_to_string(other)
         <> "). Current stage task follows."
     }
+    let key =
+      "bind:"
+      <> int.to_string(loop.cycle)
+      <> ":"
+      <> model.stage_to_string(loop.stage)
+    use _ <- result.try(
+      case reserve_effect(state, loop, key, stage_sla_ms(loop.stage)) {
+        Ok(True) -> Ok(Nil)
+        Ok(False) ->
+          Error(WorkerConflict("waiting for the previous chat binding attempt"))
+        Error(error) -> Error(error)
+      },
+    )
     use #(chat_ref, chat_url) <- result.try(
       state.deps.monoid.ensure_chat(loop, prompt)
       |> result.map_error(WorkerInternal),
@@ -1151,9 +1252,13 @@ fn ensure_monoid_chat(
         ..loop,
         monoid_chat: Some(chat_ref),
         monoid_chat_url: clean_url,
+        last_prompt_at_ms: case state.coordination, loop.stage {
+          Some(_), Observing -> Some(now)
+          _, _ -> loop.last_prompt_at_ms
+        },
         updated_at_ms: now,
       )
-    use saved <- result.try(save_loop(state, bound))
+    use saved <- result.try(save_loop(state, loop, bound))
     publish_loop(state, "loop.chat_bound", saved, now)
     Ok(#(saved, chat_ref, True))
   }
@@ -1225,7 +1330,7 @@ fn on_chat_url_resolved(
         -> {
           let updated =
             Loop(..loop, monoid_chat_url: Some(url), updated_at_ms: now)
-          case save_loop(next_state, updated) {
+          case save_loop(next_state, loop, updated) {
             Ok(saved) -> {
               publish_loop(next_state, "loop.updated", saved, now)
               State(..next_state, chat_url_backoff_until_ms: 0)
@@ -1240,8 +1345,23 @@ fn on_chat_url_resolved(
   }
 }
 
+fn prompt_attempt_base(key: String) -> String {
+  case string.split(key, ":") |> list.reverse {
+    [last, ..prefix] ->
+      case
+        string.starts_with(last, "r")
+        && result.is_ok(int.parse(string.drop_start(last, 1)))
+      {
+        True -> string.join(list.reverse(prefix), ":")
+        False -> key
+      }
+    [] -> key
+  }
+}
+
 fn dispatch_monoid_prompt(
   state: State,
+  loop: Loop,
   chat_ref: String,
   prompt_key: String,
   prompt: String,
@@ -1249,16 +1369,32 @@ fn dispatch_monoid_prompt(
 ) -> State {
   let already_done = state.last_prompt_key == Some(prompt_key)
   let already_inflight = state.prompt_in_flight == Some(prompt_key)
-  case !already_inflight && { force || !already_done } {
+  case
+    !already_inflight
+    && { force || !already_done }
+    && reserve_effect(
+      state,
+      loop,
+      "prompt:" <> prompt_attempt_base(prompt_key),
+      stage_sla_ms(loop.stage),
+    )
+    == Ok(True)
+  {
     True -> {
       let reply_to = state.self
       let deps = state.deps
       let _ =
         process.spawn_unlinked(fn() {
           let outcome =
-            safe_call(fn() { deps.monoid.send_turn(chat_ref, prompt) }, fn(err) {
-              Error("Monoid send_turn crashed: " <> err)
-            })
+            safe_call(
+              fn() {
+                case lease_is_current(state) {
+                  True -> deps.monoid.send_turn(chat_ref, prompt)
+                  False -> Error("loop lease lost before prompt dispatch")
+                }
+              },
+              fn(err) { Error("Monoid send_turn crashed: " <> err) },
+            )
           process.send(reply_to, PromptFinished(prompt_key, chat_ref, outcome))
         })
       State(..state, prompt_in_flight: Some(prompt_key))
@@ -1298,7 +1434,7 @@ fn do_pause(state: State) -> #(State, Result(Loop, WorkerError)) {
           model.transition(aborted, PauseRequested, now)
           |> result.map_error(WorkerConflict),
         )
-        use saved <- result.try(save_loop(state, paused))
+        use saved <- result.try(save_loop(state, loop, paused))
         publish_loop(state, "loop.paused", saved, now)
         Ok(saved)
       }
@@ -1362,10 +1498,6 @@ fn do_ingest_signal(
       severity:,
       created_at_ms: now,
     )
-  use saved_sig <- result.try(
-    store.put_signal(state.deps.store, signal)
-    |> result.map_error(map_store_err),
-  )
   let defined_updates =
     model.filter_defined_metrics(loop.metrics, merged_metrics)
   let next_metrics = model.apply_metric_updates(loop.metrics, defined_updates)
@@ -1399,14 +1531,16 @@ fn do_ingest_signal(
       updated_at_ms: now,
     )
     |> model.sync_primary_fields
-  use saved_loop <- result.try(save_loop(state, updated))
+  use saved_loop <- result.try(
+    save_loop_and_children(state, loop, updated, [store.signal_write(signal)]),
+  )
   events.publish(
     state.deps.hub,
     Event(
       kind: "signal.ingested",
       workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
-      payload: model.signal_to_json(saved_sig),
+      payload: model.signal_to_json(signal),
       at_ms: now,
     ),
   )
@@ -1414,7 +1548,7 @@ fn do_ingest_signal(
     True -> publish_loop(state, "loop.updated", saved_loop, now)
     False -> Nil
   }
-  Ok(#(saved_sig, saved_loop))
+  Ok(#(signal, saved_loop))
 }
 
 fn do_create_suggestion(
@@ -1467,7 +1601,7 @@ fn do_create_suggestion(
         model.transition(loop, SignalsReady, now)
         |> result.map_error(WorkerConflict),
       )
-      save_loop(state, next)
+      save_loop(state, loop, next)
     }
     _ -> Ok(loop)
   })
@@ -1544,6 +1678,7 @@ fn do_select_suggestion(
       let next_state =
         dispatch_monoid_prompt(
           state,
+          loop,
           chat_ref,
           prompt_key,
           monoid.plan_prompt(loop, saved_sug),
@@ -1627,7 +1762,7 @@ fn do_create_solution(
         model.transition(loop, SuggestionSelected, now)
         |> result.map_error(WorkerConflict),
       )
-      save_loop(state, next)
+      save_loop(state, loop, next)
     }
     _ -> Ok(loop)
   })
@@ -1654,7 +1789,7 @@ fn do_simple_transition(
   use next <- result.try(
     model.transition(loop, ev, now) |> result.map_error(WorkerConflict),
   )
-  use saved <- result.try(save_loop(state, next))
+  use saved <- result.try(save_loop(state, loop, next))
   publish_loop(state, kind, saved, now)
   Ok(saved)
 }
@@ -1979,7 +2114,7 @@ fn persist_wait_if_changed(
         None -> Nil
       }
       let updated = Loop(..loop, wait: next_wait, updated_at_ms: now)
-      case save_loop(state, updated) {
+      case save_loop(state, loop, updated) {
         Ok(saved) -> {
           publish_loop(state, "loop.updated", saved, now)
           saved
@@ -2017,7 +2152,13 @@ fn step_observe_prompt(
           )
         }
         False ->
-          case evaluate_stage_watchdog(loop1, force_prompt, now) {
+          case
+            evaluate_stage_watchdog(
+              loop1,
+              force_prompt && state.coordination == None,
+              now,
+            )
+          {
             WatchdogUnresponsive -> #(
               state,
               Ok(AdvanceOutcome(
@@ -2053,6 +2194,7 @@ fn step_observe_prompt(
               let next_state =
                 dispatch_monoid_prompt(
                   state,
+                  stamped,
                   chat_ref,
                   prompt_key <> ":r" <> int.to_string(attempt),
                   "[Reminder #"
@@ -2074,13 +2216,14 @@ fn step_observe_prompt(
               )
             }
             WatchdogSendFresh -> {
-              let stamped = case force_prompt {
+              let stamped = case force_prompt && state.coordination == None {
                 True -> mark_prompt_dispatched(state, loop1, 0, now)
                 False -> loop1
               }
               let next_state =
                 dispatch_monoid_prompt(
                   state,
+                  stamped,
                   chat_ref,
                   prompt_key,
                   monoid.observe_prompt(stamped),
@@ -2128,7 +2271,13 @@ fn step_suggest_prompt(
         Ok(sug) -> {
           let prompt_key =
             "suggesting:" <> int.to_string(loop1.cycle) <> ":" <> sug.id
-          case evaluate_stage_watchdog(loop1, force_prompt, now) {
+          case
+            evaluate_stage_watchdog(
+              loop1,
+              force_prompt && state.coordination == None,
+              now,
+            )
+          {
             WatchdogUnresponsive -> #(
               state,
               Ok(AdvanceOutcome(
@@ -2164,6 +2313,7 @@ fn step_suggest_prompt(
               let next_state =
                 dispatch_monoid_prompt(
                   state,
+                  stamped,
                   chat_ref,
                   prompt_key <> ":r" <> int.to_string(attempt),
                   "[Reminder #"
@@ -2185,13 +2335,14 @@ fn step_suggest_prompt(
               )
             }
             WatchdogSendFresh -> {
-              let stamped = case force_prompt {
+              let stamped = case force_prompt && state.coordination == None {
                 True -> mark_prompt_dispatched(state, loop1, 0, now)
                 False -> loop1
               }
               let next_state =
                 dispatch_monoid_prompt(
                   state,
+                  stamped,
                   chat_ref,
                   prompt_key,
                   monoid.plan_prompt(stamped, sug),
@@ -2257,7 +2408,7 @@ fn step_building_check(
               |> result.map_error(WorkerConflict),
             )
             let with_num = Loop(..awaiting_loop, active_pr_number: pr_number)
-            use saved <- result.try(save_loop(state, with_num))
+            use saved <- result.try(save_loop(state, loop, with_num))
             publish_loop(state, "run.opened", saved, now)
             Ok(AdvanceOutcome(
               loop: saved,
@@ -2293,7 +2444,7 @@ fn step_building_check(
               }
               case model.transition(loop, BuildFailed(reason), now) {
                 Ok(recovered) ->
-                  case save_loop(state, recovered) {
+                  case save_loop(state, loop, recovered) {
                     Ok(saved) -> #(
                       State(
                         ..state,
@@ -2339,7 +2490,12 @@ fn step_building_check(
               case upgraded {
                 Error(e) -> #(state, Error(e))
                 Ok(#(loop1, chat_ref, run, was_upgraded)) -> {
-                  let wd = evaluate_stage_watchdog(loop1, force_prompt, now)
+                  let wd =
+                    evaluate_stage_watchdog(
+                      loop1,
+                      force_prompt && state.coordination == None,
+                      now,
+                    )
                   let #(should_dispatch, stamped_loop, outcome_action) = case
                     was_upgraded || run.log_excerpt == "dispatching",
                     wd
@@ -2446,9 +2602,13 @@ fn dispatch_build_async(
 ) -> State {
   let key = "building:" <> run.id
   // Always honor per-run in-flight mutex (even on manual advance) to prevent concurrent duplicate sends.
-  case state.prompt_in_flight == Some(key) {
-    True -> state
-    False -> {
+  case
+    state.prompt_in_flight != Some(key)
+    && reserve_effect(state, loop, "prompt:" <> key, building_stage_sla_ms)
+    == Ok(True)
+  {
+    False -> state
+    True -> {
       let reply_to = state.self
       let deps = state.deps
       let _ =
@@ -2457,7 +2617,10 @@ fn dispatch_build_async(
             safe_call(
               fn() {
                 let prompt = monoid.build_prompt(loop, sol, run)
-                deps.monoid.send_turn(chat_ref, prompt)
+                case lease_is_current(state) {
+                  True -> deps.monoid.send_turn(chat_ref, prompt)
+                  False -> Error("loop lease lost before build dispatch")
+                }
               },
               fn(err) { Error("Monoid build send_turn crashed: " <> err) },
             )
@@ -2629,7 +2792,7 @@ fn do_approve_solution(
         |> result.map_error(map_store_err)
       }
     })
-    use saved_loop <- result.try(save_loop(state, building_loop))
+    use saved_loop <- result.try(save_loop(state, loop, building_loop))
     Ok(#(saved_loop, saved_run, approved_sol, chat_ref))
   }
   case prep {
@@ -2991,29 +3154,27 @@ fn do_report_pr(
       finished_at_ms: Some(finished),
       log_excerpt: string.slice(log_excerpt, 0, max_log_excerpt_length),
     )
-  use saved_run <- result.try(
-    store.put_run(state.deps.store, done_run) |> result.map_error(map_store_err),
-  )
-  use saved_loop <- result.try(case is_reconfirm {
+  use next <- result.try(case is_reconfirm {
     True ->
       case loop.wait {
         None -> Ok(loop)
-        Some(_) -> {
-          let cleared = Loop(..loop, wait: None, updated_at_ms: finished)
-          use s <- result.try(save_loop(state, cleared))
-          publish_loop(state, "loop.updated", s, finished)
-          Ok(s)
-        }
+        Some(_) -> Ok(Loop(..loop, wait: None, updated_at_ms: finished))
       }
     False -> {
       use awaiting_loop <- result.try(
         model.transition(loop, PrOpened(canonical_url), finished)
         |> result.map_error(WorkerConflict),
       )
-      let with_num = Loop(..awaiting_loop, active_pr_number: canonical_num)
-      save_loop(state, with_num)
+      Ok(Loop(..awaiting_loop, active_pr_number: canonical_num))
     }
   })
+  use saved_loop <- result.try(
+    save_loop_and_children(state, loop, next, [store.run_write(done_run)]),
+  )
+  case is_reconfirm && option.is_some(loop.wait) {
+    True -> publish_loop(state, "loop.updated", saved_loop, finished)
+    False -> Nil
+  }
   events.publish(
     state.deps.hub,
     Event(
@@ -3023,11 +3184,11 @@ fn do_report_pr(
       },
       workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
-      payload: model.build_run_to_json(saved_run),
+      payload: model.build_run_to_json(done_run),
       at_ms: finished,
     ),
   )
-  Ok(#(saved_loop, saved_run, run.head_sha != saved_run.head_sha))
+  Ok(#(saved_loop, done_run, run.head_sha != done_run.head_sha))
 }
 
 fn on_build_dispatch_failed(
@@ -3092,7 +3253,7 @@ fn on_build_dispatch_failed(
                     wait: Some(wait_for_internal(reason, finished)),
                   )
               }
-              case save_loop(state, with_wait) {
+              case save_loop(state, fresh_loop, with_wait) {
                 Ok(saved) ->
                   publish_loop(state, "loop.updated", saved, finished)
                 Error(_) -> Nil
@@ -3169,6 +3330,7 @@ fn notify_monoid_reflect(
       let next_state =
         dispatch_monoid_prompt(
           base_state,
+          bound_loop,
           chat_ref,
           "reflecting:" <> int.to_string(bound_loop.cycle) <> ":wait",
           monoid.reflect_prompt(bound_loop, sha, bound_loop.post_merge_metrics),
@@ -3192,7 +3354,7 @@ fn finish_pr_merge(
       |> result.map_error(WorkerConflict),
     )
     use merged_run <- result.try(mark_active_run_merged(state, loop, sha, now))
-    use saved <- result.try(save_loop(state, next))
+    use saved <- result.try(save_loop(state, loop, next))
     publish_loop(state, "loop.pr_merged", saved, now)
     Ok(#(saved, merged_run))
   }
@@ -3550,7 +3712,7 @@ fn complete_pr_close(
       model.transition(loop, PrClosedWithoutMerge, now)
       |> result.map_error(WorkerConflict),
     )
-    use saved <- result.try(save_loop(state, next))
+    use saved <- result.try(save_loop(state, loop, next))
     publish_loop(state, "loop.pr_closed", saved, now)
     Ok(AdvanceOutcome(
       loop: saved,
@@ -3646,7 +3808,7 @@ fn maybe_notify_pr_feedback(
           )
           let prompt = monoid.pr_feedback_prompt(loop, pr_num, run, kind, msg)
           let dispatched =
-            dispatch_monoid_prompt(state, chat_ref, fb_key, prompt, True)
+            dispatch_monoid_prompt(state, loop, chat_ref, fb_key, prompt, True)
           State(
             ..dispatched,
             pr_feedback_key: Some(fb_key),
@@ -3657,6 +3819,36 @@ fn maybe_notify_pr_feedback(
       }
     }
     _, _ -> state
+  }
+}
+
+fn merge_with_lease(
+  state: State,
+  loop: Loop,
+  pr: Option(Int),
+  title: String,
+  head: Option(String),
+) -> Result(vcs.MergeOutcome, String) {
+  let key =
+    "merge:"
+    <> int.to_string(option.unwrap(pr, 0))
+    <> ":"
+    <> option.unwrap(head, "")
+    <> ":"
+    <> int.to_string(loop.cycle)
+  case reserve_effect(state, loop, key, min_github_poll_ms) {
+    Ok(True) ->
+      state.deps.vcs.merge_pr(
+        loop.workspace_id,
+        loop.repo,
+        pr,
+        loop.merge_method,
+        title,
+        head,
+      )
+    Ok(False) ->
+      Ok(MergePending("a previous merge attempt is being reconciled"))
+    Error(_) -> Error("loop ownership changed before GitHub merge")
   }
 }
 
@@ -3689,11 +3881,10 @@ fn step_poll_pr(
       )
       AutoMerge ->
         case
-          state.deps.vcs.merge_pr(
-            loop.workspace_id,
-            loop.repo,
+          merge_with_lease(
+            state,
+            loop,
             loop.active_pr_number,
-            loop.merge_method,
             pr_title,
             expected_head_sha,
           )
@@ -3969,11 +4160,10 @@ fn do_record_merge(
               GhPending(reason) -> Error(WorkerConflict(reason))
               GhReadyToMerge(verified_head_sha) ->
                 case
-                  state.deps.vcs.merge_pr(
-                    loop.workspace_id,
-                    loop.repo,
+                  merge_with_lease(
+                    state,
+                    loop,
                     Some(pr_num),
-                    loop.merge_method,
                     pr_title,
                     Some(verified_head_sha),
                   )
@@ -3994,11 +4184,10 @@ fn do_record_merge(
                   <> int.to_string(loop.cycle)
                   <> ")"
                 case
-                  state.deps.vcs.merge_pr(
-                    loop.workspace_id,
-                    loop.repo,
+                  merge_with_lease(
+                    state,
+                    loop,
                     loop.active_pr_number,
-                    loop.merge_method,
                     pr_title,
                     None,
                   )
@@ -4099,7 +4288,7 @@ fn do_record_merge(
       store.put_run(state.deps.store, merged_run)
       |> result.map_error(map_store_err),
     )
-    use saved <- result.try(save_loop(state, next))
+    use saved <- result.try(save_loop(state, loop, next))
     publish_loop(state, "loop.pr_merged", saved, now)
     Ok(#(saved, verified_sha))
   }
@@ -4143,7 +4332,13 @@ fn step_reflect_prompt(
           "awaiting_post_merge_signal",
         )
       }
-      case evaluate_stage_watchdog(loop1, force_prompt, now) {
+      case
+        evaluate_stage_watchdog(
+          loop1,
+          force_prompt && state.coordination == None,
+          now,
+        )
+      {
         WatchdogUnresponsive -> #(
           state,
           Ok(AdvanceOutcome(
@@ -4179,6 +4374,7 @@ fn step_reflect_prompt(
           let next_state =
             dispatch_monoid_prompt(
               state,
+              stamped,
               chat_ref,
               prompt_key <> ":r" <> int.to_string(attempt),
               "[Reminder #"
@@ -4204,13 +4400,14 @@ fn step_reflect_prompt(
           )
         }
         WatchdogSendFresh -> {
-          let stamped = case force_prompt {
+          let stamped = case force_prompt && state.coordination == None {
             True -> mark_prompt_dispatched(state, loop1, 0, now)
             False -> loop1
           }
           let next_state =
             dispatch_monoid_prompt(
               state,
+              stamped,
               chat_ref,
               prompt_key,
               monoid.reflect_prompt(stamped, sha, stamped.post_merge_metrics),
@@ -4326,18 +4523,18 @@ fn do_create_reflection(
       next_action:,
       created_at_ms: now,
     )
-  use saved_ref <- result.try(
-    store.put_reflection(state.deps.store, reflection)
-    |> result.map_error(map_store_err),
+  use saved_loop <- result.try(
+    save_loop_and_children(state, loop, next_loop, [
+      store.reflection_write(reflection),
+    ]),
   )
-  use saved_loop <- result.try(save_loop(state, next_loop))
   events.publish(
     state.deps.hub,
     Event(
       kind: "reflection.created",
       workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
-      payload: model.reflection_to_json(saved_ref),
+      payload: model.reflection_to_json(reflection),
       at_ms: now,
     ),
   )
@@ -4381,7 +4578,28 @@ fn do_create_reflection(
     }
     _, _ -> Nil
   }
-  Ok(#(saved_loop, saved_ref))
+  Ok(#(saved_loop, reflection))
+}
+
+fn reserve_effect(
+  state: State,
+  loop: Loop,
+  key: String,
+  duration_ms: Int,
+) -> Result(Bool, WorkerError) {
+  case lease_is_current(state) {
+    False -> Error(WorkerBusy)
+    True -> {
+      use reserved <- result.try(
+        store.reserve_effect(state.deps.store, loop, key, now_ms(), duration_ms)
+        |> result.map_error(map_store_err),
+      )
+      case reserved && !lease_is_current(state) {
+        True -> Error(WorkerBusy)
+        False -> Ok(reserved)
+      }
+    }
+  }
 }
 
 fn load_loop(state: State) -> Result(Loop, WorkerError) {
@@ -4389,8 +4607,42 @@ fn load_loop(state: State) -> Result(Loop, WorkerError) {
   |> result.map_error(map_store_err)
 }
 
-fn save_loop(state: State, loop: Loop) -> Result(Loop, WorkerError) {
-  store.put_loop(state.deps.store, loop) |> result.map_error(map_store_err)
+fn save_loop(
+  state: State,
+  previous: Loop,
+  next: Loop,
+) -> Result(Loop, WorkerError) {
+  save_loop_and_children(state, previous, next, [])
+}
+
+fn save_loop_and_children(
+  state: State,
+  previous: Loop,
+  next: Loop,
+  children: List(store.ChildWrite),
+) -> Result(Loop, WorkerError) {
+  case lease_is_current(state) {
+    False -> {
+      process.send(state.self, LeaseLost)
+      Error(WorkerBusy)
+    }
+    True ->
+      case store.replace_loop(state.deps.store, previous, next, children) {
+        Error(store.Conflict(_)) as err -> {
+          process.send(state.self, LeaseLost)
+          result.map_error(err, map_store_err)
+        }
+        Ok(saved) -> {
+          case state.coordination, saved.stage {
+            Some(_), Paused | Some(_), Converged | Some(_), Exhausted ->
+              process.send(state.self, YieldLease)
+            _, _ -> Nil
+          }
+          Ok(saved)
+        }
+        Error(error) -> Error(map_store_err(error))
+      }
+  }
 }
 
 fn publish_loop(state: State, kind: String, loop: Loop, now: Int) -> Nil {

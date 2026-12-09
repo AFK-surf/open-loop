@@ -2,7 +2,7 @@
 -module(open_loop_redis_mock).
 -behaviour(gen_server).
 -include_lib("public_key/include/public_key.hrl").
--export([start/1, stop/1, drop_clients/1, available/2, advance/2, command_status_redacted/2, verify_resp/0, verify_tls/0]).
+-export([start/1, stop/1, drop_clients/1, available/2, advance/2, flush_all/1, command_status_redacted/2, verify_resp/0, verify_tls/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 start(Auth) ->
@@ -11,6 +11,7 @@ start(Auth) ->
 stop(Pid) -> gen_server:stop(Pid), nil.
 drop_clients(Pid) -> gen_server:call(Pid, drop_clients).
 available(Pid, Value) -> gen_server:call(Pid, {available, Value}).
+flush_all(Pid) -> gen_server:call(Pid, flush_all).
 advance(Pid, Ms) -> gen_server:call(Pid, {advance, Ms}).
 
 command_status_redacted({broker, _, _, _, {some, {Cmd, Sub}}}, Sensitive) ->
@@ -82,6 +83,8 @@ handle_call(port, _, #{port := Port} = State) -> {reply, Port, State};
 handle_call({available, Value}, _, State) -> {reply, nil, State#{available := Value}};
 handle_call({advance, Ms}, _, #{offset := Offset} = State) ->
     {reply, nil, State#{offset := Offset + Ms}};
+handle_call(flush_all, _, State) ->
+    {reply, nil, State#{keys := #{}}};
 handle_call(drop_clients, _, #{clients := Clients} = State) ->
     maps:foreach(fun(Pid, _) -> Pid ! close end, Clients),
     {reply, nil, State#{clients := #{}}};
@@ -291,6 +294,18 @@ eval(<<"\nlocal previous", _/binary>>, Db, [Key], [Previous, Next], State) ->
                 <<>> -> {1, delete(Db, Key, State)};
                 _ -> {1, save(Db, Key, Next, Expiry, State)}
             end;
+        _ -> {0, State}
+    end;
+eval(<<"if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end">>,
+     Db, [Key], [Token, Millis], State) ->
+    case value(Db, Key, State) of
+        Token -> {1, save(Db, Key, Token, now(State) + binary_to_integer(Millis), State)};
+        _ -> {0, State}
+    end;
+eval(<<"if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end">>,
+     Db, [Key], [Token], State) ->
+    case value(Db, Key, State) of
+        Token -> {1, delete(Db, Key, State)};
         _ -> {0, State}
     end;
 eval(<<"return redis.call('GET', KEYS[1])">>, Db, [Key], [], State) ->
