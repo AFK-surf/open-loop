@@ -424,7 +424,8 @@ pub struct App {
   pub active_workspace_id : signals::Signal[String]
   pub workspace_detail_data : signals::Ref[Option[loop_core::WorkspaceDetail]]
   pub workspace_detail_rev : signals::Signal[Int]
-  pub minted_secret : signals::Signal[Option[loop_core::MintedSecret]]
+  pub minted_secret_data : signals::Ref[Option[loop_core::MintedSecret]]
+  pub minted_secret_rev : signals::Signal[Int]
   pub copied_hint : signals::Signal[String]
   pub pending_invite : signals::Signal[String]
   pub monoid_mode : signals::Signal[String]
@@ -499,7 +500,8 @@ pub fn App::new(
     active_workspace_id: signals::signal(if live_mode { "" } else { "ws_local" }),
     workspace_detail_data: signals::ref_new(None),
     workspace_detail_rev: signals::signal(1),
-    minted_secret: signals::signal(None),
+    minted_secret_data: signals::ref_new(None),
+    minted_secret_rev: signals::signal(1),
     copied_hint: signals::signal(""),
     pending_invite: signals::signal(""),
     monoid_mode: signals::signal("local"),
@@ -726,10 +728,15 @@ pub fn App::open_workspace(self : App, tab : Int) -> Unit {
   }
 }
 
+fn App::set_minted_secret(self : App, sec : Option[loop_core::MintedSecret]) -> Unit {
+  self.minted_secret_data.v = sec
+  self.minted_secret_rev.set(self.minted_secret_rev.untracked() + 1)
+}
+
 pub fn App::close_workspace(self : App) -> Unit {
   self.workspace_open.set(false)
   self.workspace_error.set("")
-  self.minted_secret.set(None)
+  self.set_minted_secret(None)
   self.copied_hint.set("")
 }
 
@@ -762,7 +769,7 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   }
   self.active_workspace_id.set(ws_id)
   self.workspace_error.set("")
-  self.minted_secret.set(None)
+  self.set_minted_secret(None)
   self.copied_hint.set("")
   self.loops_data.v = []
   self.loops_rev.set(self.loops_rev.untracked() + 1)
@@ -843,7 +850,7 @@ pub fn App::revoke_workspace_token(self : App, tok_id : String) -> Unit {
 }
 
 pub fn App::copy_minted_secret(self : App) -> Unit {
-  match self.minted_secret.untracked() {
+  match self.minted_secret_data.v {
     Some(sec) => {
       if self.live_mode {
         hostapi::app_tell("open_loop.copy", sec.command_or_url)
@@ -855,7 +862,7 @@ pub fn App::copy_minted_secret(self : App) -> Unit {
 }
 
 pub fn App::dismiss_minted_secret(self : App) -> Unit {
-  self.minted_secret.set(None)
+  self.set_minted_secret(None)
   self.copied_hint.set("")
 }
 
@@ -1068,7 +1075,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.workspace_error.set("")
       self.copied_hint.set("")
       self.field_token_label.set("")
-      self.minted_secret.set(Some(sec))
+      self.set_minted_secret(Some(sec))
       let ws_id = self.active_workspace_id.untracked()
       if ws_id != "" {
         self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
@@ -1112,9 +1119,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.error_banner.set("")
       self.create_open.set(false)
       self.workspace_open.set(false)
-      self.minted_secret.set(None)
-      self.workspace_open.set(false)
-      self.minted_secret.set(None)
+      self.set_minted_secret(None)
       self.workspaces_data.v = []
       self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
       self.active_workspace_id.set("")
@@ -1147,7 +1152,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.error_banner.set("")
       self.create_open.set(false)
       self.workspace_open.set(false)
-      self.minted_secret.set(None)
+      self.set_minted_secret(None)
       if self.auth_error.untracked() == "" {
         self.auth_error.set("Your session has expired. Please sign in again.")
       }
@@ -1196,8 +1201,6 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.status_line.set(msg)
       if close_create {
         self.create_open.set(false)
-      self.workspace_open.set(false)
-      self.minted_secret.set(None)
         self.field_name.set("")
         self.field_repo.set("")
       }

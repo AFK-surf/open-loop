@@ -933,39 +933,42 @@ pub fn decode_workspace_detail(raw : String) -> Result[WorkspaceDetail, String] 
       Some(w) => {
         let members : Array[WorkspaceMember] = []
         match w.get_array("members") {
-          Some(arr) =>
-          for m in arr {
-            members.push({
-              user_id: str_or(m, "user_id", ""),
-              login: str_or(m, "login", ""),
-              added_at_ms: i64_or(m, "added_at_ms", 0L),
-            })
+          Some(arr) => {
+            for m in arr {
+              members.push({
+                user_id: str_or(m, "user_id", ""),
+                login: str_or(m, "login", ""),
+                added_at_ms: i64_or(m, "added_at_ms", 0L),
+              })
+            }
           }
           None => ()
         }
         let invites : Array[WorkspaceInvite] = []
         match w.get_array("invites") {
-          Some(arr) =>
-          for inv in arr {
-            invites.push({
-              id: str_or(inv, "id", ""),
-              created_by: str_or(inv, "created_by", ""),
-              expires_at_ms: i64_or(inv, "expires_at_ms", 0L),
-            })
+          Some(arr) => {
+            for inv in arr {
+              invites.push({
+                id: str_or(inv, "id", ""),
+                created_by: str_or(inv, "created_by", ""),
+                expires_at_ms: i64_or(inv, "expires_at_ms", 0L),
+              })
+            }
           }
           None => ()
         }
         let tokens : Array[WorkspaceTokenItem] = []
         match w.get_array("tokens") {
-          Some(arr) =>
-          for tok in arr {
-            tokens.push({
-              id: str_or(tok, "id", ""),
-              kind: str_or(tok, "kind", "connector"),
-              label: str_or(tok, "label", ""),
-              prefix: str_or(tok, "prefix", ""),
-              created_by: str_or(tok, "created_by", ""),
-            })
+          Some(arr) => {
+            for tok in arr {
+              tokens.push({
+                id: str_or(tok, "id", ""),
+                kind: str_or(tok, "kind", "connector"),
+                label: str_or(tok, "label", ""),
+                prefix: str_or(tok, "prefix", ""),
+                created_by: str_or(tok, "created_by", ""),
+              })
+            }
           }
           None => ()
         }
@@ -1058,11 +1061,12 @@ pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
       }
       let workspaces : Array[WorkspaceSummary] = []
       match doc.get_array("workspaces") {
-        Some(arr) =>
-        for item in arr {
-          let s = decode_workspace_summary(item)
-          if s.id != "" {
-            workspaces.push(s)
+        Some(arr) => {
+          for item in arr {
+            let s = decode_workspace_summary(item)
+            if s.id != "" {
+              workspaces.push(s)
+            }
           }
         }
         None => ()

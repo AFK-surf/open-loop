@@ -363,7 +363,7 @@ fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
         in={col}
         pad_x={s8}
         height={30.0}
-        gap={s6}
+        gap={s8}
         align={.Middle}
         rigid
         children={fn(ws_row : view::View) -> Unit {
@@ -1766,8 +1766,9 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
           let _ = d.box(fn(sec_slot : view::View) -> Unit {
             sec_slot.pick(
               fn() {
-                match app.minted_secret.get() {
-                  Some(s) => "1|\{s.kind}|\{s.secret}|\{app.copied_hint.get()}"
+                let rev = app.minted_secret_rev.get()
+                match app.minted_secret_data.v {
+                  Some(s) => "1|\{rev}|\{s.kind}|\{app.copied_hint.get()}"
                   None => "0"
                 }
               },
@@ -1775,7 +1776,7 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                 if key == "0" {
                   return
                 }
-                match app.minted_secret.untracked() {
+                match app.minted_secret_data.v {
                   None => ()
                   Some(sec) => {
                     let _ = sv.box(fn(card : view::View) -> Unit {
@@ -1836,7 +1837,7 @@ fn build_ws_tab_general(parent : view::View, app : App) -> Unit {
     children={fn(col : view::View) -> Unit {
       <SectionLabel in={col} app={app} text="Your Workspaces" />
       if app.workspaces_data.v.length() == 0 {
-        <Words in={col} text=>{"No workspaces yet. Create one below."} size={t_sm} ink=>{pal(app).text_tertiary} wrap />
+        let _ = Words(col, text=fn() { "No workspaces yet. Create one below." }, size=t_sm, ink=fn() { pal(app).text_tertiary }, wrap=true)
       } else {
         for w in app.workspaces_data.v {
           let wid = w.id
@@ -1888,11 +1889,13 @@ fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
       </ui::Row>
       HLine(col, app)
       match app.workspace_detail_data.v {
-        None => <Words in={col} text=>{"Loading workspace members…"} size={t_sm} ink=>{pal(app).text_tertiary} />
+        None => {
+          let _ = Words(col, text=fn() { "Loading workspace members…" }, size=t_sm, ink=fn() { pal(app).text_tertiary })
+        }
         Some(detail) => {
           <SectionLabel in={col} app={app} text="Members" />
           if detail.members.length() == 0 {
-            <Words in={col} text=>{"Local / admin workspace (no GitHub members yet)."} size={t_sm} ink=>{pal(app).text_tertiary} wrap />
+            let _ = Words(col, text=fn() { "Local / admin workspace (no GitHub members yet)." }, size=t_sm, ink=fn() { pal(app).text_tertiary }, wrap=true)
           } else {
             let can_remove = detail.members.length() > 1
             for m in detail.members {
