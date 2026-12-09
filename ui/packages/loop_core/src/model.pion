@@ -1431,6 +1431,34 @@ pub fn decode_monoid_status(raw : String) -> Result[MonoidStatus, String] {
   }
 }
 
+pub fn decode_github_candidates(raw : String) -> Result[Array[GitHubInstallationItem], String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid github candidates json")
+    Ok(doc) => {
+      let out : Array[GitHubInstallationItem] = []
+      match doc.get_array("candidates") {
+        Some(arr) => {
+          for item in arr {
+            let iid = i64_or(item, "installation_id", 0L)
+            let login = str_or(item, "account_login", "")
+            if iid > 0L && login != "" {
+              out.push({
+                installation_id: iid,
+                account_login: login,
+                account_type: str_or(item, "account_type", "Organization"),
+                connected_by: "",
+                connected_at_ms: 0L,
+              })
+            }
+          }
+        }
+        None => ()
+      }
+      Ok(out)
+    }
+  }
+}
+
 pub fn decode_error_message(raw : String, status : Int) -> String {
   match json::parse(raw) {
     Ok(doc) =>

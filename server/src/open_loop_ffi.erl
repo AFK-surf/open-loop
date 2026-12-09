@@ -14,7 +14,8 @@
     remove_dir_recursive/1,
     safe_call/2,
     validate_rsa_pem/1,
-    rs256_sign_pem/2
+    rs256_sign_pem/2,
+    parse_rfc3339_ms/1
 ]).
 
 plain_arguments() ->
@@ -365,4 +366,13 @@ decode_rsa_private_key(PemBin) ->
     catch
         Class:Reason ->
             {error, iolist_to_binary(io_lib:format("invalid RSA PEM private key: ~p:~p", [Class, Reason]))}
+    end.
+
+parse_rfc3339_ms(Bin) when is_binary(Bin) ->
+    try
+        Ms = calendar:rfc3339_to_system_time(binary_to_list(Bin), [{unit, millisecond}]),
+        {ok, Ms}
+    catch
+        _:_ ->
+            {error, nil}
     end.

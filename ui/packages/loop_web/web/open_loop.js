@@ -62,6 +62,8 @@
   let bootLoopId = '';
   let pendingInvite = '';
   let initialAuthError = '';
+  let initialGitHubError = '';
+  let initialGitHubNotice = '';
 
   const readBootState = () => {
     try {
@@ -107,10 +109,21 @@
       if (ghErr) {
         params.delete('github_error');
         dirty = true;
-        if (ghErr === 'not_configured') initialAuthError = 'GitHub App integration is not enabled on this server.';
-        else if (ghErr === 'access_denied') initialAuthError = 'Your GitHub account could not be verified for that installation.';
-        else if (ghErr === 'invalid_state') initialAuthError = 'GitHub connection session expired. Please try again.';
-        else initialAuthError = 'Could not connect the GitHub App installation. Please try again.';
+        if (ghErr === 'not_configured') initialGitHubError = 'GitHub App integration is not enabled on this server.';
+        else if (ghErr === 'access_denied') initialGitHubError = 'Your GitHub account could not be verified for that installation.';
+        else if (ghErr === 'invalid_state') initialGitHubError = 'GitHub connection session expired. Please try again.';
+        else if (ghErr === 'forbidden') initialGitHubError = 'You do not have permission to connect GitHub to this workspace.';
+        else if (ghErr === 'signin_required') initialGitHubError = 'Please sign in with GitHub before connecting an installation.';
+        else initialGitHubError = 'Could not connect the GitHub App installation. Please try again.';
+      }
+      const ghNotice = (params.get('github_notice') || '').trim();
+      if (ghNotice) {
+        params.delete('github_notice');
+        dirty = true;
+        if (ghNotice === 'connected') initialGitHubNotice = 'GitHub account connected to this workspace.';
+        else if (ghNotice === 'already_connected') initialGitHubNotice = 'All accessible GitHub accounts are already connected to this workspace.';
+        else if (ghNotice === 'install_requested') initialGitHubNotice = 'Installation request sent to your organization admin. Once approved, click Connect Existing.';
+        else if (ghNotice === 'pick_account') initialGitHubNotice = 'Select the GitHub account you want to connect to this workspace.';
       }
       const code = (params.get('auth_error') || '').trim();
       if (code) {
@@ -214,7 +227,7 @@
     const path = String(raw || '').trim();
     if (path.startsWith('/') && !path.startsWith('//')) {
       try {
-        if (path.startsWith('/api/v1/auth/github') && window.sessionStorage) {
+        if ((path === '/api/v1/auth/github' || path.startsWith('/api/v1/auth/github?')) && window.sessionStorage) {
           const cur = safeAppPath(location.pathname);
           if (cur && cur !== '/') window.sessionStorage.setItem(NEXT_PATH_KEY, cur);
           else window.sessionStorage.removeItem(NEXT_PATH_KEY);
@@ -382,6 +395,8 @@
       if (name === 'open_loop.origin') return location.origin;
       if (name === 'open_loop.initial_dark') return initialDark();
       if (name === 'open_loop.auth_error') return initialAuthError;
+      if (name === 'open_loop.github_error') { const v = initialGitHubError; initialGitHubError = ''; return v; }
+      if (name === 'open_loop.github_notice') { const v = initialGitHubNotice; initialGitHubNotice = ''; return v; }
       if (name === 'open_loop.pending_invite') return pendingInvite;
       if (name === 'open_loop.pathname') return location.pathname || '/';
       return prior.said ? prior.said(name) : '';

@@ -52,6 +52,8 @@ pub enum ApiCmd {
   RevokeInvite(String, String)
   CreateToken(String, String, String)
   RevokeToken(String, String)
+  FetchGitHubCandidates(String)
+  ConnectGitHubCandidate(String, Int64)
   DisconnectGitHub(String, Int64)
   FetchLoops
   FetchDetail(String)
@@ -69,6 +71,7 @@ pub enum ApiEvent {
   MonoidLoaded(loop_core::MonoidStatus)
   WorkspacesLoaded(Array[loop_core::WorkspaceSummary])
   WorkspaceDetailLoaded(loop_core::WorkspaceDetail)
+  GitHubCandidatesLoaded(Array[loop_core::GitHubInstallationItem])
   WorkspaceCreated(loop_core::WorkspaceDetail)
   WorkspaceDeleted(String)
   InviteAccepted(loop_core::WorkspaceDetail)
@@ -93,6 +96,7 @@ enum PendingKind {
   ExpectMonoidStatus
   ExpectWorkspaces
   ExpectWorkspaceDetail
+  ExpectGitHubCandidates
   ExpectWorkspaceCreate
   ExpectWorkspaceDelete(String)
   ExpectInviteAccept
@@ -235,6 +239,8 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::RevokeInvite(ws_id, inv_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/invites/\{url_encode_segment(inv_id)}/revoke", "{}", PendingKind::ExpectWorkspaceMutation("Invite revoked"))
     ApiCmd::CreateToken(ws_id, kind, label) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/tokens", "{\"kind\":\{json_quote(kind)},\"label\":\{json_quote(label)}}", PendingKind::ExpectTokenCreate)
     ApiCmd::RevokeToken(ws_id, tok_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/tokens/\{url_encode_segment(tok_id)}/revoke", "{}", PendingKind::ExpectWorkspaceMutation("Token revoked"))
+    ApiCmd::FetchGitHubCandidates(ws_id) => ("GET", "/api/v1/auth/github-app/candidates?workspace=\{url_encode_segment(ws_id)}", "", PendingKind::ExpectGitHubCandidates)
+    ApiCmd::ConnectGitHubCandidate(ws_id, inst_id) => ("POST", "/api/v1/auth/github-app/connect", "{\"workspace_id\":\{json_quote(ws_id)},\"installation_id\":\{inst_id}}", PendingKind::ExpectWorkspaceMutation("GitHub account connected"))
     ApiCmd::DisconnectGitHub(ws_id, inst_id) => ("POST", "/api/v1/workspaces/\{url_encode_segment(ws_id)}/github-installations/\{inst_id}/disconnect", "{}", PendingKind::ExpectWorkspaceMutation("GitHub disconnected"))
     ApiCmd::FetchLoops => ("GET", "/api/v1/loops", "", PendingKind::ExpectLoops)
     ApiCmd::FetchDetail(loop_id) => ("GET", "/api/v1/loops/\{url_encode_segment(loop_id)}", "", PendingKind::ExpectDetail)
@@ -329,6 +335,11 @@ pub fn Transport::poll(self : Transport) -> Bool {
                               Ok(d) => (req.emit)(ApiEvent::WorkspaceDetailLoaded(d))
                               Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
+                            PendingKind::ExpectGitHubCandidates =>
+                            match loop_core::decode_github_candidates(body) {
+                              Ok(items) => (req.emit)(ApiEvent::GitHubCandidatesLoaded(items))
+                              Err(_) => ()
+                            }
                             PendingKind::ExpectWorkspaceCreate =>
                             match loop_core::decode_workspace_detail(body) {
                               Ok(d) => (req.emit)(ApiEvent::WorkspaceCreated(d))
@@ -389,6 +400,7 @@ pub fn Transport::poll(self : Transport) -> Bool {
                             PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
                             PendingKind::ExpectMonoidStatus => ()
                             PendingKind::ExpectWorkspaces => ()
+                            PendingKind::ExpectGitHubCandidates => ()
                             PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceCreate | PendingKind::ExpectWorkspaceDelete(_) | PendingKind::ExpectInviteAccept | PendingKind::ExpectInviteCreate | PendingKind::ExpectTokenCreate | PendingKind::ExpectWorkspaceMutation(_) =>
                             if status == 401 {
                               (req.emit)(ApiEvent::AuthExpired)
@@ -457,6 +469,11 @@ pub struct App {
   pub workspace_open : signals::Signal[Bool]
   pub workspace_tab : signals::Signal[Int]
   pub workspace_error : signals::Signal[String]
+  pub workspace_notice : signals::Signal[String]
+  pub github_candidates_data : signals::Ref[Array[loop_core::GitHubInstallationItem]]
+  pub github_candidates_rev : signals::Signal[Int]
+  pub pending_github_error : signals::Ref[String]
+  pub pending_github_notice : signals::Ref[String]
   pub workspaces_data : signals::Ref[Array[loop_core::WorkspaceSummary]]
   pub workspaces_rev : signals::Signal[Int]
   pub active_workspace_id : signals::Signal[String]
@@ -542,6 +559,11 @@ pub fn App::new(
     workspace_open: signals::signal(false),
     workspace_tab: signals::signal(0),
     workspace_error: signals::signal(""),
+    workspace_notice: signals::signal(""),
+    github_candidates_data: signals::ref_new([]),
+    github_candidates_rev: signals::signal(1),
+    pending_github_error: signals::ref_new(""),
+    pending_github_notice: signals::ref_new(""),
     workspaces_data: signals::ref_new(if live_mode { [] } else { [{ id: "ws_local", name: "Local", member_count: 1L }] }),
     workspaces_rev: signals::signal(1),
     active_workspace_id: signals::signal(if live_mode { "" } else { "ws_local" }),
@@ -662,6 +684,14 @@ pub fn App::start(self : App) -> Unit {
     let init_err = hostapi::app_said("open_loop.auth_error")
     if init_err != "" {
       self.auth_error.set(init_err)
+    }
+    let init_gh_err = hostapi::app_said("open_loop.github_error")
+    if init_gh_err != "" {
+      self.pending_github_error.v = init_gh_err
+    }
+    let init_gh_notice = hostapi::app_said("open_loop.github_notice")
+    if init_gh_notice != "" {
+      self.pending_github_notice.v = init_gh_notice
     }
     let init_inv = hostapi::app_said("open_loop.pending_invite")
     if init_inv != "" {
@@ -948,6 +978,7 @@ pub fn App::toggle_extra_metric_direction(self : App, idx : Int) -> Unit {
 
 pub fn App::open_workspace(self : App, tab : Int) -> Unit {
   self.workspace_error.set("")
+  self.workspace_notice.set("")
   self.copied_hint.set("")
   self.create_open.set(false)
   self.workspace_tab.set(tab)
@@ -958,12 +989,21 @@ pub fn App::open_workspace(self : App, tab : Int) -> Unit {
   let ws_id = self.active_workspace_id.untracked()
   if ws_id != "" {
     self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
+    if tab == 2 {
+      self.worker.send(ApiCmd::FetchGitHubCandidates(ws_id))
+    }
   }
 }
 
 pub fn App::set_workspace_tab(self : App, tab : Int) -> Unit {
   self.workspace_tab.set(tab)
   self.sync_url(true)
+  if tab == 2 {
+    let ws_id = self.active_workspace_id.untracked()
+    if ws_id != "" {
+      self.worker.send(ApiCmd::FetchGitHubCandidates(ws_id))
+    }
+  }
 }
 
 fn App::set_minted_secret(self : App, sec : Option[loop_core::MintedSecret]) -> Unit {
@@ -974,6 +1014,7 @@ fn App::set_minted_secret(self : App, sec : Option[loop_core::MintedSecret]) -> 
 pub fn App::close_workspace(self : App) -> Unit {
   self.workspace_open.set(false)
   self.workspace_error.set("")
+  self.workspace_notice.set("")
   self.set_minted_secret(None)
   self.copied_hint.set("")
   self.sync_url(false)
@@ -997,10 +1038,30 @@ pub fn App::install_github_app(self : App) -> Unit {
   }
 }
 
+pub fn App::connect_existing_github(self : App) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id == "" {
+    return
+  }
+  if self.live_mode {
+    hostapi::app_tell("open_loop.navigate", "/api/v1/auth/github-app/connect?workspace=\{url_encode_segment(ws_id)}")
+  }
+}
+
+pub fn App::bind_github_candidate(self : App, inst_id : Int64) -> Unit {
+  let ws_id = self.active_workspace_id.untracked()
+  if ws_id != "" && inst_id > 0L {
+    self.workspace_error.set("")
+    self.workspace_notice.set("")
+    self.worker.send(ApiCmd::ConnectGitHubCandidate(ws_id, inst_id))
+  }
+}
+
 pub fn App::disconnect_github_installation(self : App, inst_id : Int64) -> Unit {
   let ws_id = self.active_workspace_id.untracked()
   if ws_id != "" && inst_id > 0L {
     self.workspace_error.set("")
+    self.workspace_notice.set("")
     self.worker.send(ApiCmd::DisconnectGitHub(ws_id, inst_id))
   }
 }
@@ -1035,6 +1096,9 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   }
   self.active_workspace_id.set(ws_id)
   self.workspace_error.set("")
+  self.workspace_notice.set("")
+  self.github_candidates_data.v = []
+  self.github_candidates_rev.set(self.github_candidates_rev.untracked() + 1)
   self.set_minted_secret(None)
   self.copied_hint.set("")
   self.loops_data.v = []
@@ -1367,6 +1431,9 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
                 if chosen_ws != "" {
                   self.worker.send(ApiCmd::FetchWorkspaces)
                   self.worker.send(ApiCmd::FetchWorkspaceDetail(chosen_ws))
+                  if br.workspace_tab == 2 {
+                    self.worker.send(ApiCmd::FetchGitHubCandidates(chosen_ws))
+                  }
                 }
               }
               if br.loop_id != "" {
@@ -1379,6 +1446,24 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
             }
           }
           None => ()
+        }
+        let gh_err = self.pending_github_error.v
+        if gh_err != "" {
+          self.pending_github_error.v = ""
+          if self.workspace_open.untracked() {
+            self.workspace_error.set(gh_err)
+          } else {
+            self.error_banner.set(gh_err)
+          }
+        }
+        let gh_notice = self.pending_github_notice.v
+        if gh_notice != "" {
+          self.pending_github_notice.v = ""
+          if self.workspace_open.untracked() {
+            self.workspace_notice.set(gh_notice)
+          } else {
+            self.status_line.set(gh_notice)
+          }
         }
         self.sync_url(false)
         let inv = self.pending_invite.untracked()
@@ -1431,6 +1516,10 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         }
       }
     }
+    ApiEvent::GitHubCandidatesLoaded(items) => {
+      self.github_candidates_data.v = items
+      self.github_candidates_rev.set(self.github_candidates_rev.untracked() + 1)
+    }
     ApiEvent::WorkspaceCreated(detail) => {
       self.field_ws_create.set("")
       self.workspace_error.set("")
@@ -1464,15 +1553,24 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
     }
     ApiEvent::WorkspaceMutationOk(msg) => {
       self.workspace_error.set("")
+      self.workspace_notice.set(msg)
       self.status_line.set(msg)
       self.worker.send(ApiCmd::FetchWorkspaces)
       self.worker.send(ApiCmd::FetchMonoidStatus)
       let ws_id = self.active_workspace_id.untracked()
       if ws_id != "" && msg != "Member removed" {
         self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
+        if self.workspace_tab.untracked() == 2 {
+          self.worker.send(ApiCmd::FetchGitHubCandidates(ws_id))
+        }
+      }
+      let sel = self.selected_id.untracked()
+      if sel != "" {
+        self.worker.send(ApiCmd::FetchDetail(sel))
       }
     }
     ApiEvent::WorkspaceError(msg) => {
+      self.workspace_notice.set("")
       if self.workspace_open.untracked() {
         self.workspace_error.set(msg)
       } else {
@@ -1710,6 +1808,8 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
         }),
       )
       ApiCmd::RevokeToken(_, _) => emit(ApiEvent::WorkspaceMutationOk("Token revoked"))
+      ApiCmd::FetchGitHubCandidates(_) => emit(ApiEvent::GitHubCandidatesLoaded([]))
+      ApiCmd::ConnectGitHubCandidate(_, _) => emit(ApiEvent::WorkspaceMutationOk("GitHub account connected"))
       ApiCmd::DisconnectGitHub(_, _) => emit(ApiEvent::WorkspaceMutationOk("GitHub disconnected"))
       ApiCmd::SignInToken(_) => emit(ApiEvent::SignedIn("token"))
       ApiCmd::SignOut => emit(ApiEvent::SignedOut)

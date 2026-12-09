@@ -1937,6 +1937,19 @@ fn do_report_pr(
             ))
         }
       }
+      False, _, False, False -> {
+        use _ <- result.try(case canonical_num {
+          Some(_) -> Ok(Nil)
+          None -> Error(WorkerInvalid("missing pull request number"))
+        })
+        case validated_head_sha {
+          Some(s) -> Ok(Some(s))
+          None ->
+            Error(WorkerInvalid(
+              "head_sha is required when reporting a GitHub pull request",
+            ))
+        }
+      }
       _, _, _, _ -> Ok(validated_head_sha)
     },
   )

@@ -3172,7 +3172,7 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
         |> response.set_header("content-type", "application/json")
         |> response.set_body(
           mist.Bytes(bytes_tree.from_string(
-            "{\"total_count\":1,\"installations\":[{\"id\":777}]}",
+            "{\"total_count\":2,\"installations\":[{\"id\":777,\"account\":{\"id\":9001,\"login\":\"acme\",\"type\":\"Organization\"},\"suspended_at\":null},{\"id\":778,\"account\":{\"id\":9002,\"login\":\"beta\",\"type\":\"Organization\"},\"suspended_at\":null}]}",
           )),
         )
       ghttp.Post, ["app", "installations", "777", "access_tokens"] ->
@@ -3246,8 +3246,8 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
       private_key_pem: norm_pem,
       api_base: gh_base,
       oauth_base: gh_base,
-      client_id: Some("Iv1.test"),
-      client_secret: Some("secret_test"),
+      client_id: "Iv1.test",
+      client_secret: "secret_test",
     )
   let assert Ok(jwt) = github_app.mint_app_jwt(app_cfg, 1_700_000_000)
   assert list.length(string.split(jwt, ".")) == 3
@@ -3360,7 +3360,8 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
   let cb_resp = http.handle_wisp(cb_req, ctx)
   assert cb_resp.status == 302
   let assert Ok(cb_loc) = response.get_header(cb_resp, "location")
-  assert cb_loc == "/w/" <> ws_a.id <> "/settings/github"
+  assert cb_loc
+    == "/w/" <> ws_a.id <> "/settings/github?github_notice=connected"
 
   // 3. Strict per-workspace isolation: ws_a can merge acme/app, ws_b CANNOT!
   assert vcs_prov.can_merge_repo(ws_a.id, "acme/app") == True
@@ -3455,4 +3456,88 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
     )
   assert disc_resp.status == 200
   assert vcs_prov.can_merge_repo(ws_a.id, "acme/app") == False
+
+  // 7. Reconnect an already-installed org via Connect Existing OAuth flow (P1-1) without uninstalling on GitHub,
+  //    picking ONLY #777 (@acme) so #778 (@beta) is NOT leaked into ws_a.
+  let conn_start =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/connect?workspace=" <> ws_a.id,
+    )
+    |> request.set_header("cookie", alice_cookie)
+  let conn_resp = http.handle_wisp(conn_start, ctx)
+  assert conn_resp.status == 302
+  let assert Ok(conn_loc) = response.get_header(conn_resp, "location")
+  assert string.contains(conn_loc, "/login/oauth/authorize?client_id=Iv1.test")
+  let assert Ok(conn_cookie_hdr) = response.get_header(conn_resp, "set-cookie")
+  let assert Some(conn_state_pair) =
+    list.first(string.split(conn_cookie_hdr, ";")) |> option.from_result
+  let assert [_, conn_state_val] = string.split(conn_loc, "&state=")
+
+  let conn_cb =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/callback?code=valid_code&state="
+        <> conn_state_val,
+    )
+    |> request.set_header("cookie", alice_cookie <> "; " <> conn_state_pair)
+  let conn_cb_resp = http.handle_wisp(conn_cb, ctx)
+  assert conn_cb_resp.status == 302
+  let assert Ok(conn_cb_loc) = response.get_header(conn_cb_resp, "location")
+  assert conn_cb_loc
+    == "/w/" <> ws_a.id <> "/settings/github?github_notice=pick_account"
+
+  let cand_resp =
+    http_req(
+      ctx,
+      ghttp.Get,
+      "/api/v1/auth/github-app/candidates?workspace=" <> ws_a.id,
+      "",
+      [#("cookie", alice_cookie)],
+    )
+  assert cand_resp.status == 200
+  let cand_body = simulate.read_body(cand_resp)
+  assert string.contains(cand_body, "\"acme\"")
+  assert string.contains(cand_body, "\"beta\"")
+
+  let bind_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/auth/github-app/connect",
+      "{\"workspace_id\":\"" <> ws_a.id <> "\",\"installation_id\":777}",
+      [
+        #("content-type", "application/json"),
+        #("cookie", alice_cookie),
+      ],
+    )
+  assert bind_resp.status == 200
+  assert vcs_prov.can_merge_repo(ws_a.id, "acme/app") == True
+  assert vcs_prov.can_merge_repo(ws_a.id, "beta/app") == False
+
+  // 8. setup_action=request redirects cleanly with install_requested notice (not invalid_state)
+  let req_start =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/install?workspace=" <> ws_a.id,
+    )
+    |> request.set_header("cookie", alice_cookie)
+  let req_resp = http.handle_wisp(req_start, ctx)
+  let assert Ok(req_loc) = response.get_header(req_resp, "location")
+  let assert Ok(req_cookie_hdr) = response.get_header(req_resp, "set-cookie")
+  let assert Some(req_state_pair) =
+    list.first(string.split(req_cookie_hdr, ";")) |> option.from_result
+  let assert [_, req_state_val] = string.split(req_loc, "?state=")
+  let req_cb =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/callback?setup_action=request&state="
+        <> req_state_val,
+    )
+    |> request.set_header("cookie", alice_cookie <> "; " <> req_state_pair)
+  let req_cb_resp = http.handle_wisp(req_cb, ctx)
+  assert req_cb_resp.status == 302
+  let assert Ok(req_cb_loc) = response.get_header(req_cb_resp, "location")
+  assert req_cb_loc
+    == "/w/" <> ws_a.id <> "/settings/github?github_notice=install_requested"
 }

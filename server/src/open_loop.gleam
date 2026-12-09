@@ -169,9 +169,22 @@ fn start_server() -> Nil {
   let gh_app_id = opt_env("OPEN_LOOP_GITHUB_APP_ID")
   let gh_app_slug = opt_env("OPEN_LOOP_GITHUB_APP_SLUG")
   let gh_app_key_raw = opt_env("OPEN_LOOP_GITHUB_APP_PRIVATE_KEY")
-  let gh_app_cfg = case gh_app_id, gh_app_slug, gh_app_key_raw {
-    None, None, None -> None
-    Some(app_id), Some(slug), Some(key_raw) ->
+  let gh_app_client_id = opt_env("OPEN_LOOP_GITHUB_APP_CLIENT_ID")
+  let gh_app_client_secret = opt_env("OPEN_LOOP_GITHUB_APP_CLIENT_SECRET")
+  let gh_app_cfg = case
+    gh_app_id,
+    gh_app_slug,
+    gh_app_key_raw,
+    gh_app_client_id,
+    gh_app_client_secret
+  {
+    None, None, None, None, None -> None
+    Some(app_id),
+      Some(slug),
+      Some(key_raw),
+      Some(client_id),
+      Some(client_secret)
+    ->
       case github_app.normalize_private_key_pem(key_raw) {
         Ok(private_key_pem) ->
           Some(github_app.GitHubAppConfig(
@@ -180,21 +193,15 @@ fn start_server() -> Nil {
             private_key_pem:,
             api_base: auth_cfg.github_api_base,
             oauth_base: auth_cfg.github_oauth_base,
-            client_id: option.or(
-              opt_env("OPEN_LOOP_GITHUB_APP_CLIENT_ID"),
-              auth_cfg.github_client_id,
-            ),
-            client_secret: option.or(
-              opt_env("OPEN_LOOP_GITHUB_APP_CLIENT_SECRET"),
-              auth_cfg.github_client_secret,
-            ),
+            client_id:,
+            client_secret:,
           ))
         Error(reason) ->
           fail("invalid OPEN_LOOP_GITHUB_APP_PRIVATE_KEY: " <> reason)
       }
-    _, _, _ ->
+    _, _, _, _, _ ->
       fail(
-        "partial GitHub App configuration: set OPEN_LOOP_GITHUB_APP_ID, OPEN_LOOP_GITHUB_APP_SLUG, and OPEN_LOOP_GITHUB_APP_PRIVATE_KEY together",
+        "partial GitHub App configuration: set OPEN_LOOP_GITHUB_APP_ID, OPEN_LOOP_GITHUB_APP_SLUG, OPEN_LOOP_GITHUB_APP_PRIVATE_KEY, OPEN_LOOP_GITHUB_APP_CLIENT_ID, and OPEN_LOOP_GITHUB_APP_CLIENT_SECRET together (do not share login OAuth App credentials implicitly)",
       )
   }
   let gh_app_name = process.new_name("open_loop_github_app")

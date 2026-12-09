@@ -375,12 +375,36 @@ test "URL path reflects UI state transitions and popstate restores UI state clea
   )
   debug_assert(gated.workspace_open.untracked() && gated.workspace_tab.untracked() == 1, "authenticated AuthLoaded applies boot deep-link")
 
-  // Workspace Settings GitHub tab renders cleanly and passes Apple UI craft audit
+  // Workspace Settings GitHub tab renders cleanly (including Connect Existing, candidates, and signed-in error surfacing)
   let (gt, gapp) = tester(1280.0, 820.0)
-  gapp.open_github_settings()
+  gapp.pending_github_error.v = "GitHub connection session expired. Please try again."
+  gapp.boot_route.v = Some(loop_core::parse_route("/w/ws_local/settings/github"))
+  gapp.on_event(
+    ApiEvent::AuthLoaded({
+      auth_required: true,
+      authenticated: true,
+      user: "alice",
+      user_id: "gh:1001",
+      has_github: true,
+      has_token: true,
+      workspaces: [{ id: "ws_local", name: "Local", member_count: 1L }],
+      active_workspace: "ws_local",
+      vcs_mode: "github_app",
+      github_app_configured: true,
+      github_app_slug: "open-loop",
+    }),
+  )
   let _ = gapp.worker.drain(fn(ev : ApiEvent) -> Unit { gapp.on_event(ev) })
+  gapp.on_event(
+    ApiEvent::GitHubCandidatesLoaded([
+      { installation_id: 778L, account_login: "beta", account_type: "Organization", connected_by: "", connected_at_ms: 0L },
+    ]),
+  )
   gt.frames(12)
+  debug_assert(gapp.workspace_error.untracked() == "GitHub connection session expired. Please try again.", "signed-in github_error must surface in workspace_error")
   debug_assert(has_text(gt, "Install GitHub App"), "expected Install GitHub App CTA on GitHub settings tab")
+  debug_assert(has_text(gt, "Connect Existing"), "expected Connect Existing CTA on GitHub settings tab")
+  debug_assert(has_text(gt, "Connect"), "expected candidate Connect button on GitHub settings tab")
   debug_assert(has_text(gt, "Disconnect"), "expected connected GitHub org row with Disconnect action on GitHub settings tab")
   match gapp.workspace_detail_data.v {
     Some(det) => debug_assert(det.github_installations.length() == 1 && det.github_installations[0].account_login == "acme", "expected @acme installation loaded")

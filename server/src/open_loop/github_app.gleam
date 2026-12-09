@@ -1,6 +1,7 @@
 //// Global singleton GitHub App integration: RS256 App JWT minting,
-//// supervised per-installation access token cache, and cryptographic
-//// installation verification for per-workspace GitHub bindings.
+//// supervised per-installation access token cache, short-lived verified
+//// existing-installation candidate cache, and cryptographic installation
+//// verification for per-workspace GitHub bindings.
 
 import gleam/bit_array
 import gleam/dict.{type Dict}
@@ -17,6 +18,7 @@ import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
 import gleam/string
+import gleam/uri
 import logging
 
 /// Safety margin before installation token expiry to force a fresh mint (2 minutes).
@@ -25,6 +27,9 @@ const token_refresh_margin_ms = 120_000
 /// Fallback installation token TTL when GitHub omits or formats expires_at unexpectedly (50 minutes).
 const default_token_ttl_ms = 3_000_000
 
+/// Short-lived TTL for verified existing-installation candidates returned by OAuth (5 minutes).
+const candidate_ttl_ms = 300_000
+
 pub type GitHubAppConfig {
   GitHubAppConfig(
     app_id: String,
@@ -32,8 +37,8 @@ pub type GitHubAppConfig {
     private_key_pem: String,
     api_base: String,
     oauth_base: String,
-    client_id: Option(String),
-    client_secret: Option(String),
+    client_id: String,
+    client_secret: String,
   )
 }
 
@@ -55,8 +60,16 @@ type CachedToken {
   CachedToken(token: String, expires_at_ms: Int)
 }
 
+type CandidateEntry {
+  CandidateEntry(installations: List(InstallationInfo), expires_at_ms: Int)
+}
+
 type State {
-  State(config: GitHubAppConfig, tokens: Dict(Int, CachedToken))
+  State(
+    config: GitHubAppConfig,
+    tokens: Dict(Int, CachedToken),
+    candidates: Dict(#(String, String), CandidateEntry),
+  )
 }
 
 pub opaque type Message {
@@ -66,6 +79,23 @@ pub opaque type Message {
     reply: Subject(Result(String, String)),
   )
   Invalidate(installation_id: Int)
+  PutCandidates(
+    workspace_id: String,
+    user_id: String,
+    installations: List(InstallationInfo),
+    reply: Subject(Nil),
+  )
+  GetCandidates(
+    workspace_id: String,
+    user_id: String,
+    reply: Subject(List(InstallationInfo)),
+  )
+  ConsumeCandidate(
+    workspace_id: String,
+    user_id: String,
+    installation_id: Int,
+    reply: Subject(Result(InstallationInfo, String)),
+  )
 }
 
 /// Normalizes a PEM private key loaded from an environment variable:
@@ -112,7 +142,21 @@ pub fn install_url(cfg: GitHubAppConfig, state_token: String) -> String {
   <> "/apps/"
   <> cfg.slug
   <> "/installations/new?state="
-  <> state_token
+  <> uri.percent_encode(state_token)
+}
+
+pub fn connect_oauth_url(
+  cfg: GitHubAppConfig,
+  redirect_uri: String,
+  state_token: String,
+) -> String {
+  strip_trailing_slash(cfg.oauth_base)
+  <> "/login/oauth/authorize?client_id="
+  <> uri.percent_encode(cfg.client_id)
+  <> "&redirect_uri="
+  <> uri.percent_encode(redirect_uri)
+  <> "&state="
+  <> uri.percent_encode(state_token)
 }
 
 pub fn start_actor(
@@ -138,7 +182,11 @@ fn start_with_name(
         Some(n) -> from_name(config, n)
         None -> GitHubApp(config:, subject: self)
       }
-      actor.initialised(State(config:, tokens: dict.new()))
+      actor.initialised(State(
+        config:,
+        tokens: dict.new(),
+        candidates: dict.new(),
+      ))
       |> actor.returning(handle)
       |> Ok
     })
@@ -150,13 +198,21 @@ fn start_with_name(
 }
 
 /// Returns a valid installation access token (cached until 2 min before expiry).
+/// Uses a non-crashing receive timeout so slow GitHub responses never crash callers.
 pub fn get_installation_token(
   app: GitHubApp,
   installation_id: Int,
 ) -> Result(String, String) {
-  process.call(app.subject, 20_000, fn(reply) {
-    GetToken(installation_id:, force_refresh: False, reply:)
-  })
+  let reply = process.new_subject()
+  process.send(
+    app.subject,
+    GetToken(installation_id:, force_refresh: False, reply:),
+  )
+  case process.receive(reply, 20_000) {
+    Ok(res) -> res
+    Error(_) ->
+      Error("Timed out waiting for GitHub App installation authorization")
+  }
 }
 
 /// Evicts a cached installation token (e.g. after a 401/403 from GitHub).
@@ -165,6 +221,53 @@ pub fn invalidate_installation_token(
   installation_id: Int,
 ) -> Nil {
   process.send(app.subject, Invalidate(installation_id:))
+}
+
+/// Stores OAuth-verified existing installations for a `(workspace_id, user_id)` pair
+/// so the user can explicitly pick which organization(s) to connect to this workspace.
+pub fn put_connect_candidates(
+  app: GitHubApp,
+  workspace_id: String,
+  user_id: String,
+  installations: List(InstallationInfo),
+) -> Nil {
+  let reply = process.new_subject()
+  process.send(
+    app.subject,
+    PutCandidates(workspace_id:, user_id:, installations:, reply:),
+  )
+  let _ = process.receive(reply, 5000)
+  Nil
+}
+
+pub fn get_connect_candidates(
+  app: GitHubApp,
+  workspace_id: String,
+  user_id: String,
+) -> List(InstallationInfo) {
+  let reply = process.new_subject()
+  process.send(app.subject, GetCandidates(workspace_id:, user_id:, reply:))
+  case process.receive(reply, 5000) {
+    Ok(items) -> items
+    Error(_) -> []
+  }
+}
+
+pub fn consume_connect_candidate(
+  app: GitHubApp,
+  workspace_id: String,
+  user_id: String,
+  installation_id: Int,
+) -> Result(InstallationInfo, String) {
+  let reply = process.new_subject()
+  process.send(
+    app.subject,
+    ConsumeCandidate(workspace_id:, user_id:, installation_id:, reply:),
+  )
+  case process.receive(reply, 5000) {
+    Ok(res) -> res
+    Error(_) -> Error("GitHub connection session timed out; please try again")
+  }
 }
 
 /// Mints a short-lived RS256 GitHub App JWT (`iat = now - 60s`, `exp = now + 540s`).
@@ -238,6 +341,36 @@ pub fn fetch_installation(
   }
 }
 
+/// Exchanges a GitHub App OAuth `code`, verifies it belongs to `expected_user_id`,
+/// and returns all non-suspended installations of this GitHub App accessible to the user.
+pub fn list_user_installations_by_code(
+  cfg: GitHubAppConfig,
+  expected_user_id: String,
+  oauth_code: String,
+  redirect_uri: String,
+) -> Result(List(InstallationInfo), String) {
+  use access_token <- result.try(exchange_install_oauth_code(
+    cfg.oauth_base,
+    cfg.client_id,
+    cfg.client_secret,
+    oauth_code,
+    redirect_uri,
+  ))
+  use token_user_id <- result.try(fetch_oauth_user_id(
+    cfg.api_base,
+    access_token,
+  ))
+  case token_user_id == expected_user_id {
+    False -> Error("GitHub account mismatch during installation verification")
+    True -> {
+      use all <- result.try(
+        fetch_user_installations(cfg.api_base, access_token, 1, []),
+      )
+      Ok(list.filter(all, fn(inst) { !inst.suspended }))
+    }
+  }
+}
+
 /// Verifies that the authenticated session user (`user_id = "gh:<numeric_id>"`)
 /// actually has access to `installation_info` before binding it to a workspace.
 ///
@@ -257,37 +390,27 @@ pub fn verify_user_installation_access(
   case installation.suspended {
     True -> Error("This GitHub App installation is currently suspended")
     False ->
-      case oauth_code, cfg.client_id, cfg.client_secret {
-        Some(code), Some(client_id), Some(client_secret) if code != "" -> {
-          use access_token <- result.try(exchange_install_oauth_code(
-            cfg.oauth_base,
-            client_id,
-            client_secret,
+      case oauth_code {
+        Some(code) if code != "" -> {
+          use allowed <- result.try(list_user_installations_by_code(
+            cfg,
+            expected_user_id,
             code,
             redirect_uri,
           ))
-          use token_user_id <- result.try(fetch_oauth_user_id(
-            cfg.api_base,
-            access_token,
-          ))
-          case token_user_id == expected_user_id {
+          case
+            list.any(allowed, fn(i) {
+              i.installation_id == installation.installation_id
+            })
+          {
+            True -> Ok(Nil)
             False ->
-              Error("GitHub account mismatch during installation verification")
-            True -> {
-              use allowed_ids <- result.try(
-                fetch_user_installation_ids(cfg.api_base, access_token, 1, []),
+              Error(
+                "Your GitHub account does not have access to this installation",
               )
-              case list.contains(allowed_ids, installation.installation_id) {
-                True -> Ok(Nil)
-                False ->
-                  Error(
-                    "Your GitHub account does not have access to this installation",
-                  )
-              }
-            }
           }
         }
-        _, _, _ ->
+        _ ->
           case installation.account_type {
             "User" -> {
               let owner_uid = "gh:" <> int.to_string(installation.account_id)
@@ -314,6 +437,82 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(
         State(..state, tokens: dict.delete(state.tokens, installation_id)),
       )
+    PutCandidates(workspace_id, user_id, installations, reply) -> {
+      let now = now_ms()
+      let pruned = prune_candidates(state.candidates, now)
+      let next_candidates = case installations {
+        [] -> dict.delete(pruned, #(workspace_id, user_id))
+        _ ->
+          dict.insert(
+            pruned,
+            #(workspace_id, user_id),
+            CandidateEntry(
+              installations:,
+              expires_at_ms: now + candidate_ttl_ms,
+            ),
+          )
+      }
+      process.send(reply, Nil)
+      actor.continue(State(..state, candidates: next_candidates))
+    }
+    GetCandidates(workspace_id, user_id, reply) -> {
+      let now = now_ms()
+      let pruned = prune_candidates(state.candidates, now)
+      let found = case dict.get(pruned, #(workspace_id, user_id)) {
+        Ok(entry) if entry.expires_at_ms > now -> entry.installations
+        _ -> []
+      }
+      process.send(reply, found)
+      actor.continue(State(..state, candidates: pruned))
+    }
+    ConsumeCandidate(workspace_id, user_id, installation_id, reply) -> {
+      let now = now_ms()
+      let pruned = prune_candidates(state.candidates, now)
+      case dict.get(pruned, #(workspace_id, user_id)) {
+        Ok(entry) if entry.expires_at_ms > now ->
+          case
+            list.find(entry.installations, fn(i) {
+              i.installation_id == installation_id
+            })
+          {
+            Ok(inst) -> {
+              let rest =
+                list.filter(entry.installations, fn(i) {
+                  i.installation_id != installation_id
+                })
+              let next_candidates = case rest {
+                [] -> dict.delete(pruned, #(workspace_id, user_id))
+                _ ->
+                  dict.insert(
+                    pruned,
+                    #(workspace_id, user_id),
+                    CandidateEntry(..entry, installations: rest),
+                  )
+              }
+              process.send(reply, Ok(inst))
+              actor.continue(State(..state, candidates: next_candidates))
+            }
+            Error(_) -> {
+              process.send(
+                reply,
+                Error(
+                  "GitHub installation was not found in your verified session; click Connect Existing again",
+                ),
+              )
+              actor.continue(State(..state, candidates: pruned))
+            }
+          }
+        _ -> {
+          process.send(
+            reply,
+            Error(
+              "GitHub connection session expired; click Connect Existing again",
+            ),
+          )
+          actor.continue(State(..state, candidates: pruned))
+        }
+      }
+    }
     GetToken(installation_id, force_refresh, reply) -> {
       let now = now_ms()
       let cached_opt = case force_refresh {
@@ -346,6 +545,13 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       }
     }
   }
+}
+
+fn prune_candidates(
+  candidates: Dict(#(String, String), CandidateEntry),
+  now: Int,
+) -> Dict(#(String, String), CandidateEntry) {
+  dict.filter(candidates, fn(_, entry) { entry.expires_at_ms > now })
 }
 
 fn mint_installation_token(
@@ -408,37 +614,52 @@ fn mint_installation_token(
     True -> {
       let dec = {
         use token <- decode.field("token", decode.string)
-        decode.success(token)
+        use expires_at <- decode.optional_field(
+          "expires_at",
+          None,
+          decode.optional(decode.string),
+        )
+        decode.success(#(token, expires_at))
       }
       case json.parse(resp.body, dec) {
-        Ok(token) if token != "" ->
-          Ok(CachedToken(token:, expires_at_ms: now + default_token_ttl_ms))
+        Ok(#(token, expires_at_opt)) if token != "" -> {
+          let expires_at_ms = case expires_at_opt {
+            Some(ts) ->
+              case parse_rfc3339_ms(ts) {
+                Ok(ms) if ms > now -> ms
+                _ -> now + default_token_ttl_ms
+              }
+            None -> now + default_token_ttl_ms
+          }
+          Ok(CachedToken(token:, expires_at_ms:))
+        }
         _ -> Error("Unexpected response from GitHub installation token API")
       }
     }
   }
 }
 
+fn installation_info_decoder() -> decode.Decoder(InstallationInfo) {
+  use installation_id <- decode.field("id", decode.int)
+  use account_id <- decode.subfield(["account", "id"], decode.int)
+  use account_login <- decode.subfield(["account", "login"], decode.string)
+  use account_type <- decode.subfield(["account", "type"], decode.string)
+  use suspended_at <- decode.optional_field(
+    "suspended_at",
+    None,
+    decode.optional(decode.string),
+  )
+  decode.success(InstallationInfo(
+    installation_id:,
+    account_id:,
+    account_login:,
+    account_type:,
+    suspended: option.is_some(suspended_at),
+  ))
+}
+
 fn parse_installation_info(body: String) -> Result(InstallationInfo, String) {
-  let dec = {
-    use installation_id <- decode.field("id", decode.int)
-    use account_id <- decode.subfield(["account", "id"], decode.int)
-    use account_login <- decode.subfield(["account", "login"], decode.string)
-    use account_type <- decode.subfield(["account", "type"], decode.string)
-    use suspended_at <- decode.optional_field(
-      "suspended_at",
-      None,
-      decode.optional(decode.string),
-    )
-    decode.success(InstallationInfo(
-      installation_id:,
-      account_id:,
-      account_login:,
-      account_type:,
-      suspended: option.is_some(suspended_at),
-    ))
-  }
-  json.parse(body, dec)
+  json.parse(body, installation_info_decoder())
   |> result.replace_error("Unexpected response from GitHub installation API")
 }
 
@@ -472,18 +693,49 @@ fn exchange_install_oauth_code(
     httpc.configure()
     |> httpc.timeout(15_000)
     |> httpc.dispatch(req)
-    |> result.replace_error("Unable to verify GitHub OAuth code"),
+    |> result.map_error(fn(e) {
+      logging.log(
+        logging.Warning,
+        "github app oauth exchange transport error: " <> string.inspect(e),
+      )
+      "Unable to verify GitHub OAuth code"
+    }),
   )
   case resp.status == 200 {
-    False -> Error("GitHub OAuth code exchange failed")
+    False -> {
+      logging.log(
+        logging.Warning,
+        "github app oauth exchange HTTP " <> int.to_string(resp.status),
+      )
+      Error("GitHub OAuth code exchange failed")
+    }
     True -> {
-      let dec = {
+      let tok_dec = {
         use tok <- decode.field("access_token", decode.string)
         decode.success(tok)
       }
-      case json.parse(resp.body, dec) {
+      case json.parse(resp.body, tok_dec) {
         Ok(tok) if tok != "" -> Ok(tok)
-        _ -> Error("GitHub OAuth code exchange returned no access token")
+        _ -> {
+          let err_dec = {
+            use err_code <- decode.optional_field("error", "", decode.string)
+            use err_desc <- decode.optional_field(
+              "error_description",
+              "",
+              decode.string,
+            )
+            decode.success(#(err_code, err_desc))
+          }
+          let err_summary = case json.parse(resp.body, err_dec) {
+            Ok(#(c, d)) if c != "" -> c <> " (" <> d <> ")"
+            _ -> "missing access_token"
+          }
+          logging.log(
+            logging.Warning,
+            "github app oauth exchange rejected: " <> err_summary,
+          )
+          Error("GitHub OAuth code exchange returned no access token")
+        }
       }
     }
   }
@@ -522,12 +774,12 @@ fn fetch_oauth_user_id(
   }
 }
 
-fn fetch_user_installation_ids(
+fn fetch_user_installations(
   api_base: String,
   access_token: String,
   page: Int,
-  acc: List(Int),
-) -> Result(List(Int), String) {
+  acc: List(InstallationInfo),
+) -> Result(List(InstallationInfo), String) {
   case page > 10 {
     True -> Ok(acc)
     False -> {
@@ -555,29 +807,23 @@ fn fetch_user_installation_ids(
       case resp.status == 200 {
         False -> Error("Failed to list accessible GitHub installations")
         True -> {
-          let id_dec = {
-            use id <- decode.field("id", decode.int)
-            decode.success(id)
-          }
           let page_dec = {
-            use ids <- decode.field("installations", decode.list(id_dec))
-            decode.success(ids)
+            use items <- decode.field(
+              "installations",
+              decode.list(installation_info_decoder()),
+            )
+            decode.success(items)
           }
-          use ids <- result.try(
+          use items <- result.try(
             json.parse(resp.body, page_dec)
             |> result.replace_error(
               "Unexpected response from GitHub user installations API",
             ),
           )
-          let merged = list.append(acc, ids)
-          case list.length(ids) == 100 {
+          let merged = list.append(acc, items)
+          case list.length(items) == 100 {
             True ->
-              fetch_user_installation_ids(
-                api_base,
-                access_token,
-                page + 1,
-                merged,
-              )
+              fetch_user_installations(api_base, access_token, page + 1, merged)
             False -> Ok(merged)
           }
         }
@@ -602,3 +848,6 @@ fn validate_rsa_pem(pem: BitArray) -> Result(Nil, String)
 
 @external(erlang, "open_loop_ffi", "rs256_sign_pem")
 fn rs256_sign_pem(pem: BitArray, input: BitArray) -> Result(BitArray, String)
+
+@external(erlang, "open_loop_ffi", "parse_rfc3339_ms")
+fn parse_rfc3339_ms(raw: String) -> Result(Int, Nil)

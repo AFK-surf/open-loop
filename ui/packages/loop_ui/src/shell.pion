@@ -586,8 +586,9 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App, show_rail : Bool) -
             let rev = app.detail_rev.get()
             let sel = app.selected_id.get()
             let has_err = app.error_banner.get() != ""
+            let gh_cfg = if app.github_app_configured.get() { "1" } else { "0" }
             match app.current_detail_untracked() {
-              Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}"
+              Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}:\{gh_cfg}"
               _ => if sel == "" { if has_err { "error_empty" } else { "empty" } } else { "loading:\{sel}" }
             }
           },
@@ -1055,8 +1056,9 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
               fn() {
                 let rev = app.detail_rev.get()
                 let sel = app.selected_id.get()
+                let gh_cfg = if app.github_app_configured.get() { "1" } else { "0" }
                 match app.current_detail_untracked() {
-                  Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}"
+                  Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}:\{gh_cfg}"
                   _ => if sel == "" { "empty" } else { "loading:\{sel}" }
                 }
               },
@@ -1823,7 +1825,7 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     open_by=>{app.create_open.get()}
     on_close=>{app.close_create()}
     title="New optimization loop"
-    subtitle="Each loop runs in its own Monoid chat and merges automatically once checks pass"
+    subtitle="Each loop runs in a dedicated workspace session and merges automatically once checks pass"
     footer={fn(ft : view::View) -> Unit {
       <ui::Row in={ft} pad_x={s4} pad_y={s4} gap={s8} align={.Middle} rigid>
         <ui::Spacer />
@@ -2012,6 +2014,25 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
             )
           })
 
+          let _ = d.box(fn(notice_slot : view::View) -> Unit {
+            notice_slot.pick(
+              fn() { app.workspace_notice.get() != "" },
+              fn(nv : view::View, has_notice : Bool) -> Unit {
+                if has_notice {
+                  let _ = nv.box(fn(b : view::View) -> Unit {
+                    let _ = b
+                    .padding(view::Live::Is((s12, s8, s12, s8)))
+                    .radius(view::Live::Is(r_sm))
+                    .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+                    .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+                    <Words in={b} text=>{app.workspace_notice.get()} size={t_sm} weight={500} ink=>{pal(app).text_primary} wrap />
+                  })
+                }
+              },
+              at_once=true,
+            )
+          })
+
           let _ = d.box(fn(sec_slot : view::View) -> Unit {
             sec_slot.pick(
               fn() {
@@ -2065,13 +2086,14 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                 let tab = app.workspace_tab.get()
                 let ws_rev = app.workspaces_rev.get()
                 let det_rev = app.workspace_detail_rev.get()
+                let cand_rev = app.github_candidates_rev.get()
                 let cur = app.active_workspace_id.get()
                 let mkey = "\{app.monoid_mode.get()}|"
                 + (if app.monoid_connected.get() { "1" } else { "0" })
                 + "|\{app.monoid_station.get()}|\{app.monoid_station_count.get()}|\{app.monoid_public_url.get()}|"
                 + (if app.github_app_configured.get() { "1" } else { "0" })
                 + "|\{app.github_app_slug.get()}"
-                "\{tab}|\{ws_rev}|\{det_rev}|\{cur}|\{mkey}"
+                "\{tab}|\{ws_rev}|\{det_rev}|\{cand_rev}|\{cur}|\{mkey}"
               },
               fn(tv : view::View, _k : String) -> Unit {
                 let tab = app.workspace_tab.untracked()
@@ -2214,14 +2236,30 @@ fn build_ws_tab_github(parent : view::View, app : App) -> Unit {
       } else {
         <Words
           in={col}
-          text=>{"Install the Open Loop GitHub App on the organizations or accounts this workspace should verify and merge pull requests for. Each workspace manages its own installations independently."}
+          text=>{"Install the Open Loop GitHub App on a new organization or personal account, or connect an account that already has the app installed. Each workspace manages its own bindings independently."}
           size={t_sm}
           ink=>{pal(app).text_tertiary}
           wrap
         />
         <ui::Row in={col} gap={s8} align={.Middle} rigid>
           <DsButton app={app} label=>{"Install GitHub App"} size={.Xs} tone={.Primary} on_press=>{app.install_github_app()} />
+          <DsButton app={app} label=>{"Connect Existing"} size={.Xs} tone={.Secondary} on_press=>{app.connect_existing_github()} />
         </ui::Row>
+      }
+      if app.github_candidates_data.v.length() > 0 {
+        HLine(col, app)
+        <SectionLabel in={col} app={app} text="Available to Connect" />
+        for cand in app.github_candidates_data.v {
+          let cid = cand.installation_id
+          let ckind = if cand.account_type == "User" { "Personal account" } else { "Organization" }
+          <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
+            <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
+              <Words text=>{"@\{cand.account_login}"} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
+              <Words text=>{ckind} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+            </ui::Col>
+            <DsButton app={app} label=>{"Connect"} size={.Xs} tone={.Primary} on_press=>{app.bind_github_candidate(cid)} />
+          </ui::Row>
+        }
       }
       HLine(col, app)
       match app.workspace_detail_data.v {
