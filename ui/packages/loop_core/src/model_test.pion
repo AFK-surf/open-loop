@@ -271,3 +271,36 @@ test "format_timestamp_ms formats UTC, local timezone offsets, leap days, and cr
     "same reference year omits redundant year",
   )
 }
+
+test "repository and recommendation responses preserve the analysis inputs and every metric role" {
+  match decode_github_repos("{\"repos\":[{\"full_name\":\"acme/editor\",\"default_branch\":\"trunk\",\"private\":true},{\"full_name\":\"acme/docs\",\"default_branch\":\"main\",\"private\":false}]}") {
+    Ok(repos) => {
+      debug_assert(repos.length() == 2, "both repositories decoded")
+      debug_assert(repos[0].full_name == "acme/editor" && repos[0].default_branch == "trunk" && repos[0].is_private, "private repository metadata")
+      debug_assert(!repos[1].is_private, "public repository metadata")
+    }
+    Err(msg) => panic(msg)
+  }
+  match decode_recommendation("{\"recommendation\":{\"id\":\"rec_123\",\"repo\":\"acme/editor\",\"base_branch\":\"trunk\",\"goal\":\"Reduce latency\",\"status\":\"ready\",\"suggested_name\":\"Editor latency\",\"metrics\":[{\"name\":\"latency\",\"unit\":\"us\",\"baseline_value\":12000,\"target_value\":9000,\"direction\":\"lower\",\"role\":\"goal\"},{\"name\":\"test failures\",\"baseline_value\":0,\"target_value\":0,\"direction\":\"lower\",\"role\":\"guardrail\"}],\"cadence_seconds\":300,\"merge_method\":\"rebase\",\"rationale\":\"Use the frame benchmark.\",\"monoid_chat_url\":\"https://monoid.example.com/chats/demo\"}}") {
+    Ok(rec) => {
+      debug_assert(rec.id == "rec_123" && rec.repo == "acme/editor" && rec.base_branch == "trunk" && rec.goal == "Reduce latency", "analysis inputs preserved")
+      debug_assert(rec.status == "ready" && rec.suggested_name == "Editor latency", "recommendation ready")
+      debug_assert(rec.metrics.length() == 2 && rec.metrics[0].baseline_value == 12000L && rec.metrics[1].role == "guardrail", "metric dimensions preserved")
+      debug_assert(rec.cadence_seconds == Some(300L) && rec.merge_method == "rebase", "strategy decoded")
+      debug_assert(rec.rationale == "Use the frame benchmark." && rec.monoid_chat_url != "", "rationale and session decoded")
+    }
+    Err(msg) => panic(msg)
+  }
+}
+
+test "loops decode their configured merge method and default older responses to squash" {
+  match decode_loops_response("{\"loops\":[{\"id\":\"loop_1\",\"stage\":\"observing\",\"merge_method\":\"rebase\"},{\"id\":\"loop_2\",\"stage\":\"observing\"},{\"id\":\"loop_3\",\"stage\":\"observing\",\"merge_method\":\"merge\"}]}") {
+    Ok(loops) => {
+      debug_assert(loops.length() == 3, "three loops decoded")
+      debug_assert(merge_method_label(loops[0].merge_method) == "Rebase", "rebase decoded")
+      debug_assert(merge_method_label(loops[1].merge_method) == "Squash", "legacy squash default")
+      debug_assert(merge_method_label(loops[2].merge_method) == "Merge", "merge decoded")
+    }
+    Err(msg) => panic(msg)
+  }
+}

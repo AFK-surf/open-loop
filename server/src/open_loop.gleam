@@ -21,6 +21,7 @@ import open_loop/github_app
 import open_loop/http
 import open_loop/monoid
 import open_loop/ops
+import open_loop/recommendations
 import open_loop/registry
 import open_loop/smoke
 import open_loop/store
@@ -131,6 +132,7 @@ fn start_server() -> Nil {
   let hub_name = process.new_name("open_loop_events")
   let connector_name = process.new_name("open_loop_connector")
   let worker_sup_name = process.new_name("open_loop_workers")
+  let rec_name = process.new_name("open_loop_recommendations")
   let reg_name = process.new_name("open_loop_registry")
 
   let st = store.from_name(store_name)
@@ -260,6 +262,8 @@ fn start_server() -> Nil {
       auth: auth_cfg,
       allowed_hosts:,
       monoid_mode: monoid_client.name,
+      monoid: monoid_client,
+      recommendations: recommendations.from_name(rec_name),
       vcs_mode: vcs_provider.name,
       github_app: gh_app_handle,
       can_merge_repo: vcs_provider.can_merge_repo,
@@ -287,6 +291,7 @@ fn start_server() -> Nil {
   case
     sup1
     |> supervisor.add(events.supervised(hub_name))
+    |> supervisor.add(recommendations.supervised(rec_name))
     |> supervisor.add(connector.supervised(data_dir, connector_name))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))

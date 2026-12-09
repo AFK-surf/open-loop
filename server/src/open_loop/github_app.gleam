@@ -52,6 +52,10 @@ pub type InstallationInfo {
   )
 }
 
+pub type RepoSummary {
+  RepoSummary(full_name: String, default_branch: String, is_private: Bool)
+}
+
 pub opaque type GitHubApp {
   GitHubApp(config: GitHubAppConfig, subject: Subject(Message))
 }
@@ -221,6 +225,107 @@ pub fn invalidate_installation_token(
   installation_id: Int,
 ) -> Nil {
   process.send(app.subject, Invalidate(installation_id:))
+}
+
+/// Lists up to two pages using the installation's scoped, cached token.
+pub fn list_installation_repositories(
+  app: GitHubApp,
+  installation_id: Int,
+) -> Result(List(RepoSummary), String) {
+  use token <- result.try(get_installation_token(app, installation_id))
+  fetch_installation_repos(app, installation_id, token, 1, [], True)
+}
+
+fn fetch_installation_repos(
+  app: GitHubApp,
+  installation_id: Int,
+  token: String,
+  page: Int,
+  acc: List(RepoSummary),
+  can_retry: Bool,
+) -> Result(List(RepoSummary), String) {
+  let url =
+    strip_trailing_slash(app.config.api_base)
+    <> "/installation/repositories?per_page=100"
+    <> case page {
+      1 -> ""
+      _ -> "&page=" <> int.to_string(page)
+    }
+  use req <- result.try(
+    request.to(url) |> result.replace_error("invalid GitHub repositories URL"),
+  )
+  let req =
+    req
+    |> request.set_header("accept", "application/vnd.github+json")
+    |> request.set_header("x-github-api-version", "2022-11-28")
+    |> request.set_header("authorization", "Bearer " <> token)
+    |> request.set_header("user-agent", "open-loop")
+  use resp <- result.try(
+    httpc.configure()
+    |> httpc.timeout(15_000)
+    |> httpc.dispatch(req)
+    |> result.replace_error("Unable to list GitHub installation repositories"),
+  )
+  case resp.status {
+    401 if can_retry -> {
+      invalidate_installation_token(app, installation_id)
+      use refreshed <- result.try(get_installation_token(app, installation_id))
+      fetch_installation_repos(
+        app,
+        installation_id,
+        refreshed,
+        page,
+        acc,
+        False,
+      )
+    }
+    200 -> {
+      let repo_decoder = {
+        use full_name <- decode.field("full_name", decode.string)
+        use default_branch <- decode.field("default_branch", decode.string)
+        use is_private <- decode.field("private", decode.bool)
+        decode.success(RepoSummary(full_name:, default_branch:, is_private:))
+      }
+      let page_decoder = {
+        use repos <- decode.field("repositories", decode.list(repo_decoder))
+        use total <- decode.optional_field(
+          "total_count",
+          None,
+          decode.optional(decode.int),
+        )
+        decode.success(#(list.take(repos, 100), total))
+      }
+      use #(repos, total) <- result.try(
+        json.parse(resp.body, page_decoder)
+        |> result.replace_error(
+          "Unexpected response from GitHub repositories API",
+        ),
+      )
+      let merged = list.append(acc, repos)
+      let more = case total {
+        Some(count) -> count > 100
+        None -> list.length(repos) == 100
+      }
+      case page == 1 && more {
+        True ->
+          fetch_installation_repos(
+            app,
+            installation_id,
+            token,
+            2,
+            merged,
+            can_retry,
+          )
+        False -> Ok(merged)
+      }
+    }
+    status ->
+      Error(
+        "GitHub repository listing failed (HTTP "
+        <> int.to_string(status)
+        <> ")",
+      )
+  }
 }
 
 /// Stores OAuth-verified existing installations for a `(workspace_id, user_id)` pair

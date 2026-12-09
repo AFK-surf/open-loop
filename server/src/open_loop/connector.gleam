@@ -781,17 +781,18 @@ fn strip_trailing_slashes(s: String) -> String {
 }
 
 fn build_invite_params(
-  loop: Loop,
+  title: String,
+  config: model.MonoidChatConfig,
   task_id: String,
   public_url: Option(String),
 ) -> Json {
   let start_fields =
     [
       #("requester", json.string("open-loop")),
-      #("title", json.string(monoid.chat_title(loop.name))),
+      #("title", json.string(string.slice(title, 0, 120))),
     ]
-    |> append_opt_str("runtime", loop.monoid.runtime)
-    |> append_opt_str("model", loop.monoid.model)
+    |> append_opt_str("runtime", config.runtime)
+    |> append_opt_str("model", config.model)
   let invite_fields = [
     #("task", json.string(task_id)),
     #("start", json.object(start_fields)),
@@ -980,7 +981,13 @@ pub fn monoid_client_with_app_url(
     name: "monoid_connector",
     ensure_chat: fn(loop: Loop, initial_prompt: String) {
       let task_id = monoid.chat_key(loop.id)
-      let invite_params = build_invite_params(loop, task_id, public_url)
+      let invite_params =
+        build_invite_params(
+          monoid.chat_title(loop.name),
+          loop.monoid,
+          task_id,
+          public_url,
+        )
       use #(st_info, invite_raw) <- result.try(call_station_rpc(
         hub,
         loop.workspace_id,
@@ -1015,6 +1022,64 @@ pub fn monoid_client_with_app_url(
         chat_url,
       ))
     },
+    create_chat: fn(workspace_id, key, title, prompt) {
+      let task_id = monoid.chat_key(key)
+      let cfg = model.MonoidChatConfig(None, None, None, None)
+      let invite = build_invite_params(title, cfg, task_id, public_url)
+      use #(station, raw) <- result.try(call_station_rpc(
+        hub,
+        workspace_id,
+        None,
+        False,
+        None,
+        "task.invite",
+        invite,
+      ))
+      let chat_url = extract_invite_chat_url(raw, station, default_origin)
+      // A recommendation has one initial turn and needs no durable sequence.
+      let put =
+        build_task_put_params(task_id, 1, enrich_prompt(prompt, public_url))
+      let sent =
+        call_station_rpc(
+          hub,
+          workspace_id,
+          Some(station.name),
+          True,
+          None,
+          "task.put",
+          put,
+        )
+        |> result.try(fn(response) { check_put_accepted(task_id, response.1) })
+      case sent {
+        Ok(Nil) ->
+          Ok(#(
+            "monoid://connector/"
+              <> workspace_id
+              <> "/"
+              <> station.name
+              <> "/"
+              <> task_id,
+            chat_url,
+          ))
+        Error(e) -> {
+          let _ =
+            process.spawn_unlinked(fn() {
+              let _ =
+                call_station_rpc(
+                  hub,
+                  workspace_id,
+                  Some(station.name),
+                  True,
+                  None,
+                  "task.leave",
+                  json.object([#("task", json.string(task_id))]),
+                )
+              Nil
+            })
+          Error(e)
+        }
+      }
+    },
     resolve_chat_url: fn(loop: Loop) {
       case loop.monoid_chat {
         None -> Ok(None)
@@ -1029,7 +1094,12 @@ pub fn monoid_client_with_app_url(
                     False -> Ok(None)
                     True -> {
                       let invite_params =
-                        build_invite_params(loop, task_id, public_url)
+                        build_invite_params(
+                          monoid.chat_title(loop.name),
+                          loop.monoid,
+                          task_id,
+                          public_url,
+                        )
                       use #(st_info, invite_raw) <- result.try(call_station_rpc(
                         hub,
                         ws_id,
