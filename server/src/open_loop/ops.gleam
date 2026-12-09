@@ -6,7 +6,6 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
-import gleam/erlang/process
 import gleam/http.{type Method, Get, Post}
 import gleam/int
 import gleam/json.{type Json}
@@ -1027,9 +1026,7 @@ fn can_access_workspace(ctx: Context, ws_id: String) -> Bool {
 fn require_not_scoped_mcp(ctx: Context) -> Result(Nil, Failure) {
   case ctx.actor {
     ScopedMcp(_, _) ->
-      Error(Forbidden(
-        "scoped MCP tokens cannot manage workspace settings, members, invites, or tokens",
-      ))
+      Error(Forbidden("scoped MCP tokens cannot use this operation"))
     _ -> Ok(Nil)
   }
 }
@@ -1623,6 +1620,7 @@ fn run_recommend_metrics(
   ctx: Context,
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
+  use _ <- result.try(require_not_scoped_mcp(ctx))
   use #(ws_id, _) <- result.try(resolve_workspace_id_from_args(ctx, args))
   use _ <- result.try(authorize_workspace(ctx, ws_id))
   use repo_raw <- result.try(req_string_bounded(args, "repo", 160))
@@ -1657,10 +1655,18 @@ fn run_recommend_metrics(
       error: "",
       monoid_chat: None,
       monoid_chat_url: None,
+      chat_archived: False,
       created_at_ms: now,
       updated_at_ms: now,
     )
-  let _ = recommendations.edit(ctx.recommendations, id, fn(_) { Some(draft) })
+  use _ <- result.try(
+    recommendations.insert(ctx.recommendations, draft)
+    |> result.map_error(fn(_) {
+      Conflict(
+        "This workspace already has 5 pending recommendations. Wait for one to finish and retry.",
+      )
+    }),
+  )
   let title = "Recommend Open Loop metrics · " <> repo
   let prompt =
     "Analyze the GitHub repository "
@@ -1688,31 +1694,22 @@ fn run_recommend_metrics(
     }
     Ok(#(chat, url)) -> {
       let #(_, attached) =
-        recommendations.edit(ctx.recommendations, id, fn(current) {
-          option.map(current, fn(rec) {
+        recommendations.edit(ctx.recommendations, id, fn(rec) {
+          Some(
             recommendations.Recommendation(
               ..rec,
               monoid_chat: Some(chat),
               monoid_chat_url: model.sanitize_http_url(url),
               updated_at_ms: now_ms(),
-            )
-          })
+            ),
+          )
         })
       case attached {
         None -> {
-          archive_recommendation_chat(ctx, Some(chat))
-          Error(Unavailable(
-            "Recommendation capacity was exceeded. Please retry.",
-          ))
+          recommendations.archive_detached_chat(ctx.recommendations, chat)
+          Error(Unavailable("Recommendation expired. Please retry."))
         }
-        Some(rec) -> {
-          // A fast callback can complete before the Station acknowledges task.put.
-          case rec.status == recommendations.Ready {
-            True -> archive_recommendation_chat(ctx, rec.monoid_chat)
-            False -> Nil
-          }
-          Ok(recommendation_response(202, rec))
-        }
+        Some(rec) -> Ok(recommendation_response(202, rec))
       }
     }
   }
@@ -1724,16 +1721,10 @@ fn authorized_recommendation(
 ) -> Result(Recommendation, Failure) {
   use id <- result.try(req_string_bounded(args, "rec_id", 32))
   case recommendations.get(ctx.recommendations, id) {
-    None ->
-      Error(NotFound("Recommendation not found or expired. Run analysis again."))
-    Some(rec) -> {
-      case authorize_workspace(ctx, rec.workspace_id) {
-        Ok(_) -> Ok(rec)
-        Error(NotFound(_)) ->
-          Error(Forbidden("recommendation belongs to another workspace"))
-        Error(err) -> Error(err)
-      }
-    }
+    // Use the same NotFound response as authorize_workspace for nonmembers.
+    None -> Error(NotFound("workspace not found"))
+    Some(rec) ->
+      authorize_workspace(ctx, rec.workspace_id) |> result.map(fn(_) { rec })
   }
 }
 
@@ -1769,9 +1760,9 @@ fn run_submit_recommendation(
   ))
   let now = now_ms()
   let #(before, after) =
-    recommendations.edit(ctx.recommendations, rec.id, fn(current) {
-      case current {
-        Some(latest) if latest.status == recommendations.Pending ->
+    recommendations.edit(ctx.recommendations, rec.id, fn(latest) {
+      case latest.status {
+        recommendations.Pending ->
           Some(
             recommendations.Recommendation(
               ..latest,
@@ -1784,7 +1775,7 @@ fn run_submit_recommendation(
               updated_at_ms: now,
             ),
           )
-        other -> other
+        _ -> Some(latest)
       }
     })
   case before, after {
@@ -1802,7 +1793,6 @@ fn run_submit_recommendation(
           at_ms: now,
         ),
       )
-      archive_recommendation_chat(ctx, ready.monoid_chat)
       Ok(recommendation_response(200, ready))
     }
     _, Some(ready) if ready.status == recommendations.Ready ->
@@ -1810,26 +1800,6 @@ fn run_submit_recommendation(
     _, Some(_) -> Error(Conflict("Recommendation is no longer pending"))
     _, None ->
       Error(NotFound("Recommendation not found or expired. Run analysis again."))
-  }
-}
-
-fn archive_recommendation_chat(ctx: Context, chat: Option(String)) -> Nil {
-  case chat {
-    None -> Nil
-    Some(chat_ref) -> {
-      let _ =
-        process.spawn_unlinked(fn() {
-          case ctx.monoid.archive_chat(chat_ref) {
-            Ok(_) -> Nil
-            Error(err) ->
-              logging.log(
-                logging.Warning,
-                "Recommendation chat cleanup failed: " <> err,
-              )
-          }
-        })
-      Nil
-    }
   }
 }
 
@@ -2605,7 +2575,8 @@ fn is_op_allowed_for_actor(op: Op, actor: Principal) -> Bool {
         | "workspace.token_create"
         | "workspace.token_revoke"
         | "workspace.github_disconnect"
-        | "loop.rebind_chat" -> False
+        | "loop.rebind_chat"
+        | "loop.recommend_metrics" -> False
         _ -> True
       }
     _ -> True

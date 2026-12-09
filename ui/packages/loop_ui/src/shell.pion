@@ -2141,6 +2141,10 @@ fn build_create_analysis(parent : view::View, app : App, mobile : Bool) -> Unit 
 }
 
 fn build_create_dialog(root : view::View, app : App) -> Unit {
+  let mobile = fn() {
+    let width = root.window_w()
+    width > 0.0 && width < 820.0
+  }
   <lg::Sheet
     in={root}
     open_by=>{app.create_open.get()}
@@ -2149,161 +2153,175 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     width={520.0}
     max_height={720.0}
     footer={fn(ft : view::View) -> Unit {
-      let mobile = signals::untracked(fn() { root.window_w() < 820.0 })
-      let pad = if mobile { s0 } else { s4 }
-      let size = if mobile { BtnSize::Touch } else { BtnSize::Sm }
-      <ui::Row in={ft} pad_x={pad} pad_y={pad} gap={s8} align={.Middle} rigid>
-        <ui::Spacer />
-        <DsButton app={app} label=>{"Cancel"} size={size} tone={.Secondary} on_press=>{app.close_create()} />
-        <DsButton app={app} label=>{"Create Loop"} size={size} sheet_footer tone={.Primary} disabled=>{app.is_busy()} on_press=>{app.submit_create()} />
-      </ui::Row>
+      ft.pick(
+        mobile,
+        fn(actions : view::View, narrow : Bool) -> Unit {
+          let pad = if narrow { s0 } else { s4 }
+          let size = if narrow { BtnSize::Touch } else { BtnSize::Sm }
+          <ui::Row in={actions} pad_x={pad} pad_y={pad} gap={s8} align={.Middle} rigid>
+            <ui::Spacer />
+            <DsButton app={app} label=>{"Cancel"} size={size} tone={.Secondary} on_press=>{app.close_create()} />
+            <DsButton app={app} label=>{"Create Loop"} size={size} sheet_footer tone={.Primary} disabled=>{app.is_busy()} on_press=>{app.submit_create()} />
+          </ui::Row>
+        },
+        at_once=true,
+      )
     }}
     children={fn(body : view::View) -> Unit {
-      let mobile = signals::untracked(fn() { root.window_w() < 820.0 })
       let _ = body.max_height(view::Live::By(fn() {
         let height = root.window_h() - 176.0
-        let cap = if mobile { 540.0 } else { 560.0 }
+        let cap = if mobile() { 540.0 } else { 560.0 }
         Some(if height < 160.0 { 160.0 } else if height > cap { cap } else { height })
       }))
       let _ = ui::scroll_box(body, fn(scroll : view::View) -> Unit {
-        <ui::Col
-          in={scroll}
-          pad={s16}
-          gap={s12}
-          children={fn(d : view::View) -> Unit {
-            let _ = d.box(fn(err_v : view::View) -> Unit {
-              err_v.pick(
-                fn() { app.sheet_error.get() != "" },
-                fn(ev : view::View, show : Bool) -> Unit {
-                  if show {
-                    let _ = Words(ev, text=fn() { app.sheet_error.get() }, size=t_sm, weight=500, ink=fn() { pal(app).error }, wrap=true)
-                  }
-                },
-                at_once=true,
-              )
-            })
-            build_create_analysis(d, app, mobile)
-            HLine(d, app)
-            SectionLabel(d, app=app, text="Metrics and strategy")
-            let _ = DsLabeledField(d, app, app.field_name, placeholder="e.g. Checkout Conversion", label="Loop name", touch=mobile)
-            <ui::Row
-              in={d}
+        scroll.pick(
+          mobile,
+          fn(content : view::View, narrow : Bool) -> Unit {
+            build_create_form(content, app, narrow)
+          },
+          at_once=true,
+        )
+      })
+    }}
+  />
+}
+
+fn build_create_form(parent : view::View, app : App, mobile : Bool) -> Unit {
+  <ui::Col
+    in={parent}
+    pad={s16}
+    gap={s12}
+    children={fn(d : view::View) -> Unit {
+      let _ = d.box(fn(err_v : view::View) -> Unit {
+        err_v.pick(
+          fn() { app.sheet_error.get() != "" },
+          fn(ev : view::View, show : Bool) -> Unit {
+            if show {
+              let _ = Words(ev, text=fn() { app.sheet_error.get() }, size=t_sm, weight=500, ink=fn() { pal(app).error }, wrap=true)
+            }
+          },
+          at_once=true,
+        )
+      })
+      build_create_analysis(d, app, mobile)
+      HLine(d, app)
+      SectionLabel(d, app=app, text="Metrics and strategy")
+      let _ = DsLabeledField(d, app, app.field_name, placeholder="e.g. Checkout Conversion", label="Loop name", touch=mobile)
+      <ui::Row
+        in={d}
+        gap={s8}
+        children={fn(r : view::View) -> Unit {
+          let f1 = DsLabeledField(r, app, app.field_metric, placeholder="e.g. conversion_bps", label="Primary metric", touch=mobile)
+          let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let f2 = DsLabeledField(r, app, app.field_unit, placeholder="e.g. bps", label="Unit", touch=mobile)
+          let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        }}
+      />
+      <ui::Row
+        in={d}
+        gap={s8}
+        children={fn(r : view::View) -> Unit {
+          let f1 = DsLabeledField(r, app, app.field_baseline, label="Baseline", touch=mobile)
+          let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let f2 = DsLabeledField(r, app, app.field_target, label="Target", touch=mobile)
+          let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        }}
+      />
+      let _ = DsLabeledControl(d, app, "Primary metric direction", fn(v : view::View) -> Unit {
+        DsSegmentedFilter(v, app, ["Minimize", "Maximize"],
+          selected_idx=fn() { if app.create_primary_direction() == "lower" { 0 } else { 1 } },
+          on_select=fn(idx : Int) { app.primary_direction.set(if idx == 0 { "lower" } else { "higher" }) },
+        )
+      })
+      let _ = d.box(fn(extra_slot : view::View) -> Unit {
+        extra_slot.pick(
+          fn() { app.extra_metrics_rev.get() },
+          fn(ev : view::View, _rev : Int) -> Unit {
+            <ui::Col
+              in={ev}
               gap={s8}
-              children={fn(r : view::View) -> Unit {
-                let f1 = DsLabeledField(r, app, app.field_metric, placeholder="e.g. conversion_bps", label="Primary metric", touch=mobile)
-                let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                let f2 = DsLabeledField(r, app, app.field_unit, placeholder="e.g. bps", label="Unit", touch=mobile)
-                let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              children={fn(ec : view::View) -> Unit {
+                let mut idx = 0
+                while idx < app.extra_metrics.v.length() {
+                  let row_idx = idx
+                  let draft = app.extra_metrics.v[row_idx]
+                  let _ = DsFormCard(ec, app, fn(card : view::View) -> Unit {
+                    <ui::Row in={card} gap={s8} align={.Middle} rigid>
+                      <Words text=>{"Metric \{row_idx + 2}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
+                      <ui::Spacer />
+                      <DsButton
+                        app={app}
+                        label=>{if draft.direction.get() == "lower" { "Minimize" } else { "Maximize" }}
+                        size={.Xs}
+                        tone={.Secondary}
+                        on_press=>{app.toggle_extra_metric_direction(row_idx)}
+                      />
+                      <DsButton
+                        app={app}
+                        label=>{if draft.role.get() == "goal" { "Goal" } else { "Guardrail" }}
+                        size={.Xs}
+                        tone={.Secondary}
+                        on_press=>{app.toggle_extra_metric_role(row_idx)}
+                      />
+                      <DsButton
+                        app={app}
+                        label=>{"Remove"}
+                        size={.Xs}
+                        tone={.Tertiary}
+                        on_press=>{app.remove_extra_metric(row_idx)}
+                      />
+                    </ui::Row>
+                    <ui::Row
+                      in={card}
+                      gap={s8}
+                      children={fn(r : view::View) -> Unit {
+                        let f1 = DsLabeledField(r, app, draft.field_name, placeholder="Metric name (e.g. error_rate_bps)", label="Metric", touch=mobile)
+                        let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                        let f2 = DsLabeledField(r, app, draft.field_unit, placeholder="Unit", label="Unit", touch=mobile)
+                        let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      }}
+                    />
+                    <ui::Row
+                      in={card}
+                      gap={s8}
+                      children={fn(r : view::View) -> Unit {
+                        let f1 = DsLabeledField(r, app, draft.field_baseline, label="Baseline", touch=mobile)
+                        let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                        let f2 = DsLabeledField(r, app, draft.field_target, label="Target / bound", touch=mobile)
+                        let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      }}
+                    />
+                  })
+                  idx = idx + 1
+                }
+                <ui::Row in={ec} rigid>
+                  <DsButton app={app} label=>{"+ Add Metric"} size={.Xs} tone={.Secondary} on_press=>{app.add_extra_metric()} />
+                </ui::Row>
               }}
             />
-            <ui::Row
-              in={d}
-              gap={s8}
-              children={fn(r : view::View) -> Unit {
-                let f1 = DsLabeledField(r, app, app.field_baseline, label="Baseline", touch=mobile)
-                let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                let f2 = DsLabeledField(r, app, app.field_target, label="Target", touch=mobile)
-                let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              }}
-            />
-            let _ = DsLabeledControl(d, app, "Primary metric direction", fn(v : view::View) -> Unit {
-              DsSegmentedFilter(v, app, ["Minimize", "Maximize"],
-                selected_idx=fn() { if app.create_primary_direction() == "lower" { 0 } else { 1 } },
-                on_select=fn(idx : Int) { app.primary_direction.set(if idx == 0 { "lower" } else { "higher" }) },
-              )
-            })
-            let _ = d.box(fn(extra_slot : view::View) -> Unit {
-              extra_slot.pick(
-                fn() { app.extra_metrics_rev.get() },
-                fn(ev : view::View, _rev : Int) -> Unit {
-                  <ui::Col
-                    in={ev}
-                    gap={s8}
-                    children={fn(ec : view::View) -> Unit {
-                      let mut idx = 0
-                      while idx < app.extra_metrics.v.length() {
-                        let row_idx = idx
-                        let draft = app.extra_metrics.v[row_idx]
-                        let _ = DsFormCard(ec, app, fn(card : view::View) -> Unit {
-                          <ui::Row in={card} gap={s8} align={.Middle} rigid>
-                            <Words text=>{"Metric \{row_idx + 2}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
-                            <ui::Spacer />
-                            <DsButton
-                              app={app}
-                              label=>{if draft.direction.get() == "lower" { "Minimize" } else { "Maximize" }}
-                              size={.Xs}
-                              tone={.Secondary}
-                              on_press=>{app.toggle_extra_metric_direction(row_idx)}
-                            />
-                            <DsButton
-                              app={app}
-                              label=>{if draft.role.get() == "goal" { "Goal" } else { "Guardrail" }}
-                              size={.Xs}
-                              tone={.Secondary}
-                              on_press=>{app.toggle_extra_metric_role(row_idx)}
-                            />
-                            <DsButton
-                              app={app}
-                              label=>{"Remove"}
-                              size={.Xs}
-                              tone={.Tertiary}
-                              on_press=>{app.remove_extra_metric(row_idx)}
-                            />
-                          </ui::Row>
-                          <ui::Row
-                            in={card}
-                            gap={s8}
-                            children={fn(r : view::View) -> Unit {
-                              let f1 = DsLabeledField(r, app, draft.field_name, placeholder="Metric name (e.g. error_rate_bps)", label="Metric", touch=mobile)
-                              let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                              let f2 = DsLabeledField(r, app, draft.field_unit, placeholder="Unit", label="Unit", touch=mobile)
-                              let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                            }}
-                          />
-                          <ui::Row
-                            in={card}
-                            gap={s8}
-                            children={fn(r : view::View) -> Unit {
-                              let f1 = DsLabeledField(r, app, draft.field_baseline, label="Baseline", touch=mobile)
-                              let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                              let f2 = DsLabeledField(r, app, draft.field_target, label="Target / bound", touch=mobile)
-                              let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                            }}
-                          />
-                        })
-                        idx = idx + 1
-                      }
-                      <ui::Row in={ec} rigid>
-                        <DsButton app={app} label=>{"+ Add Metric"} size={.Xs} tone={.Secondary} on_press=>{app.add_extra_metric()} />
-                      </ui::Row>
-                    }}
-                  />
-                },
-                at_once=true,
-              )
-            })
-            let _ = DsLabeledField(d, app, app.field_cadence, placeholder="300 (0 = manual)", label="Check interval (seconds)", touch=mobile)
-            let _ = DsLabeledControl(d, app, "Merge mode", fn(v : view::View) -> Unit {
-              DsSegmentedFilter(v, app, ["Auto-merge", "Manual"],
-                selected_idx=fn() { if app.create_merge_policy.get() == "manual" { 1 } else { 0 } },
-                on_select=fn(idx : Int) { app.set_create_merge_policy(if idx == 1 { "manual" } else { "auto" }) },
-              )
-            })
-            let methods = ["squash", "rebase", "merge"]
-            let _ = DsLabeledControl(d, app, "Merge method", fn(v : view::View) -> Unit {
-              DsSegmentedFilter(v, app, ["Squash", "Rebase", "Merge"],
-                selected_idx=fn() {
-                  match app.create_merge_method.get() {
-                    "rebase" => 1
-                    "merge" => 2
-                    _ => 0
-                  }
-                },
-                on_select=fn(idx : Int) { app.create_merge_method.set(methods[idx]) },
-              )
-            })
-          }}
-        />
+          },
+          at_once=true,
+        )
+      })
+      let _ = DsLabeledField(d, app, app.field_cadence, placeholder="300 (0 = manual)", label="Check interval (seconds)", touch=mobile)
+      let _ = DsLabeledControl(d, app, "Merge mode", fn(v : view::View) -> Unit {
+        DsSegmentedFilter(v, app, ["Auto-merge", "Manual"],
+          selected_idx=fn() { if app.create_merge_policy.get() == "manual" { 1 } else { 0 } },
+          on_select=fn(idx : Int) { app.set_create_merge_policy(if idx == 1 { "manual" } else { "auto" }) },
+        )
+      })
+      let methods = ["squash", "rebase", "merge"]
+      let _ = DsLabeledControl(d, app, "Merge method", fn(v : view::View) -> Unit {
+        DsSegmentedFilter(v, app, ["Squash", "Rebase", "Merge"],
+          selected_idx=fn() {
+            match app.create_merge_method.get() {
+              "rebase" => 1
+              "merge" => 2
+              _ => 0
+            }
+          },
+          on_select=fn(idx : Int) { app.create_merge_method.set(methods[idx]) },
+        )
       })
     }}
   />

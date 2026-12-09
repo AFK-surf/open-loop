@@ -8,6 +8,7 @@ import "json"
 import "loop_core"
 import "signals"
 import "ui"
+import "utf16"
 
 pub struct CreateMetricSpec {
   pub name : String
@@ -1417,8 +1418,9 @@ pub fn App::create_primary_direction(self : App) -> String {
 
 pub fn App::repo_suggestions(self : App, query : String) -> Array[loop_core::GitHubRepoItem] {
   let matches : Array[loop_core::GitHubRepoItem] = []
+  let folded_query = utf16::to_lower(query)
   for repo in self.workspace_repos.v {
-    if repo.full_name.contains(query) {
+    if repo.full_name != query && utf16::to_lower(repo.full_name).contains(folded_query) {
       matches.push(repo)
       if matches.length() == 6 {
         break

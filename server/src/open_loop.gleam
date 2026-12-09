@@ -291,8 +291,11 @@ fn start_server() -> Nil {
   case
     sup1
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(recommendations.supervised(rec_name))
     |> supervisor.add(connector.supervised(data_dir, connector_name))
+    |> supervisor.add(recommendations.supervised(
+      rec_name,
+      monoid_client.archive_chat,
+    ))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(worker_sup_name))
     |> supervisor.add(

@@ -121,8 +121,11 @@ fn start_test_ctx_full(
     |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(recommendations.supervised(rec_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(recommendations.supervised(
+      rec_name,
+      monoid_client.archive_chat,
+    ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -2821,7 +2824,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
       "gh:1",
     )
 
-  // GlobalToken tools/list returns all 33 tools; ScopedMcp (ol_mcp_* and ol_conn_*) returns 24 filtered tools
+  // Check the complete tool list and the restricted lists for both scoped token types.
   let list_body =
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
   let g_list_resp =
@@ -2842,6 +2845,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
   assert list.contains(g_tools, "workspace_create")
   assert list.contains(g_tools, "workspace_invite_preview")
   assert list.contains(g_tools, "loop_rebind_chat")
+  assert list.contains(g_tools, "loop_recommend_metrics")
 
   let m_list_resp =
     http_req(ctx, ghttp.Post, "/mcp", list_body, [
@@ -2857,7 +2861,10 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(m_tools) == 28
+  assert list.length(m_tools) == 27
+  assert !list.contains(m_tools, "loop_recommend_metrics")
+  assert list.contains(m_tools, "loop_recommendation_get")
+  assert list.contains(m_tools, "loop_recommendation_submit")
   assert !list.contains(m_tools, "workspace_create")
   assert !list.contains(m_tools, "workspace_token_create")
   assert list.contains(m_tools, "workspace_list")
@@ -2879,7 +2886,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(c_tools) == 28
+  assert c_tools == m_tools
   let c_rest_denied =
     http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
       #("authorization", "Bearer " <> conn_tok),
@@ -3533,8 +3540,11 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
     |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(recommendations.supervised(rec_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(recommendations.supervised(
+      rec_name,
+      monoid.local_client().archive_chat,
+    ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -4293,8 +4303,11 @@ pub fn github_app_install_without_code_chains_oauth_test() {
     |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
-    |> supervisor.add(recommendations.supervised(rec_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(recommendations.supervised(
+      rec_name,
+      monoid.local_client().archive_chat,
+    ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
     |> supervisor.add(registry.worker_supervisor_spec(sup_name))
     |> supervisor.start
@@ -4504,7 +4517,14 @@ pub fn agent_metric_recommendation_roundtrip_test() {
       monoid,
       vcs.dry_run_vcs_provider(),
     )
-  let ctx = ops.Context(..base_ctx, connector: conn.data)
+  let auth_config =
+    auth.AuthConfig(
+      ..base_ctx.auth,
+      github_client_id: Some("test-client-id"),
+      github_client_secret: Some("test-client-secret"),
+      github_allow_any: True,
+    )
+  let ctx = ops.Context(..base_ctx, connector: conn.data, auth: auth_config)
   let assert Ok(ws) = workspace.create(ctx.workspaces, "Acme", "gh:1", "alex")
   let assert Ok(other) =
     workspace.create(ctx.workspaces, "Other", "gh:2", "sam")
@@ -4532,6 +4552,10 @@ pub fn agent_metric_recommendation_roundtrip_test() {
       "Other MCP",
       "gh:2",
     )
+  let creator_headers = [
+    #("authorization", "Bearer admin-test"),
+    ..json_headers()
+  ]
   let headers = [
     #("authorization", "Bearer " <> scoped_token),
     ..json_headers()
@@ -4542,8 +4566,30 @@ pub fn agent_metric_recommendation_roundtrip_test() {
   ]
   let path = "/api/v1/loops/recommendations"
   let body =
-    "{\"repo\":\"acme/editor\",\"base_branch\":\"trunk\",\"goal\":\"Reduce 200-block frame latency\"}"
-  let offline = http_req(ctx, ghttp.Post, path, body, headers)
+    "{\"workspace_id\":\""
+    <> ws.id
+    <> "\",\"repo\":\"acme/editor\",\"base_branch\":\"trunk\",\"goal\":\"Reduce 200-block frame latency\"}"
+  assert http_req(ctx, ghttp.Post, path, body, headers).status == 403
+  let call =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_recommend_metrics\",\"arguments\":"
+    <> body
+    <> "}}"
+  list.each([scoped_token, connector_token], fn(token) {
+    let denied =
+      http_req(ctx, ghttp.Post, "/mcp", call, [
+        #("authorization", "Bearer " <> token),
+        ..json_headers()
+      ])
+    assert denied.status == 200
+    let denied_body = simulate.read_body(denied)
+    assert json.parse(
+        denied_body,
+        decode.at(["result", "isError"], decode.bool),
+      )
+      == Ok(True)
+    assert string.contains(denied_body, "forbidden")
+  })
+  let offline = http_req(ctx, ghttp.Post, path, body, creator_headers)
   assert offline.status == 503
   assert string.contains(
     simulate.read_body(offline),
@@ -4571,7 +4617,7 @@ pub fn agent_metric_recommendation_roundtrip_test() {
   let dispatch = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
-      let accepted = http_req(ctx, ghttp.Post, path, body, headers)
+      let accepted = http_req(ctx, ghttp.Post, path, body, creator_headers)
       process.send(dispatch, #(accepted.status, simulate.read_body(accepted)))
     })
   let assert Ok(invite) = ws_recv_text_erl(sock, 3000)
@@ -4619,6 +4665,26 @@ pub fn agent_metric_recommendation_roundtrip_test() {
     == Ok("https://monoid.example.com/chats/demo")
 
   let item_path = path <> "/" <> rec_id
+  let other_user_headers = [
+    #(
+      "cookie",
+      auth.session_cookie_name
+        <> "="
+        <> auth.mint_session_cookie(
+        auth_config,
+        "gh:2",
+        "sam",
+        "github",
+        auth.now_ms() / 1000,
+      ),
+    ),
+  ]
+  let hidden = http_req(ctx, ghttp.Get, item_path, "", other_user_headers)
+  let missing =
+    http_req(ctx, ghttp.Get, path <> "/rec_missing", "", other_user_headers)
+  assert hidden.status == 404
+  assert missing.status == 404
+  assert simulate.read_body(hidden) == simulate.read_body(missing)
   let recommendation =
     "{\"name\":\"Editor latency\",\"metrics\":["
     <> "{\"name\":\"frame_p95\",\"unit\":\"us\",\"baseline_value\":12000,\"target_value\":9000,\"direction\":\"lower\",\"role\":\"goal\"},"
@@ -4636,8 +4702,19 @@ pub fn agent_metric_recommendation_roundtrip_test() {
       headers,
     ).status
     == 400
-  assert http_req(ctx, ghttp.Post, item_path, recommendation, headers).status
-    == 200
+  let submit_call =
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_recommendation_submit\",\"arguments\":{\"rec_id\":\""
+    <> rec_id
+    <> "\","
+    <> string.drop_start(recommendation, 1)
+    <> "}}"
+  let submitted = http_req(ctx, ghttp.Post, "/mcp", submit_call, headers)
+  assert submitted.status == 200
+  assert json.parse(
+      simulate.read_body(submitted),
+      decode.at(["result", "isError"], decode.bool),
+    )
+    == Ok(False)
 
   let loaded = http_req(ctx, ghttp.Get, item_path, "", headers)
   assert loaded.status == 200
@@ -4687,6 +4764,122 @@ pub fn agent_metric_recommendation_roundtrip_test() {
     == 200
   assert process.receive(events_sub, 50) == Error(Nil)
   ws_close_erl(sock)
+  let _ = remove_dir_erl(data_dir)
+}
+
+pub fn recommendation_pending_quota_test() {
+  let started = process.new_subject()
+  let client =
+    monoid.MonoidClient(..monoid.local_client(), create_chat: fn(ws, id, _, _) {
+      process.send(started, ws)
+      Ok(#("monoid://test/" <> id, None))
+    })
+  let #(ctx, data_dir) =
+    start_test_ctx_custom(
+      Some("admin-test"),
+      client,
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(first) =
+    workspace.create(ctx.workspaces, "Acme", "gh:1", "alex")
+  let assert Ok(second) =
+    workspace.create(ctx.workspaces, "Other", "gh:2", "sam")
+  let recommend = fn(ws_id) {
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/recommendations",
+      "{\"workspace_id\":\""
+        <> ws_id
+        <> "\",\"repo\":\"acme/editor\",\"goal\":\"Reduce latency\"}",
+      [#("authorization", "Bearer admin-test"), ..json_headers()],
+    ).status
+  }
+  let results = process.new_subject()
+  let requests = list.repeat(Nil, 8)
+  list.each(requests, fn(_) {
+    let _ =
+      process.spawn_unlinked(fn() { process.send(results, recommend(first.id)) })
+  })
+  let statuses =
+    list.map(requests, fn(_) {
+      let assert Ok(status) = process.receive(results, 3000)
+      status
+    })
+  assert list.count(statuses, fn(status) { status == 202 }) == 5
+  assert list.count(statuses, fn(status) { status == 409 }) == 3
+  list.each(list.repeat(Nil, 5), fn(_) {
+    assert process.receive(started, 1000) == Ok(first.id)
+  })
+  // Rejections never start another Station chat or spend the other tenant's quota.
+  assert recommend(second.id) == 202
+  assert process.receive(started, 1000) == Ok(second.id)
+  let _ = remove_dir_erl(data_dir)
+}
+
+fn recommendation_draft(
+  id: String,
+  workspace_id: String,
+  status: recommendations.Status,
+  at: Int,
+) -> recommendations.Recommendation {
+  recommendations.Recommendation(
+    id:,
+    workspace_id:,
+    repo: "acme/editor",
+    base_branch: "main",
+    goal: "Reduce latency",
+    status:,
+    suggested_name: "",
+    metrics: [],
+    cadence_seconds: None,
+    merge_method: None,
+    rationale: "",
+    error: "",
+    monoid_chat: Some(id),
+    monoid_chat_url: None,
+    chat_archived: False,
+    created_at_ms: at,
+    updated_at_ms: at,
+  )
+}
+
+pub fn recommendation_eviction_and_expiry_test() {
+  let archived = process.new_subject()
+  let client =
+    monoid.MonoidClient(..monoid.local_client(), archive_chat: fn(chat) {
+      process.send(archived, chat)
+      Ok(Nil)
+    })
+  let #(ctx, data_dir) =
+    start_test_ctx_custom(None, client, vcs.dry_run_vcs_provider())
+  let store = ctx.recommendations
+  let now = auth.now_ms()
+  let insert = fn(id, workspace_id, status, at) {
+    assert recommendations.insert(
+        store,
+        recommendation_draft(id, workspace_id, status, at),
+      )
+      == Ok(Nil)
+  }
+  insert("other_older", "ws_other", recommendations.Ready, now - 3000)
+  insert("acme_pending", "ws_acme", recommendations.Pending, now - 2000)
+  insert("acme_oldest_completed", "ws_acme", recommendations.Ready, now - 1000)
+  let newer =
+    list.index_map(list.repeat(Nil, 18), fn(_, index) {
+      let id = "acme_ready_" <> int.to_string(index)
+      insert(id, "ws_acme", recommendations.Ready, now)
+      id
+    })
+  insert("acme_new", "ws_acme", recommendations.Pending, now)
+  assert recommendations.get(store, "acme_oldest_completed") == None
+  assert process.receive(archived, 1000) == Ok("acme_oldest_completed")
+  list.each(["other_older", "acme_pending", "acme_new", ..newer], fn(id) {
+    let assert Some(_) = recommendations.get(store, id)
+  })
+  insert("expired", "ws_other", recommendations.Pending, now - 1_800_001)
+  assert recommendations.get(store, "expired") == None
+  assert process.receive(archived, 1000) == Ok("expired")
   let _ = remove_dir_erl(data_dir)
 }
 
