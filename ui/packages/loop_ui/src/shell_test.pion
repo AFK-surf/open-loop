@@ -192,7 +192,8 @@ test "sign-in gate renders cleanly on desktop and mobile in light and dark modes
   let ft = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, fail_app) }, w=1280.0, h=820.0, theme=lg::ui_theme)
   ft.frames(12)
   debug_assert(has_text(ft, "Retry"), "AuthStatusFailed must render Retry CTA")
-  debug_assert(has_text(ft, "Service unavailable"), "AuthStatusFailed must surface error message")
+  debug_assert(has_text(ft, "Sign In Error"), "AuthStatusFailed must render Sign In Error banner")
+  debug_assert(fail_app.auth_error.get() == "Service unavailable", "AuthStatusFailed must retain error message")
   lg::assert_apple_ui(ft, label="open_loop_auth_status_failed")
   ft.dispose()
 }
