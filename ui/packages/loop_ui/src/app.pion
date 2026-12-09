@@ -962,7 +962,7 @@ pub fn App::close_create(self : App) -> Unit {
 }
 
 pub fn App::add_extra_metric(self : App) -> Unit {
-  if self.extra_metrics.v.length() >= 19 {
+  if self.extra_metrics.v.length() >= 255 {
     return
   }
   let draft = CreateMetricDraft::{
@@ -1294,9 +1294,9 @@ pub fn App::submit_create(self : App) -> Unit {
     }
   }
   let cadence = match parse_i64_strict(self.field_cadence.text()) {
-    Some(v) if v == 0L || (v >= 30L && v <= 86400L) => v
+    Some(v) if v == 0L || (v >= 30L && v <= 31536000L) => v
     _ => {
-      self.sheet_error.set("Check interval must be 0 (manual) or 30..86400 seconds.")
+      self.sheet_error.set("Check interval must be 0 (manual) or 30..31536000 seconds.")
       return
     }
   }

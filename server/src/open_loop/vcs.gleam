@@ -1,4 +1,4 @@
-//// VcsProvider port: pull request creation, status observation, and automated squash merge.
+//// VcsProvider port: pull request creation, status observation, and automated PR merge.
 
 import gleam/bit_array
 import gleam/crypto
@@ -16,6 +16,7 @@ import gleam/string
 import gleam/uri
 import logging
 import open_loop/github_app.{type GitHubApp}
+import open_loop/model.{type MergeMethod}
 import open_loop/workspace.{type WorkspaceStore}
 
 pub type OpenPrSpec {
@@ -73,8 +74,14 @@ pub type VcsProvider {
     open_pr: fn(String, OpenPrSpec) -> Result(OpenedPr, String),
     get_pr_status: fn(String, String, Int) -> Result(PrStatus, String),
     get_checks_status: fn(String, String, String) -> Result(ChecksState, String),
-    merge_pr: fn(String, String, Option(Int), String, Option(String)) ->
-      Result(MergeOutcome, String),
+    merge_pr: fn(
+      String,
+      String,
+      Option(Int),
+      MergeMethod,
+      String,
+      Option(String),
+    ) -> Result(MergeOutcome, String),
   )
 }
 
@@ -125,7 +132,7 @@ fn strip_trailing_slash(url: String) -> String {
   }
 }
 
-/// Real GitHub REST API v3 provider (open PR, poll status, paginated check-runs, and automated squash merge).
+/// Real GitHub REST API v3 provider (open PR, poll status, paginated check-runs, and automated PR merge).
 /// By default (`allow_no_ci = False`), requires at least 1 passing check-run or commit status before auto-merge.
 pub fn github_provider(token: String, api_base: String) -> VcsProvider {
   github_provider_with_options(token, api_base, False)
@@ -398,7 +405,14 @@ fn github_provider_with_resolver(
     },
     get_pr_status: get_status,
     get_checks_status: get_checks,
-    merge_pr: fn(ws_id, repo, pr_number, commit_title, expected_head_sha) {
+    merge_pr: fn(
+      ws_id,
+      repo,
+      pr_number,
+      merge_method,
+      commit_title,
+      expected_head_sha,
+    ) {
       use pr_num <- result.try(case pr_number {
         Some(n) -> Ok(n)
         None -> Error("missing GitHub PR number for merge")
@@ -414,10 +428,17 @@ fn github_provider_with_resolver(
       use req0 <- result.try(
         request.to(url) |> result.replace_error("invalid GitHub URL"),
       )
-      let base_fields = [
-        #("merge_method", json.string("squash")),
-        #("commit_title", json.string(commit_title)),
-      ]
+      let method_field = #(
+        "merge_method",
+        json.string(model.merge_method_to_string(merge_method)),
+      )
+      let base_fields = case merge_method {
+        model.Rebase -> [method_field]
+        model.Squash | model.Merge -> [
+          method_field,
+          #("commit_title", json.string(commit_title)),
+        ]
+      }
       let fields = case expected_head_sha {
         Some(sha) if sha != "" -> [#("sha", json.string(sha)), ..base_fields]
         _ -> base_fields
@@ -743,7 +764,14 @@ pub fn unconfigured_vcs_provider() -> VcsProvider {
     get_checks_status: fn(_ws_id, _repo, _sha) {
       Error("GitHub integration is not configured on this server")
     },
-    merge_pr: fn(_ws_id, _repo, _pr_number, _commit_title, _expected_sha) {
+    merge_pr: fn(
+      _ws_id,
+      _repo,
+      _pr_number,
+      _merge_method,
+      _commit_title,
+      _expected_sha,
+    ) {
       Error("GitHub integration is not configured on this server")
     },
   )
@@ -776,7 +804,14 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
       ))
     },
     get_checks_status: fn(_ws_id, _repo, _sha) { Ok(ChecksPassed) },
-    merge_pr: fn(_ws_id, repo, _pr_number, commit_title, _expected_sha) {
+    merge_pr: fn(
+      _ws_id,
+      repo,
+      _pr_number,
+      _merge_method,
+      commit_title,
+      _expected_sha,
+    ) {
       let digest =
         crypto.hash(crypto.Sha256, <<{ repo <> ":" <> commit_title }:utf8>>)
       let sha =

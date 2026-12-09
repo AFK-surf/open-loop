@@ -51,8 +51,24 @@ pub type Context {
   )
 }
 
+const narrative_max_length = 65_536
+
+const title_max_length = 500
+
+const loop_name_max_length = 300
+
+const pr_url_max_length = 2048
+
+const signal_source_max_length = 64
+
+const max_cycles_limit = 1_000_000
+
+const max_cadence_seconds = 31_536_000
+
 pub type ParamType {
   Str
+  StrMax(max_len: Int)
+  EnumStr(values: List(String))
   IntType
   BoolType
   ObjType
@@ -153,7 +169,15 @@ pub fn all() -> List(Op) {
       path: "/api/v1/workspaces",
       success_status: 201,
       summary: "Create a new equal-member workspace",
-      params: [Param("name", Body, Str, True, "Workspace display name")],
+      params: [
+        Param(
+          "name",
+          Body,
+          StrMax(workspace.max_name_length),
+          True,
+          "Workspace display name",
+        ),
+      ],
       run: run_workspace_create,
     ),
     Op(
@@ -195,7 +219,13 @@ pub fn all() -> List(Op) {
       summary: "Rename a workspace (any equal member)",
       params: [
         Param("workspace_id", Path, Str, True, "Workspace identifier"),
-        Param("name", Body, Str, True, "New workspace name"),
+        Param(
+          "name",
+          Body,
+          StrMax(workspace.max_name_length),
+          True,
+          "New workspace name",
+        ),
       ],
       run: run_workspace_rename,
     ),
@@ -334,7 +364,13 @@ pub fn all() -> List(Op) {
           False,
           "Optional target workspace ID (for multi-workspace tokens/sessions; must match token scope for ol_mcp_* / ol_conn_*)",
         ),
-        Param("name", Body, Str, True, "Human-readable loop name"),
+        Param(
+          "name",
+          Body,
+          StrMax(loop_name_max_length),
+          True,
+          "Human-readable loop name",
+        ),
         Param("repo", Body, Str, True, "Target repository (owner/name)"),
         Param(
           "base_branch",
@@ -348,26 +384,26 @@ pub fn all() -> List(Op) {
           Body,
           Str,
           False,
-          "Built-in template: latency, security, accessibility, reliability, or custom",
+          "Built-in templates: latency, security, accessibility, and reliability; defaults to custom, including for unrecognized names",
         ),
         Param(
           "metrics",
           Body,
           MetricsListType,
           False,
-          "List of 1-20 metric dimensions ({name, unit?, baseline_value, target_value, direction?: lower|higher, role?: goal|guardrail}); omit to use single-metric shorthand fields",
+          "List of 1–256 metric dimensions ({name up to 256 characters, unit? up to 64 characters, baseline_value, target_value, direction?: lower|higher, role?: goal|guardrail}); omit to use single-metric shorthand fields",
         ),
         Param(
           "metric_name",
           Body,
-          Str,
+          StrMax(model.max_metric_name_length),
           False,
           "Primary metric identifier (single-metric shorthand when 'metrics' is omitted)",
         ),
         Param(
           "metric_unit",
           Body,
-          Str,
+          StrMax(model.max_metric_unit_length),
           False,
           "Optional display unit for metric values (e.g. ms, bps, %, KB, count)",
         ),
@@ -397,14 +433,14 @@ pub fn all() -> List(Op) {
           Body,
           IntType,
           False,
-          "Maximum autonomous cycles (default 10)",
+          "Maximum autonomous cycles, 1..1000000 (default 10)",
         ),
         Param(
           "cadence_seconds",
           Body,
           IntType,
           False,
-          "Autonomous tick cadence in seconds (0 = manual advance, 1..86400 = 24/7 loop)",
+          "Autonomous tick cadence in seconds (0 = manual advance, 30..31536000 in live mode, 1..31536000 in dry-run mode)",
         ),
         Param(
           "merge_policy",
@@ -412,6 +448,13 @@ pub fn all() -> List(Op) {
           Str,
           False,
           "PR merge policy: auto (default, fully autonomous) or manual",
+        ),
+        Param(
+          "merge_method",
+          Body,
+          EnumStr(["squash", "rebase", "merge"]),
+          False,
+          "GitHub PR merge method (default squash)",
         ),
         Param(
           "monoid_station",
@@ -506,11 +549,17 @@ pub fn all() -> List(Op) {
         Param(
           "source",
           Body,
-          Str,
+          StrMax(signal_source_max_length),
           False,
-          "Signal source (agent, webhook, github, cli, mcp, custom; default agent)",
+          "Non-empty printable source identifier (default agent)",
         ),
-        Param("summary", Body, Str, True, "Concise signal summary"),
+        Param(
+          "summary",
+          Body,
+          StrMax(narrative_max_length),
+          True,
+          "Signal summary",
+        ),
         Param(
           "metric_value",
           Body,
@@ -564,18 +613,24 @@ pub fn all() -> List(Op) {
       summary: "Submit an improvement suggestion from the loop's Monoid chat agent",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
-        Param("title", Body, Str, True, "Concise improvement proposal title"),
+        Param(
+          "title",
+          Body,
+          StrMax(title_max_length),
+          True,
+          "Concise improvement proposal title",
+        ),
         Param(
           "rationale",
           Body,
-          Str,
+          StrMax(narrative_max_length),
           True,
           "Root-cause analysis from signals and Loop Memory",
         ),
         Param(
           "expected_impact",
           Body,
-          Str,
+          StrMax(narrative_max_length),
           True,
           "Expected quantitative movement toward the metric target",
         ),
@@ -635,9 +690,27 @@ pub fn all() -> List(Op) {
           False,
           "Optional suggestion ID (defaults to latest suggestion in current cycle)",
         ),
-        Param("title", Body, Str, True, "Concise engineering plan title"),
-        Param("summary", Body, Str, True, "Concrete change summary"),
-        Param("tradeoffs", Body, Str, False, "Risks and tradeoffs"),
+        Param(
+          "title",
+          Body,
+          StrMax(title_max_length),
+          True,
+          "Concise engineering plan title",
+        ),
+        Param(
+          "summary",
+          Body,
+          StrMax(narrative_max_length),
+          True,
+          "Concrete change summary",
+        ),
+        Param(
+          "tradeoffs",
+          Body,
+          StrMax(narrative_max_length),
+          False,
+          "Risks and tradeoffs",
+        ),
         Param(
           "files_scope",
           Body,
@@ -648,7 +721,7 @@ pub fn all() -> List(Op) {
         Param(
           "verification_plan",
           Body,
-          Str,
+          StrMax(narrative_max_length),
           True,
           "How the agent will verify the fix before opening a PR",
         ),
@@ -688,7 +761,13 @@ pub fn all() -> List(Op) {
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
         Param("run_id", Path, Str, True, "Build run identifier"),
-        Param("pr_url", Body, Str, True, "Pull request URL"),
+        Param(
+          "pr_url",
+          Body,
+          StrMax(pr_url_max_length),
+          True,
+          "Pull request URL",
+        ),
         Param("pr_number", Body, IntType, False, "Optional pull request number"),
         Param(
           "head_sha",
@@ -700,16 +779,16 @@ pub fn all() -> List(Op) {
         Param(
           "test_summary",
           Body,
-          Str,
+          StrMax(narrative_max_length),
           False,
-          "Concise verification summary from the agent",
+          "Verification summary from the agent",
         ),
         Param(
           "log_excerpt",
           Body,
-          Str,
+          StrMax(narrative_max_length),
           False,
-          "Optional short excerpt of test/build output",
+          "Optional excerpt of test/build output",
         ),
       ],
       run: run_report_pr,
@@ -729,7 +808,7 @@ pub fn all() -> List(Op) {
           Body,
           Str,
           False,
-          "Optional existing merge commit SHA; omit to squash-merge directly",
+          "Optional existing merge commit SHA; omit to merge via the loop's configured method",
         ),
       ],
       run: run_record_merge,
@@ -756,14 +835,14 @@ pub fn all() -> List(Op) {
         Param(
           "learning",
           Body,
-          Str,
+          StrMax(narrative_max_length),
           True,
           "Root-cause learning to store in Loop Memory",
         ),
         Param(
           "next_action",
           Body,
-          Str,
+          StrMax(narrative_max_length),
           True,
           "Recommended next action or convergence note",
         ),
@@ -1035,7 +1114,11 @@ fn run_workspace_create(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use _ <- result.try(require_not_scoped_mcp(ctx))
-  use name <- result.try(req_string_bounded(args, "name", 80))
+  use name <- result.try(req_string_bounded(
+    args,
+    "name",
+    workspace.max_name_length,
+  ))
   let #(creator_id, creator_login) = case ctx.actor {
     User(uid, login) -> #(uid, login)
     _ -> #("", "")
@@ -1069,7 +1152,11 @@ fn run_workspace_rename(
   use _ <- result.try(require_not_scoped_mcp(ctx))
   use ws_id <- result.try(req_string_bounded(args, "workspace_id", 96))
   use _ <- result.try(authorize_workspace(ctx, ws_id))
-  use name <- result.try(req_string_bounded(args, "name", 80))
+  use name <- result.try(req_string_bounded(
+    args,
+    "name",
+    workspace.max_name_length,
+  ))
   use updated <- result.try(
     workspace.rename(ctx.workspaces, ws_id, name)
     |> result.map_error(map_ws_error),
@@ -1371,7 +1458,7 @@ fn run_loop_create(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use #(ws_id, _) <- result.try(resolve_workspace_id_from_args(ctx, args))
-  use name <- result.try(req_string_bounded(args, "name", 120))
+  use name <- result.try(req_string_bounded(args, "name", loop_name_max_length))
   use repo_raw <- result.try(req_string_bounded(args, "repo", 160))
   use repo <- result.try(
     model.validate_repo(repo_raw) |> result.map_error(InvalidArgument),
@@ -1384,16 +1471,16 @@ fn run_loop_create(
   )
   use template_opt <- result.try(opt_string(args, "template"))
   let template_str = template_opt |> option.unwrap("custom")
-  use template <- result.try(
-    model.template_from_string(template_str)
-    |> result.map_error(InvalidArgument),
-  )
+  let template = model.template_from_string(template_str)
   use validated_metrics <- result.try(parse_create_metrics(args, template))
   use max_cycles_opt <- result.try(opt_int(args, "max_cycles"))
   let max_cycles = max_cycles_opt |> option.unwrap(10)
-  use _ <- result.try(case max_cycles > 0 && max_cycles <= 1000 {
+  use _ <- result.try(case max_cycles > 0 && max_cycles <= max_cycles_limit {
     True -> Ok(Nil)
-    False -> Error(InvalidArgument("max_cycles must be between 1 and 1000"))
+    False ->
+      Error(InvalidArgument(
+        "max_cycles must be between 1 and " <> int.to_string(max_cycles_limit),
+      ))
   })
   use cadence_opt <- result.try(opt_int(args, "cadence_seconds"))
   let cadence_seconds = cadence_opt |> option.unwrap(0)
@@ -1404,14 +1491,17 @@ fn run_loop_create(
   use _ <- result.try(
     case
       cadence_seconds == 0
-      || { cadence_seconds >= min_cadence && cadence_seconds <= 86_400 }
+      || {
+        cadence_seconds >= min_cadence && cadence_seconds <= max_cadence_seconds
+      }
     {
       True -> Ok(Nil)
       False ->
         Error(InvalidArgument(
           "cadence_seconds must be 0 (manual) or between "
           <> int.to_string(min_cadence)
-          <> " and 86400",
+          <> " and "
+          <> int.to_string(max_cadence_seconds),
         ))
     },
   )
@@ -1420,6 +1510,13 @@ fn run_loop_create(
     merge_policy_opt
     |> option.unwrap("auto")
     |> model.merge_policy_from_string
+    |> result.map_error(InvalidArgument),
+  )
+  use merge_method_opt <- result.try(opt_string(args, "merge_method"))
+  use merge_method <- result.try(
+    merge_method_opt
+    |> option.unwrap("squash")
+    |> model.merge_method_from_string
     |> result.map_error(InvalidArgument),
   )
   use monoid_station <- result.try(opt_string(args, "monoid_station"))
@@ -1461,6 +1558,7 @@ fn run_loop_create(
       post_merge_metrics: dict.new(),
       cadence_ms: cadence_seconds * 1000,
       merge_policy:,
+      merge_method:,
       monoid: monoid_cfg,
       monoid_chat: None,
       monoid_chat_url: None,
@@ -1518,7 +1616,7 @@ fn run_loop_get(
   use reflections <- result.try(
     store.list_reflections(ctx.store, id) |> result.map_error(map_store_error),
   )
-  let recent = signals |> list.reverse |> list.take(50) |> list.reverse
+  let recent = signals |> list.reverse |> list.take(200) |> list.reverse
   let gh_connected = ctx.can_merge_repo(loop.workspace_id, loop.repo)
   Ok(OpResult(
     status: 200,
@@ -1625,18 +1723,21 @@ fn run_signal_ingest(
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, loop_id))
-  use source_opt <- result.try(opt_string(args, "source"))
-  let source = source_opt |> option.unwrap("agent") |> string.lowercase
-  use _ <- result.try(case source {
-    "agent" | "webhook" | "github" | "cli" | "mcp" | "custom" -> Ok(Nil)
-    other ->
+  use source_opt <- result.try(opt_raw_string(args, "source"))
+  let raw_source = option.unwrap(source_opt, "agent")
+  let source = string.trim(raw_source)
+  use _ <- result.try(case source == "" || has_control_chars(raw_source) {
+    True ->
       Error(InvalidArgument(
-        "invalid signal source '"
-        <> other
-        <> "'; expected agent|webhook|github|cli|mcp|custom",
+        "signal source must be a non-empty printable identifier",
       ))
+    False -> check_string_length(source, "source", signal_source_max_length)
   })
-  use summary <- result.try(req_string_bounded(args, "summary", 500))
+  use summary <- result.try(req_string_bounded(
+    args,
+    "summary",
+    narrative_max_length,
+  ))
   use metric_value <- result.try(opt_int(args, "metric_value"))
   use metrics <- result.try(opt_int_dict(args, "metrics"))
   use severity_opt <- result.try(opt_string(args, "severity"))
@@ -1674,7 +1775,7 @@ fn run_signal_list(
   use signals <- result.try(
     store.list_signals(ctx.store, loop_id) |> result.map_error(map_store_error),
   )
-  let capped = signals |> list.reverse |> list.take(200) |> list.reverse
+  let capped = signals |> list.reverse |> list.take(2000) |> list.reverse
   Ok(OpResult(
     status: 200,
     body: json.object([#("signals", json.array(capped, model.signal_to_json))]),
@@ -1705,12 +1806,16 @@ fn run_suggestion_create(
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, loop_id))
-  use title <- result.try(req_string_bounded(args, "title", 200))
-  use rationale <- result.try(req_string_bounded(args, "rationale", 1000))
+  use title <- result.try(req_string_bounded(args, "title", title_max_length))
+  use rationale <- result.try(req_string_bounded(
+    args,
+    "rationale",
+    narrative_max_length,
+  ))
   use expected_impact <- result.try(req_string_bounded(
     args,
     "expected_impact",
-    400,
+    narrative_max_length,
   ))
   use confidence_opt <- result.try(opt_int(args, "confidence_pct"))
   let confidence_pct = confidence_opt |> option.unwrap(80)
@@ -1770,15 +1875,23 @@ fn run_solution_create(
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, loop_id))
   use suggestion_id <- result.try(opt_string(args, "suggestion_id"))
-  use title <- result.try(req_string_bounded(args, "title", 200))
-  use summary <- result.try(req_string_bounded(args, "summary", 1000))
-  use tradeoffs_opt <- result.try(opt_string(args, "tradeoffs"))
+  use title <- result.try(req_string_bounded(args, "title", title_max_length))
+  use summary <- result.try(req_string_bounded(
+    args,
+    "summary",
+    narrative_max_length,
+  ))
+  use tradeoffs_opt <- result.try(opt_string_bounded(
+    args,
+    "tradeoffs",
+    narrative_max_length,
+  ))
   let tradeoffs = tradeoffs_opt |> option.unwrap("")
   use files_scope <- result.try(opt_string_list(args, "files_scope"))
   use verification_plan <- result.try(req_string_bounded(
     args,
     "verification_plan",
-    600,
+    narrative_max_length,
   ))
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
@@ -1869,12 +1982,20 @@ fn run_report_pr(
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, loop_id))
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
-  use pr_url <- result.try(req_string_bounded(args, "pr_url", 400))
+  use pr_url <- result.try(req_string_bounded(args, "pr_url", pr_url_max_length))
   use pr_number <- result.try(opt_int(args, "pr_number"))
   use head_sha <- result.try(opt_string(args, "head_sha"))
-  use test_summary_opt <- result.try(opt_string(args, "test_summary"))
+  use test_summary_opt <- result.try(opt_string_bounded(
+    args,
+    "test_summary",
+    narrative_max_length,
+  ))
   let test_summary = test_summary_opt |> option.unwrap("")
-  use log_excerpt_opt <- result.try(opt_string(args, "log_excerpt"))
+  use log_excerpt_opt <- result.try(opt_string_bounded(
+    args,
+    "log_excerpt",
+    narrative_max_length,
+  ))
   let log_excerpt = log_excerpt_opt |> option.unwrap("")
   use w <- result.try(
     registry.worker_for(ctx.registry, loop_id)
@@ -1954,8 +2075,16 @@ fn run_reflection_create(
 ) -> Result(OpResult, Failure) {
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, loop_id))
-  use learning <- result.try(req_string_bounded(args, "learning", 1000))
-  use next_action <- result.try(req_string_bounded(args, "next_action", 500))
+  use learning <- result.try(req_string_bounded(
+    args,
+    "learning",
+    narrative_max_length,
+  ))
+  use next_action <- result.try(req_string_bounded(
+    args,
+    "next_action",
+    narrative_max_length,
+  ))
   use metric_after <- result.try(opt_int(args, "metric_after"))
   use metrics_after <- result.try(opt_int_dict(args, "metrics_after"))
   use w <- result.try(
@@ -2396,27 +2525,49 @@ fn req_string_bounded(
   key: String,
   max_len: Int,
 ) -> Result(String, Failure) {
-  case dict.get(args, key) {
-    Error(_) -> Error(InvalidArgument("missing required field: " <> key))
-    Ok(d) ->
-      case decode.run(d, decode.string) {
-        Ok(s) -> {
-          let trimmed = string.trim(s)
-          case trimmed == "", string.length(trimmed) > max_len {
-            True, _ ->
-              Error(InvalidArgument("field must not be empty: " <> key))
-            _, True ->
-              Error(InvalidArgument(
-                "field exceeds max length ("
-                <> int.to_string(max_len)
-                <> "): "
-                <> key,
-              ))
-            False, False -> Ok(trimmed)
-          }
-        }
-        Error(_) -> Error(InvalidArgument("field must be a string: " <> key))
-      }
+  use value <- result.try(opt_raw_string(args, key))
+  case option.map(value, string.trim) {
+    None -> Error(InvalidArgument("missing required field: " <> key))
+    Some("") -> Error(InvalidArgument("field must not be empty: " <> key))
+    Some(trimmed) -> {
+      use _ <- result.try(check_string_length(trimmed, key, max_len))
+      Ok(trimmed)
+    }
+  }
+}
+
+fn check_string_length(
+  value: String,
+  key: String,
+  max_len: Int,
+) -> Result(Nil, Failure) {
+  let len = list.length(string.to_utf_codepoints(value))
+  case len > max_len {
+    True ->
+      Error(InvalidArgument(
+        "field exceeds max length (actual "
+        <> int.to_string(len)
+        <> ", max "
+        <> int.to_string(max_len)
+        <> "): "
+        <> key,
+      ))
+    False -> Ok(Nil)
+  }
+}
+
+fn opt_string_bounded(
+  args: Dict(String, Dynamic),
+  key: String,
+  max_len: Int,
+) -> Result(Option(String), Failure) {
+  use value <- result.try(opt_string(args, key))
+  case value {
+    None -> Ok(None)
+    Some(s) -> {
+      use _ <- result.try(check_string_length(s, key, max_len))
+      Ok(value)
+    }
   }
 }
 
@@ -2424,18 +2575,31 @@ fn opt_string(
   args: Dict(String, Dynamic),
   key: String,
 ) -> Result(Option(String), Failure) {
+  use value <- result.try(opt_raw_string(args, key))
+  case option.map(value, string.trim) {
+    Some("") -> Ok(None)
+    other -> Ok(other)
+  }
+}
+
+fn opt_raw_string(
+  args: Dict(String, Dynamic),
+  key: String,
+) -> Result(Option(String), Failure) {
   case dict.get(args, key) {
     Error(_) -> Ok(None)
     Ok(d) ->
-      case decode.run(d, decode.string) {
-        Ok(s) ->
-          case string.trim(s) {
-            "" -> Ok(None)
-            trimmed -> Ok(Some(trimmed))
-          }
-        Error(_) -> Error(InvalidArgument("field must be a string: " <> key))
-      }
+      decode.run(d, decode.string)
+      |> result.map(Some)
+      |> result.replace_error(InvalidArgument("field must be a string: " <> key))
   }
+}
+
+fn has_control_chars(s: String) -> Bool {
+  list.any(string.to_utf_codepoints(s), fn(cp) {
+    let n = string.utf_codepoint_to_int(cp)
+    n < 32 || { n >= 127 && n <= 159 } || n == 0x2028 || n == 0x2029
+  })
 }
 
 fn req_int(args: Dict(String, Dynamic), key: String) -> Result(Int, Failure) {
@@ -2571,7 +2735,11 @@ fn parse_create_metrics(
       model.validate_metrics(parsed) |> result.map_error(InvalidArgument)
     }
     False, _ -> {
-      use metric_name <- result.try(req_string_bounded(args, "metric_name", 120))
+      use metric_name <- result.try(req_string_bounded(
+        args,
+        "metric_name",
+        model.max_metric_name_length,
+      ))
       use metric_unit_opt <- result.try(opt_string(args, "metric_unit"))
       let metric_unit = metric_unit_opt |> option.unwrap("")
       use target_value <- result.try(req_int(args, "target_value"))
@@ -2606,8 +2774,8 @@ fn metric_item_schema() -> Json {
     #(
       "properties",
       json.object([
-        #("name", json.object([#("type", json.string("string"))])),
-        #("unit", json.object([#("type", json.string("string"))])),
+        #("name", param_type_schema(StrMax(model.max_metric_name_length))),
+        #("unit", param_type_schema(StrMax(model.max_metric_unit_length))),
         #("baseline_value", json.object([#("type", json.string("integer"))])),
         #("target_value", json.object([#("type", json.string("integer"))])),
         #(
@@ -2634,64 +2802,49 @@ fn metric_item_schema() -> Json {
 }
 
 fn param_type_schema(t: ParamType) -> Json {
+  json.object(param_type_fields(t))
+}
+
+fn param_type_fields(t: ParamType) -> List(#(String, Json)) {
   case t {
-    Str -> json.object([#("type", json.string("string"))])
-    IntType -> json.object([#("type", json.string("integer"))])
-    BoolType -> json.object([#("type", json.string("boolean"))])
-    ObjType ->
-      json.object([
-        #("type", json.string("object")),
-        #(
-          "additionalProperties",
-          json.object([#("type", json.string("integer"))]),
-        ),
-      ])
-    StrListType ->
-      json.object([
-        #("type", json.string("array")),
-        #("items", json.object([#("type", json.string("string"))])),
-      ])
-    MetricsListType ->
-      json.object([
-        #("type", json.string("array")),
-        #("items", metric_item_schema()),
-      ])
+    Str -> [#("type", json.string("string"))]
+    StrMax(max_len) -> [
+      #("type", json.string("string")),
+      #("maxLength", json.int(max_len)),
+    ]
+    EnumStr(values) -> [
+      #("type", json.string("string")),
+      #("enum", json.array(values, json.string)),
+    ]
+    IntType -> [#("type", json.string("integer"))]
+    BoolType -> [#("type", json.string("boolean"))]
+    ObjType -> [
+      #("type", json.string("object")),
+      #("additionalProperties", param_type_schema(IntType)),
+    ]
+    StrListType -> [
+      #("type", json.string("array")),
+      #("items", param_type_schema(Str)),
+    ]
+    MetricsListType -> [
+      #("type", json.string("array")),
+      #("minItems", json.int(1)),
+      #("maxItems", json.int(model.max_metric_dimensions)),
+      #("items", metric_item_schema()),
+    ]
   }
 }
 
 fn params_object_schema(params: List(Param)) -> Json {
   let props =
     list.map(params, fn(p) {
-      let base = [
-        #(
-          "type",
-          json.string(case p.schema {
-            Str -> "string"
-            IntType -> "integer"
-            BoolType -> "boolean"
-            ObjType -> "object"
-            StrListType -> "array"
-            MetricsListType -> "array"
-          }),
-        ),
-        #("description", json.string(p.description)),
-      ]
-      let fields = case p.schema {
-        ObjType ->
-          list.append(base, [
-            #(
-              "additionalProperties",
-              json.object([#("type", json.string("integer"))]),
-            ),
-          ])
-        StrListType ->
-          list.append(base, [
-            #("items", json.object([#("type", json.string("string"))])),
-          ])
-        MetricsListType -> list.append(base, [#("items", metric_item_schema())])
-        _ -> base
-      }
-      #(p.name, json.object(fields))
+      #(
+        p.name,
+        json.object([
+          #("description", json.string(p.description)),
+          ..param_type_fields(p.schema)
+        ]),
+      )
     })
   let required =
     list.filter(params, fn(p) { p.required }) |> list.map(fn(p) { p.name })

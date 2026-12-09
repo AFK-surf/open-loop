@@ -5,7 +5,7 @@
 1. **Fully Autonomous `1 Loop = 1 Monoid Chat` Architecture (Zero Internal LLM, Zero Sandbox)**:
    - Open Loop NEVER calls any LLM internally and NEVER manages standalone build sandboxes.
    - Each loop binds 1:1 to a persistent [`Monoid`](https://github.com/AFK-surf/monoid) Agent Chat via outbound station WebSocket connector (`GET /v1/connect`, native `comma <server> <token>` Tasks RPC: `task.invite`, `task.put`, `task.post`, `task.leave`) or optional direct Streamable HTTP MCP (`chat_create`, `session_send`, `chat_archive`). All intelligent work (measuring arbitrary product metrics, root-cause suggestions, solution plans, coding/testing/opening PRs, and post-merge reflections) runs inside that Monoid Chat and writes back via Open Loop's MCP tools (`signal_ingest`, `suggestion_create`, `solution_create`, `run_report_pr`, `reflection_create`).
-   - PR merging defaults to `merge_policy = "auto"` (fully autonomous squash merge via `VcsProvider.merge_pr`). `manual` is opt-in only.
+   - PR merging defaults to `merge_policy = "auto"` (fully autonomous merge via `VcsProvider.merge_pr`, using squash by default). `manual` is opt-in only.
 2. **Self-Developed Core Stack**:
    - Backend (`server/`): Gleam + OTP 29 compiled to a single native executable via `AFK-surf/beamc`.
    - Frontend & Core (`ui/`): Pure Pion (`AFK-surf/pion`) + Invar (`AFK-surf/invar`) compiled to `wasm32` + WebGL2 and embedded inside the single executable (`beamc --embed open_loop/priv=<web>`).

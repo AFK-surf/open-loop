@@ -10,6 +10,7 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Subject}
+import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -19,6 +20,8 @@ import gleam/result
 import gleam/string
 
 pub const local_workspace_id = "ws_local"
+
+pub const max_name_length = 120
 
 pub const invite_ttl_ms = 604_800_000
 
@@ -688,7 +691,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         [] -> {
           let ws_name = case string.trim(login) {
             "" -> "Workspace"
-            s -> string.slice(s, 0, 80)
+            s -> string.slice(s, 0, max_name_length)
           }
           let personal =
             Workspace(
@@ -730,11 +733,15 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     }
     Create(raw_name, creator_id, creator_login, reply) -> {
       let name = string.trim(raw_name)
-      case name == "" || string.length(name) > 80 {
+      case name == "" || string.length(name) > max_name_length {
         True -> {
           process.send(
             reply,
-            Error(WsInvalid("workspace name must be 1..80 characters")),
+            Error(WsInvalid(
+              "workspace name must be 1.."
+              <> int.to_string(max_name_length)
+              <> " characters",
+            )),
           )
           actor.continue(state)
         }
@@ -775,11 +782,15 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     }
     Rename(ws_id, raw_name, reply) -> {
       let name = string.trim(raw_name)
-      case name == "" || string.length(name) > 80 {
+      case name == "" || string.length(name) > max_name_length {
         True -> {
           process.send(
             reply,
-            Error(WsInvalid("workspace name must be 1..80 characters")),
+            Error(WsInvalid(
+              "workspace name must be 1.."
+              <> int.to_string(max_name_length)
+              <> " characters",
+            )),
           )
           actor.continue(state)
         }
