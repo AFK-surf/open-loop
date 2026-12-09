@@ -308,6 +308,7 @@ fn start_server() -> Nil {
     |> supervisor.add(connector.supervised_with_storage(storage, connector_name))
     |> supervisor.add(recommendations.supervised(
       rec_name,
+      storage,
       monoid_client.archive_chat,
     ))
     |> supervisor.add(registry.supervised(deps, worker_sup_name, reg_name))

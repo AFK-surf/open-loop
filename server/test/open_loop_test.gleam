@@ -33,6 +33,8 @@ import open_loop/monoid
 import open_loop/ops
 import open_loop/recommendations
 import open_loop/registry
+import open_loop/storage/local_fs
+import open_loop/storage/port as storage_port
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
@@ -127,6 +129,7 @@ fn start_test_ctx_full(
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
     |> supervisor.add(recommendations.supervised(
       rec_name,
+      local_fs.new(tmp_dir),
       monoid_client.archive_chat,
     ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
@@ -2081,6 +2084,162 @@ pub fn openapi_and_mcp_project_string_constraints_test() {
 
 // --- 6. GitHub VCS auto-merge HTTP roundtrip ---------------------------------
 
+pub fn private_repo_commit_status_403_falls_back_to_check_runs_test() {
+  let head_sha = string.repeat("a", 40)
+  let merge_sha = string.repeat("b", 40)
+  let branch = "open-loop/checkout-c1"
+  let green_runs =
+    "{\"total_count\":1,\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"
+  let forbidden = "{\"message\":\"Resource not accessible by integration\"}"
+  let no_runs = "{\"total_count\":0,\"check_runs\":[]}"
+  let assert Ok(actor.Started(data: outage, ..)) =
+    actor.new(True)
+    |> actor.on_message(fn(failing, reply) {
+      process.send(reply, failing)
+      actor.continue(False)
+    })
+    |> actor.start
+  let attempted_merge = process.new_subject()
+  let handler = fn(req: request.Request(mist.Connection)) {
+    let #(code, body, headers) = case req.method, request.path_segments(req) {
+      ghttp.Get, ["repos", "acme", "storefront", "pulls", "44"] -> #(
+        200,
+        "{\"state\":\"open\",\"head\":{\"sha\":\""
+          <> head_sha
+          <> "\",\"ref\":\""
+          <> branch
+          <> "\",\"repo\":{\"full_name\":\"acme/storefront\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/storefront\"}},\"mergeable\":true}",
+        [],
+      )
+      ghttp.Get,
+        ["repos", "acme", "storefront", "commits", "empty", "check-runs"]
+      -> #(200, no_runs, [])
+      ghttp.Get, ["repos", "acme", "storefront", "commits", _, "check-runs"] -> #(
+        200,
+        green_runs,
+        [],
+      )
+      ghttp.Get,
+        ["repos", "acme", "storefront", "commits", "rate-limited", "status"]
+      -> #(403, forbidden, [#("X-RateLimit-Remaining", "0")])
+      ghttp.Get,
+        ["repos", "acme", "storefront", "commits", "retry-after", "status"]
+      -> #(403, forbidden, [#("Retry-After", "Wed, 09 Dec 2026 16:50:00 GMT")])
+      ghttp.Get,
+        ["repos", "acme", "storefront", "commits", "body-limit", "status"]
+      -> #(403, "{\"message\":\"Secondary RATE LIMIT\"}", [])
+      ghttp.Get, ["repos", "acme", "storefront", "commits", sha, "status"]
+        if sha == head_sha
+      ->
+        case process.call(outage, 1000, fn(reply) { reply }) {
+          True -> #(
+            503,
+            "{\"message\":\"Authorization: Bearer ghs_test_secret\"}",
+            [],
+          )
+          False -> #(403, forbidden, [])
+        }
+      ghttp.Get, ["repos", "acme", "storefront", "commits", "pending", "status"]
+      -> #(200, "{\"state\":\"pending\",\"total_count\":1}", [])
+      ghttp.Get, ["repos", "acme", "storefront", "commits", _, "status"] -> #(
+        403,
+        forbidden,
+        [],
+      )
+      ghttp.Put, ["repos", "acme", "storefront", "pulls", "44", "merge"] -> {
+        let assert Ok(request) = mist.read_body(req, 4096)
+        process.send(attempted_merge, request.body)
+        #(200, "{\"merged\":true,\"sha\":\"" <> merge_sha <> "\"}", [])
+      }
+      _, _ -> #(404, "{}", [])
+    }
+    list.fold(headers, response.new(code), fn(res, header) {
+      response.set_header(res, header.0, header.1)
+    })
+    |> response.set_header("content-type", "application/json")
+    |> response.set_body(mist.Bytes(bytes_tree.from_string(body)))
+  }
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let provider =
+    vcs.github_provider("ghs_test", "http://127.0.0.1:" <> int.to_string(port))
+  let get_checks = fn(sha) {
+    provider.get_checks_status("ws_local", "acme/storefront", sha)
+  }
+  assert get_checks("empty")
+    == Error(
+      "GitHub App lacks commit statuses:read permission and no check-runs were found",
+    )
+  list.each(["rate-limited", "retry-after", "body-limit"], fn(sha) {
+    let assert Error(err) = get_checks(sha)
+    assert vcs.parse_rate_limit_retry_sec(err) == Some(60)
+  })
+  assert get_checks("pending")
+    == Ok(vcs.ChecksPending("commit status checks are pending"))
+
+  let #(ctx, data_dir) =
+    start_test_ctx_custom(None, monoid.local_client(), provider)
+  let pr_url = "https://github.com/acme/storefront/pull/44"
+  let loop =
+    Loop(
+      ..sample_loop(),
+      stage: AwaitingPrReview,
+      active_pr_url: Some(pr_url),
+      active_pr_number: Some(44),
+    )
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+  let assert Ok(_) =
+    store.put_run(
+      ctx.store,
+      model.BuildRun(
+        id: "run_private_repo",
+        loop_id: loop.id,
+        solution_id: "sol_private_repo",
+        cycle: loop.cycle,
+        branch:,
+        status: "pr_opened",
+        monoid_chat: None,
+        head_sha: Some(head_sha),
+        pr_url: Some(pr_url),
+        pr_number: Some(44),
+        merge_commit_sha: None,
+        test_summary: "passed",
+        metric_before: loop.current_value,
+        metrics_before: dict.new(),
+        log_excerpt: "",
+        started_at_ms: auth.now_ms(),
+        finished_at_ms: None,
+      ),
+    )
+  let advance = fn() {
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop.id <> "/advance", "", [])
+  }
+  assert advance().status == 500
+  assert process.receive(attempted_merge, 0) == Error(Nil)
+  let assert Ok(Loop(wait: Some(wait), ..)) = store.get_loop(ctx.store, loop.id)
+  assert wait.code == "external_error"
+  assert wait.detail
+    == "External service issue (GitHub commit_status rejected (HTTP 503)); retrying automatically."
+  assert get_checks(head_sha) == Ok(vcs.ChecksPassed)
+  let merged = advance()
+  assert merged.status == 200
+  assert json.parse(
+      simulate.read_body(merged),
+      decode.at(["action"], decode.string),
+    )
+    == Ok("pr_auto_merged")
+  let assert Ok(body) = process.receive(attempted_merge, 1000)
+  let assert Ok(body) = bit_array.to_string(body)
+  assert json.parse(body, decode.at(["sha"], decode.string)) == Ok(head_sha)
+  let assert Ok([persisted_run]) = store.list_runs(ctx.store, loop.id)
+  assert persisted_run.merge_commit_sha == Some(merge_sha)
+  let _ = remove_dir_erl(data_dir)
+}
+
 pub fn github_vcs_auto_merge_roundtrip_test() {
   let req_sub = process.new_subject()
   let handler = fn(req: request.Request(mist.Connection)) {
@@ -3884,7 +4043,16 @@ pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
   let updated_ev = process.new_subject()
   events.subscribe(ctx.hub, process.self(), fn(d) {
     case d.event.kind == "loop.updated" && d.event.loop_id == loop_id {
-      True -> process.send(updated_ev, True)
+      True ->
+        case
+          json.parse(
+            json.to_string(d.event.payload),
+            decode.at(["monoid_chat_url"], decode.string),
+          )
+        {
+          Ok(url) if url == expected_url -> process.send(updated_ev, True)
+          _ -> Nil
+        }
       False -> Nil
     }
   })
@@ -4139,6 +4307,7 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
     |> supervisor.add(recommendations.supervised(
       rec_name,
+      local_fs.new(tmp_dir),
       monoid.local_client().archive_chat,
     ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
@@ -4679,6 +4848,7 @@ pub fn pr_merge_conflict_notifies_monoid_chat_and_retries_test() {
     assert wait.code == code
   }
   let offline = process.new_subject()
+  let conflict_wait = process.new_subject()
   events.subscribe(ctx.hub, process.self(), fn(delivery) {
     let event = delivery.event
     case event.loop_id == loop.id && event.kind == "loop.updated" {
@@ -4690,6 +4860,7 @@ pub fn pr_merge_conflict_notifies_monoid_chat_and_retries_test() {
           )
         {
           Ok("station_offline") -> process.send(offline, Nil)
+          Ok("pr_merge_conflict") -> process.send(conflict_wait, Nil)
           _ -> Nil
         }
       False -> Nil
@@ -4698,6 +4869,7 @@ pub fn pr_merge_conflict_notifies_monoid_chat_and_retries_test() {
 
   assert report(initial_sha).status == 200
   assert post("/advance", "").status == 409
+  assert process.receive(conflict_wait, 1000) == Ok(Nil)
   check_wait("pr_merge_conflict")
   receive_feedback(
     "has a merge conflict against 'main'",
@@ -4718,6 +4890,8 @@ pub fn pr_merge_conflict_notifies_monoid_chat_and_retries_test() {
     )
   assert switched.status == 200
   receive_feedback("has a merge conflict against 'main'", Ok(Nil))
+  // The Tick starts the feedback send before persisting its wait state.
+  assert process.receive(conflict_wait, 1000) == Ok(Nil)
   check_wait("pr_merge_conflict")
   assert process.receive(merges, 0) == Error(Nil)
 
@@ -5162,6 +5336,7 @@ pub fn github_app_install_without_code_chains_oauth_test() {
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
     |> supervisor.add(recommendations.supervised(
       rec_name,
+      local_fs.new(tmp_dir),
       monoid.local_client().archive_chat,
     ))
     |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
@@ -5623,6 +5798,168 @@ pub fn agent_metric_recommendation_roundtrip_test() {
   let _ = remove_dir_erl(data_dir)
 }
 
+pub fn recommendation_persists_across_restart_and_404_message_test() {
+  let archived = process.new_subject()
+  let client =
+    monoid.MonoidClient(
+      ..monoid.local_client(),
+      create_chat: fn(_, id, _, _) {
+        Ok(#(
+          "monoid://test/" <> id,
+          Some("https://monoid.example.com/chats/demo"),
+        ))
+      },
+      archive_chat: fn(chat) {
+        process.send(archived, chat)
+        Ok(Nil)
+      },
+    )
+  let #(base_ctx, data_dir) =
+    start_test_ctx_custom(
+      Some("admin-test"),
+      client,
+      vcs.dry_run_vcs_provider(),
+    )
+  let auth_config =
+    auth.AuthConfig(
+      ..base_ctx.auth,
+      github_client_id: Some("test-client-id"),
+      github_client_secret: Some("test-client-secret"),
+      github_allow_any: True,
+    )
+  let ctx = ops.Context(..base_ctx, auth: auth_config)
+  let assert Ok(ws) = workspace.create(ctx.workspaces, "Acme", "gh:1", "alex")
+  let headers = [#("authorization", "Bearer admin-test"), ..json_headers()]
+  let path = "/api/v1/loops/recommendations"
+  let storage = local_fs.new(data_dir)
+  let restart = fn() {
+    let store = start_recommendation_store(storage, client.archive_chat)
+    ops.Context(..ctx, recommendations: store)
+  }
+  let cache_reader = restart()
+  let response =
+    http_req(
+      ctx,
+      ghttp.Post,
+      path,
+      "{\"workspace_id\":\""
+        <> ws.id
+        <> "\",\"repo\":\"acme/editor\",\"goal\":\"Reduce latency\"}",
+      headers,
+    )
+  assert response.status == 202
+  let initial = simulate.read_body(response)
+  let assert Ok(id) =
+    json.parse(initial, decode.at(["recommendation", "id"], decode.string))
+  let item_path = path <> "/" <> id
+  let fetched_on_miss =
+    http_req(cache_reader, ghttp.Get, item_path, "", headers)
+  assert fetched_on_miss.status == 200
+  assert simulate.read_body(fetched_on_miss) == initial
+
+  // A new actor with an empty heap sees the same durable draft.
+  let restarted = restart()
+  let pending = http_req(restarted, ghttp.Get, item_path, "", headers)
+  assert pending.status == 200
+  assert simulate.read_body(pending) == initial
+  let submit =
+    http_req(
+      restarted,
+      ghttp.Post,
+      item_path,
+      "{\"name\":\"Editor latency\",\"metrics\":[{\"name\":\"p95\",\"unit\":\"ms\",\"baseline_value\":20,\"target_value\":10}],\"cadence_seconds\":300,\"merge_method\":\"rebase\",\"rationale\":\"Use the frame benchmark\"}",
+      headers,
+    )
+  assert submit.status == 200
+  let ready = simulate.read_body(submit)
+  assert json.parse(
+      ready,
+      decode.at(["recommendation", "status"], decode.string),
+    )
+    == Ok("ready")
+  assert process.receive(archived, 1000) == Ok("monoid://test/" <> id)
+  let after_submit = http_req(restart(), ghttp.Get, item_path, "", headers)
+  assert after_submit.status == 200
+  assert simulate.read_body(after_submit) == ready
+
+  let other_headers = [
+    #(
+      "cookie",
+      auth.session_cookie_name
+        <> "="
+        <> auth.mint_session_cookie(
+        auth_config,
+        "gh:2",
+        "sam",
+        "github",
+        auth.now_ms() / 1000,
+      ),
+    ),
+  ]
+  let hidden = http_req(restarted, ghttp.Get, item_path, "", other_headers)
+  let missing =
+    http_req(restarted, ghttp.Get, path <> "/rec_missing", "", other_headers)
+  assert hidden.status == 404
+  assert missing.status == 404
+  let body = simulate.read_body(missing)
+  assert simulate.read_body(hidden) == body
+  assert string.contains(
+    body,
+    "Recommendation not found or expired. Run analysis again.",
+  )
+  let _ = remove_dir_erl(data_dir)
+}
+
+fn start_recommendation_store(
+  storage: storage_port.Storage,
+  archive_chat: fn(String) -> Result(Nil, String),
+) -> recommendations.RecommendationsStore {
+  let name = process.new_name("restarted_recommendations" <> random_hex(4))
+  let assert Ok(_) =
+    supervisor.new(supervisor.OneForOne)
+    |> supervisor.add(recommendations.supervised(name, storage, archive_chat))
+    |> supervisor.start
+  recommendations.from_name(name)
+}
+
+pub fn recommendation_startup_retries_expired_chat_cleanup_test() {
+  let data_dir = "/tmp/open_loop_rec_cleanup_" <> random_hex(6)
+  let storage = local_fs.new(data_dir)
+  let store = start_recommendation_store(storage, fn(_) { Ok(Nil) })
+  let expired_id = "rec_expired"
+  let draft =
+    recommendation_draft(
+      expired_id,
+      "ws_acme",
+      recommendations.Pending,
+      auth.now_ms() - 1_800_001,
+    )
+  assert recommendations.insert(store, draft) == Ok(Nil)
+  let corrupt = "recommendations/rec_corrupt.json"
+  let assert Ok(_) = storage.write_atomic(corrupt, <<"{":utf8>>)
+
+  let attempted = process.new_subject()
+  let _ =
+    start_recommendation_store(storage, fn(chat) {
+      process.send(attempted, chat)
+      Error("Station offline")
+    })
+  assert process.receive(attempted, 1000) == Ok(expired_id)
+  assert storage.read_object("recommendations/" <> expired_id <> ".json")
+    == Error(storage_port.NotFound)
+  assert storage.read_object(corrupt) == Error(storage_port.NotFound)
+
+  let completed = process.new_subject()
+  let recovered =
+    start_recommendation_store(storage, fn(chat) {
+      process.send(completed, chat)
+      Ok(Nil)
+    })
+  assert recommendations.get(recovered, expired_id) == Ok(None)
+  assert process.receive(completed, 1000) == Ok(expired_id)
+  let _ = remove_dir_erl(data_dir)
+}
+
 pub fn recommendation_pending_quota_test() {
   let started = process.new_subject()
   let client =
@@ -5728,13 +6065,13 @@ pub fn recommendation_eviction_and_expiry_test() {
       id
     })
   insert("acme_new", "ws_acme", recommendations.Pending, now)
-  assert recommendations.get(store, "acme_oldest_completed") == None
+  assert recommendations.get(store, "acme_oldest_completed") == Ok(None)
   assert process.receive(archived, 1000) == Ok("acme_oldest_completed")
   list.each(["other_older", "acme_pending", "acme_new", ..newer], fn(id) {
-    let assert Some(_) = recommendations.get(store, id)
+    let assert Ok(Some(_)) = recommendations.get(store, id)
   })
   insert("expired", "ws_other", recommendations.Pending, now - 1_800_001)
-  assert recommendations.get(store, "expired") == None
+  assert recommendations.get(store, "expired") == Ok(None)
   assert process.receive(archived, 1000) == Ok("expired")
   let _ = remove_dir_erl(data_dir)
 }

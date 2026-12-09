@@ -1776,11 +1776,7 @@ fn run_recommend_metrics(
     )
   use _ <- result.try(
     recommendations.insert(ctx.recommendations, draft)
-    |> result.map_error(fn(_) {
-      Conflict(
-        "This workspace already has 5 pending recommendations. Wait for one to finish and retry.",
-      )
-    }),
+    |> result.map_error(recommendation_store_failure),
   )
   let title = "Recommend Open Loop metrics · " <> repo
   let prompt =
@@ -1808,7 +1804,7 @@ fn run_recommend_metrics(
       Error(unavailable_station())
     }
     Ok(#(chat, url)) -> {
-      let #(_, attached) =
+      let attached =
         recommendations.edit(ctx.recommendations, id, fn(rec) {
           Some(
             recommendations.Recommendation(
@@ -1820,11 +1816,12 @@ fn run_recommend_metrics(
           )
         })
       case attached {
-        None -> {
+        Error(err) -> Error(recommendation_store_failure(err))
+        Ok(#(_, None)) -> {
           recommendations.archive_detached_chat(ctx.recommendations, chat)
           Error(Unavailable("Recommendation expired. Please retry."))
         }
-        Some(rec) -> Ok(recommendation_response(202, rec))
+        Ok(#(_, Some(rec))) -> Ok(recommendation_response(202, rec))
       }
     }
   }
@@ -1835,11 +1832,36 @@ fn authorized_recommendation(
   args: Dict(String, Dynamic),
 ) -> Result(Recommendation, Failure) {
   use id <- result.try(req_string_bounded(args, "rec_id", 32))
-  case recommendations.get(ctx.recommendations, id) {
-    // Use the same NotFound response as authorize_workspace for nonmembers.
-    None -> Error(NotFound("workspace not found"))
+  use rec <- result.try(
+    recommendations.get(ctx.recommendations, id)
+    |> result.map_error(recommendation_store_failure),
+  )
+  case rec {
+    None -> Error(recommendation_not_found())
     Some(rec) ->
-      authorize_workspace(ctx, rec.workspace_id) |> result.map(fn(_) { rec })
+      case authorize_workspace(ctx, rec.workspace_id), ctx.actor {
+        Ok(_), _ -> Ok(rec)
+        Error(NotFound(_)), _ | Error(Forbidden(_)), auth.User(..) ->
+          Error(recommendation_not_found())
+        Error(err), _ -> Error(err)
+      }
+  }
+}
+
+fn recommendation_not_found() -> Failure {
+  NotFound("Recommendation not found or expired. Run analysis again.")
+}
+
+fn recommendation_store_failure(err: recommendations.StoreError) -> Failure {
+  case err {
+    recommendations.QuotaReached ->
+      Conflict(
+        "This workspace already has 5 pending recommendations. Wait for one to finish and retry.",
+      )
+    recommendations.StorageUnavailable ->
+      Unavailable(
+        "Recommendation storage is temporarily unavailable. Please retry.",
+      )
   }
 }
 
@@ -1874,7 +1896,7 @@ fn run_submit_recommendation(
     narrative_max_length,
   ))
   let now = now_ms()
-  let #(before, after) =
+  use #(before, after) <- result.try(
     recommendations.edit(ctx.recommendations, rec.id, fn(latest) {
       case latest.status {
         recommendations.Pending ->
@@ -1893,6 +1915,8 @@ fn run_submit_recommendation(
         _ -> Some(latest)
       }
     })
+    |> result.map_error(recommendation_store_failure),
+  )
   case before, after {
     Some(previous), Some(ready) if previous.status == recommendations.Pending -> {
       events.publish(
@@ -1913,8 +1937,7 @@ fn run_submit_recommendation(
     _, Some(ready) if ready.status == recommendations.Ready ->
       Ok(recommendation_response(200, ready))
     _, Some(_) -> Error(Conflict("Recommendation is no longer pending"))
-    _, None ->
-      Error(NotFound("Recommendation not found or expired. Run analysis again."))
+    _, None -> Error(recommendation_not_found())
   }
 }
 

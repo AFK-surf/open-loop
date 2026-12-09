@@ -235,7 +235,7 @@ fn github_provider_with_resolver(
       }),
     )
     case resp.status == 200 {
-      True -> Ok(resp.body)
+      True -> Nil
       False -> {
         case resp.status == 401 {
           True -> on_unauthorized(ws_id, repo)
@@ -245,12 +245,18 @@ fn github_provider_with_resolver(
           logging.Warning,
           "github " <> label <> " HTTP " <> int.to_string(resp.status),
         )
-        Error(format_github_http_error(label, resp))
       }
     }
+    Ok(resp)
   }
   let get_checks = fn(ws_id: String, repo: String, sha: String) {
-    let scoped_get = fn(url, label) { gh_get(ws_id, repo, url, label) }
+    let scoped_get = fn(url, label) {
+      use resp <- result.try(gh_get(ws_id, repo, url, label))
+      case resp.status {
+        200 -> Ok(resp.body)
+        _ -> Error(format_github_http_error(label, resp))
+      }
+    }
     use all_runs <- result.try(
       fetch_all_check_runs(scoped_get, base, repo, sha, 1, []),
     )
@@ -261,20 +267,22 @@ fn github_provider_with_resolver(
       ChecksPassed -> {
         let status_url =
           base <> "/repos/" <> repo <> "/commits/" <> sha <> "/status"
-        use status_body <- result.try(scoped_get(status_url, "commit_status"))
-        use #(status_state, status_count) <- result.try(
-          parse_github_commit_status_raw(status_body),
-        )
+        let has_success_run =
+          list.any(all_runs, fn(r) {
+            r.status == "completed" && r.conclusion == Some("success")
+          })
+        use resp <- result.try(gh_get(ws_id, repo, status_url, "commit_status"))
+        use #(status_state, status_count) <- result.try(read_commit_status(
+          resp,
+          has_success_run,
+          list.is_empty(all_runs),
+        ))
         case status_count > 0, status_state {
           True, "pending" ->
             Ok(ChecksPending("commit status checks are pending"))
           True, "success" -> Ok(ChecksPassed)
           True, other -> Ok(ChecksFailed("commit status is " <> other))
           False, _ -> {
-            let has_success_run =
-              list.any(all_runs, fn(r) {
-                r.status == "completed" && r.conclusion == Some("success")
-              })
             case has_success_run || allow_no_ci {
               True -> Ok(ChecksPassed)
               False ->
@@ -847,31 +855,56 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
   )
 }
 
+fn read_commit_status(
+  resp: Response(String),
+  has_success_run: Bool,
+  no_check_runs: Bool,
+) -> Result(#(String, Int), String) {
+  case resp.status, github_rate_limited(resp), has_success_run, no_check_runs {
+    200, _, _, _ -> parse_github_commit_status_raw(resp.body)
+    403, False, True, _ -> {
+      logging.log(
+        logging.Warning,
+        "github commit_status returned 403 (missing statuses:read); falling back to check-runs",
+      )
+      Ok(#("", 0))
+    }
+    403, False, False, True ->
+      Error(
+        "GitHub App lacks commit statuses:read permission and no check-runs were found",
+      )
+    403, False, False, False ->
+      Error(
+        "GitHub App lacks commit statuses:read permission and no check-runs succeeded",
+      )
+    _, _, _, _ -> Error(format_github_http_error("commit_status", resp))
+  }
+}
+
+fn github_rate_limited(resp: Response(String)) -> Bool {
+  resp.status == 429
+  || {
+    resp.status == 403
+    && {
+      result.is_ok(response.get_header(resp, "retry-after"))
+      || response.get_header(resp, "x-ratelimit-remaining")
+      |> result.map(fn(v) { string.trim(v) == "0" })
+      |> result.unwrap(False)
+      || string.contains(string.lowercase(resp.body), "rate limit")
+    }
+  }
+}
+
 fn format_github_http_error(label: String, resp: Response(String)) -> String {
   let retry_hdr =
     response.get_header(resp, "retry-after")
     |> result.try(fn(v) { int.parse(string.trim(v)) })
     |> option.from_result
-  let remaining_zero =
-    response.get_header(resp, "x-ratelimit-remaining")
-    |> result.map(fn(v) { string.trim(v) == "0" })
-    |> result.unwrap(False)
   let reset_sec =
     response.get_header(resp, "x-ratelimit-reset")
     |> result.try(fn(v) { int.parse(string.trim(v)) })
     |> option.from_result
-  let lower_body = string.lowercase(resp.body)
-  let is_rate_limited =
-    resp.status == 429
-    || {
-      resp.status == 403
-      && {
-        option.is_some(retry_hdr)
-        || remaining_zero
-        || string.contains(lower_body, "rate limit")
-      }
-    }
-  case is_rate_limited {
+  case github_rate_limited(resp) {
     True -> {
       let raw_wait = case retry_hdr, reset_sec {
         Some(s), _ -> s
