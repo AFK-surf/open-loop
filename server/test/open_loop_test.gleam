@@ -36,6 +36,7 @@ import open_loop/store
 import open_loop/vcs
 import open_loop/worker
 import open_loop/workspace
+import s3_loopback
 import wisp/simulate
 
 pub fn main() -> Nil {
@@ -2535,6 +2536,110 @@ pub fn auth_session_cookie_and_github_oauth_test() {
   let _ = remove_dir_erl(data_dir)
 }
 
+pub fn s3_session_auth_and_workspace_list_report_storage_outage_test() {
+  let #(bucket, endpoint) = s3_loopback.start(10)
+  let storage = s3_loopback.storage(endpoint, "session-memberships")
+  let assert Ok(started) = workspace.start_with_storage(storage)
+  let assert Ok(_) = workspace.create(started.data, "Invited", "gh:42", "lin")
+  let #(base, data_dir) =
+    start_test_ctx_full(
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let cfg =
+    auth.AuthConfig(
+      ..base.auth,
+      github_client_id: Some("client"),
+      github_client_secret: Some("secret"),
+      github_allowed_users: ["admin"],
+    )
+  let ctx = ops.Context(..base, auth: cfg, workspaces: started.data)
+  let cookie = fn(login) {
+    #(
+      "cookie",
+      auth.session_cookie_name
+        <> "="
+        <> auth.mint_session_cookie(
+        cfg,
+        "gh:42",
+        login,
+        "github",
+        auth.now_ms() / 1000,
+      ),
+    )
+  }
+  let member_headers = [cookie("lin")]
+  assert http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", member_headers).status
+    == 200
+  s3_loopback.fail_next(bucket, 4, 503)
+  let auth_error =
+    http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", member_headers)
+  assert auth_error.status == 503
+  assert string.contains(simulate.read_body(auth_error), "\"unavailable\"")
+  s3_loopback.fail_next(bucket, 4, 503)
+  assert http_req(ctx, ghttp.Get, "/api/v1/auth/status", "", member_headers).status
+    == 503
+  // Allowlisted sessions skip membership validation, so this exercises the
+  // failure in the workspace directory lookup after auth already succeeded.
+  s3_loopback.fail_next(bucket, 4, 503)
+  assert http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", [cookie("admin")]).status
+    == 503
+  assert http_req(ctx, ghttp.Get, "/api/v1/workspaces", "", [
+      #("cookie", "invalid"),
+    ]).status
+    == 401
+  let _ = remove_dir_erl(data_dir)
+  s3_loopback.stop(bucket)
+}
+
+pub fn cross_replica_connector_revocation_closes_active_socket_test() {
+  let #(bucket, endpoint) = s3_loopback.start(10)
+  let assert Ok(a) =
+    workspace.start_with_storage(s3_loopback.storage(endpoint, "revocation"))
+  let assert Ok(b) =
+    workspace.start_with_storage(s3_loopback.storage(endpoint, "revocation"))
+  let assert Ok(w) = workspace.create(a.data, "Shared workspace", "gh:1", "ada")
+  let assert Ok(#(token, plaintext)) =
+    workspace.create_token(
+      a.data,
+      w.id,
+      workspace.ConnectorToken,
+      "station",
+      "gh:1",
+    )
+  let #(base, data_dir) =
+    start_test_ctx_full(
+      Some("test-admin"),
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let ctx = ops.Context(..base, workspaces: b.data)
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(http.serve(_, ctx, string.repeat("s", 64)))
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let assert Ok(sock) =
+    ws_connect_erl(port, "/v1/connect", "Bearer " <> plaintext)
+  let assert Ok(connected) = ws_recv_text_erl(sock, 2000)
+  assert string.contains(connected, "\"type\":\"connected\"")
+  assert workspace.revoke_token(a.data, w.id, token.id)
+    == Ok(workspace.ConnectorToken)
+  let assert Ok(_) =
+    ws_send_text_erl(
+      sock,
+      "{\"id\":\"post-revocation\",\"type\":\"request\",\"method\":\"task.index\"}",
+    )
+  assert ws_recv_text_erl(sock, 2000) == Error("closed")
+  ws_close_erl(sock)
+  let _ = remove_dir_erl(data_dir)
+  s3_loopback.stop(bucket)
+}
+
 pub fn monoid_connector_websocket_and_rpc_test() {
   let conn_dir = "/tmp/open_loop_conn_test_" <> random_hex(6)
   let assert Ok(started_conn) = connector.start_with_dir(conn_dir)
@@ -2841,7 +2946,8 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
   let ctx = ops.Context(..base_ctx, auth: gh_cfg)
 
   // Alice (allowlisted) gets personal workspace `ws_a`
-  let alice_ws_list = workspace.ensure_user(ctx.workspaces, "gh:1001", "alice")
+  let assert Ok(alice_ws_list) =
+    workspace.ensure_user(ctx.workspaces, "gh:1001", "alice")
   let assert [ws_a] = alice_ws_list
   let now_sec = auth.now_ms() / 1000
   let alice_cookie =

@@ -24,6 +24,8 @@ import mist
 import open_loop/events.{type Hub as EventsHub, Event}
 import open_loop/model.{type Loop}
 import open_loop/monoid.{type MonoidClient, MonoidClient}
+import open_loop/storage/local_fs
+import open_loop/storage/port.{type Storage}
 import open_loop/workspace
 
 const heartbeat_interval_ms = 15_000
@@ -31,8 +33,6 @@ const heartbeat_interval_ms = 15_000
 const stale_timeout_ms = 45_000
 
 const rpc_timeout_ms = 25_000
-
-type ReadError
 
 pub const default_monoid_app_url = "https://app.still.fail"
 
@@ -83,7 +83,7 @@ pub opaque type Message {
     at_ms: Int,
   )
   SyncTaskSeqs(conn_id: String, pairs: List(#(String, Int)))
-  NextTaskSeq(task_id: String, reply: Subject(Int))
+  NextTaskSeq(task_id: String, reply: Subject(Result(Int, String)))
   RecordPost(
     conn_id: String,
     task_id: String,
@@ -127,7 +127,7 @@ type PendingRpc {
 
 type State {
   State(
-    data_dir: Option(String),
+    storage: Option(Storage),
     stations: Dict(String, StationEntry),
     pending: Dict(String, PendingRpc),
     task_seqs: Dict(String, Int),
@@ -148,24 +148,40 @@ pub fn start() -> Result(actor.Started(ConnectorHub), actor.StartError) {
 pub fn start_with_dir(
   data_dir: String,
 ) -> Result(actor.Started(ConnectorHub), actor.StartError) {
-  start_with_options(Some(data_dir), None)
+  start_with_storage(local_fs.new(data_dir))
+}
+
+pub fn start_with_storage(
+  storage: Storage,
+) -> Result(actor.Started(ConnectorHub), actor.StartError) {
+  start_with_options(Some(storage), None)
 }
 
 pub fn supervised(
   data_dir: String,
   name: process.Name(Message),
 ) -> supervision.ChildSpecification(ConnectorHub) {
-  supervision.worker(fn() { start_with_options(Some(data_dir), Some(name)) })
+  supervised_with_storage(local_fs.new(data_dir), name)
+}
+
+pub fn supervised_with_storage(
+  storage: Storage,
+  name: process.Name(Message),
+) -> supervision.ChildSpecification(ConnectorHub) {
+  supervision.worker(fn() { start_with_options(Some(storage), Some(name)) })
 }
 
 fn start_with_options(
-  data_dir: Option(String),
+  storage: Option(Storage),
   name: Option(process.Name(Message)),
 ) -> Result(actor.Started(ConnectorHub), actor.StartError) {
-  let initial_seqs = case data_dir {
-    Some(dir) -> load_persisted_seqs(dir)
-    None -> dict.new()
-  }
+  use initial_seqs <- result.try(case storage {
+    Some(storage) ->
+      load_seqs(storage)
+      |> result.map(fn(pair) { pair.0 })
+      |> result.map_error(actor.InitFailed)
+    None -> Ok(dict.new())
+  })
   let builder =
     actor.new_with_initialiser(1000, fn(self) {
       let selector =
@@ -177,7 +193,7 @@ fn start_with_options(
         None -> ConnectorHub(self)
       }
       actor.initialised(State(
-        data_dir:,
+        storage:,
         stations: dict.new(),
         pending: dict.new(),
         task_seqs: initial_seqs,
@@ -301,6 +317,7 @@ pub fn handle_ws(
   workspace_id: String,
   workspace_name: Option(String),
   token_id: Option(String),
+  authorized: fn() -> Bool,
 ) -> Response(mist.ResponseData) {
   let query = case req.query {
     Some(q) -> uri.parse_query(q) |> result.unwrap([])
@@ -451,21 +468,26 @@ pub fn handle_ws(
       case msg {
         mist.Custom(CloseNow) -> mist.stop()
         mist.Custom(SendText(frame)) ->
-          case mist.send_text_frame(conn, frame) {
-            Ok(_) -> mist.continue(st)
-            Error(_) -> mist.stop()
+          case authorized() {
+            False -> mist.stop()
+            True ->
+              case mist.send_text_frame(conn, frame) {
+                Ok(_) -> mist.continue(st)
+                Error(_) -> mist.stop()
+              }
           }
         mist.Custom(HeartbeatTick) -> {
           let now = now_ms()
-          case now - st.last_rx_ms > stale_timeout_ms {
-            True -> {
+          case authorized(), now - st.last_rx_ms > stale_timeout_ms {
+            False, _ -> mist.stop()
+            True, True -> {
               logging.log(
                 logging.Warning,
                 "monoid connector stale (>45s silent): " <> st.station_name,
               )
               mist.stop()
             }
-            False -> {
+            True, False -> {
               let delay = heartbeat_interval_ms
               let _ = process.send_after(st.self, delay, HeartbeatTick)
               case mist.send_text_frame(conn, "{\"type\":\"heartbeat\"}") {
@@ -475,11 +497,15 @@ pub fn handle_ws(
             }
           }
         }
-        mist.Text(raw) -> {
-          let now = now_ms()
-          handle_ws_text(st, raw, now, conn)
-          mist.continue(WsState(..st, last_rx_ms: now))
-        }
+        mist.Text(raw) ->
+          case authorized() {
+            False -> mist.stop()
+            True -> {
+              let now = now_ms()
+              handle_ws_text(st, raw, now, conn)
+              mist.continue(WsState(..st, last_rx_ms: now))
+            }
+          }
         mist.Binary(_) -> mist.continue(st)
         mist.Closed | mist.Shutdown -> mist.stop()
       }
@@ -906,8 +932,8 @@ fn parse_hello_tasks(raw: String) -> List(#(String, Int)) {
 fn next_task_seq(hub: ConnectorHub, task_id: String) -> Result(Int, String) {
   let reply = process.new_subject()
   process.send(hub.subject, NextTaskSeq(task_id, reply))
-  case process.receive(reply, 3000) {
-    Ok(seq) -> Ok(seq)
+  case process.receive(reply, port.operation_timeout_ms + 25_000) {
+    Ok(seq) -> seq
     Error(_) -> Error("connector hub timed out allocating task sequence")
   }
 }
@@ -920,7 +946,7 @@ fn record_post(
 ) -> Result(Int, String) {
   let reply = process.new_subject()
   process.send(hub.subject, RecordPost(conn_id:, task_id:, post_key:, reply:))
-  case process.receive(reply, 3000) {
+  case process.receive(reply, port.operation_timeout_ms + 25_000) {
     Ok(res) -> res
     Error(_) -> Error("connector hub timed out recording task post")
   }
@@ -1400,9 +1426,21 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
             list.fold(filtered, state.task_workspaces, fn(acc, pair) {
               dict.insert(acc, pair.0, ws_id)
             })
-          case next_seqs == state.task_seqs {
-            True -> Nil
-            False -> persist_seqs(state.data_dir, next_seqs)
+          let next_seqs = case next_seqs == state.task_seqs {
+            True -> next_seqs
+            False ->
+              case
+                update_seqs(state.storage, next_seqs, fn(seqs) { #(seqs, Nil) })
+              {
+                Ok(#(persisted, _)) -> persisted
+                Error(_) -> {
+                  logging.log(
+                    logging.Warning,
+                    "could not persist connector sequence sync",
+                  )
+                  next_seqs
+                }
+              }
           }
           actor.continue(
             State(
@@ -1415,11 +1453,16 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
         }
       }
     NextTaskSeq(task_id, reply) -> {
-      let next = { dict.get(state.task_seqs, task_id) |> result.unwrap(0) } + 1
-      let next_seqs = dict.insert(state.task_seqs, task_id, next)
-      persist_seqs(state.data_dir, next_seqs)
-      process.send(reply, next)
-      actor.continue(State(..state, task_seqs: next_seqs))
+      case allocate_seq(state, task_id) {
+        Ok(#(seqs, next)) -> {
+          process.send(reply, Ok(next))
+          actor.continue(State(..state, task_seqs: seqs))
+        }
+        Error(error) -> {
+          process.send(reply, Error(error))
+          actor.continue(state)
+        }
+      }
     }
     RecordPost(conn_id, task_id, post_key, reply) ->
       case dict.get(state.stations, conn_id) {
@@ -1454,29 +1497,32 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
                   actor.continue(state)
                 }
                 _, _ -> {
-                  let cur =
-                    dict.get(state.task_seqs, task_id) |> result.unwrap(0)
-                  let next = cur + 1
-                  let next_seqs = dict.insert(state.task_seqs, task_id, next)
-                  let next_keys = case post_key {
-                    "" -> state.post_keys
-                    k -> dict.insert(state.post_keys, task_id, #(k, next))
+                  case allocate_seq(state, task_id) {
+                    Error(error) -> {
+                      process.send(reply, Error(error))
+                      actor.continue(state)
+                    }
+                    Ok(#(next_seqs, next)) -> {
+                      let next_keys = case post_key {
+                        "" -> state.post_keys
+                        k -> dict.insert(state.post_keys, task_id, #(k, next))
+                      }
+                      let next_routes =
+                        dict.insert(state.task_routes, task_id, conn_id)
+                      let next_ws =
+                        dict.insert(state.task_workspaces, task_id, ws_id)
+                      process.send(reply, Ok(next))
+                      actor.continue(
+                        State(
+                          ..state,
+                          task_seqs: next_seqs,
+                          task_routes: next_routes,
+                          task_workspaces: next_ws,
+                          post_keys: next_keys,
+                        ),
+                      )
+                    }
                   }
-                  let next_routes =
-                    dict.insert(state.task_routes, task_id, conn_id)
-                  let next_ws =
-                    dict.insert(state.task_workspaces, task_id, ws_id)
-                  persist_seqs(state.data_dir, next_seqs)
-                  process.send(reply, Ok(next))
-                  actor.continue(
-                    State(
-                      ..state,
-                      task_seqs: next_seqs,
-                      task_routes: next_routes,
-                      task_workspaces: next_ws,
-                      post_keys: next_keys,
-                    ),
-                  )
                 }
               }
           }
@@ -1658,36 +1704,81 @@ fn pick_station(
   }
 }
 
-fn seqs_path(data_dir: String) -> String {
-  data_dir <> "/connector_seqs.json"
-}
+// Keep the existing object key so volume deployments retain allocated numbers.
+const seqs_key = "connector_seqs.json"
 
-fn load_persisted_seqs(data_dir: String) -> Dict(String, Int) {
-  case read_file(seqs_path(data_dir)) {
-    Error(_) -> dict.new()
-    Ok(bits) ->
-      case bit_array.to_string(bits) {
-        Error(_) -> dict.new()
-        Ok(raw) ->
-          json.parse(raw, decode.dict(decode.string, decode.int))
-          |> result.unwrap(dict.new())
-      }
+fn load_seqs(
+  storage: Storage,
+) -> Result(#(Dict(String, Int), Option(String)), String) {
+  case storage.read_object(seqs_key) {
+    Error(port.NotFound) -> Ok(#(dict.new(), None))
+    Error(_) -> Error("could not load connector sequences")
+    Ok(object) -> {
+      use raw <- result.try(
+        bit_array.to_string(object.bytes)
+        |> result.replace_error("invalid connector sequences"),
+      )
+      use seqs <- result.map(
+        json.parse(raw, decode.dict(decode.string, decode.int))
+        |> result.replace_error("invalid connector sequences"),
+      )
+      #(seqs, Some(object.etag))
+    }
   }
 }
 
-fn persist_seqs(data_dir: Option(String), seqs: Dict(String, Int)) -> Nil {
-  case data_dir {
-    None -> Nil
-    Some(dir) -> {
-      let _ = ensure_dir(dir)
+fn allocate_seq(
+  state: State,
+  task_id: String,
+) -> Result(#(Dict(String, Int), Int), String) {
+  update_seqs(state.storage, state.task_seqs, fn(seqs) {
+    let next = result.unwrap(dict.get(seqs, task_id), 0) + 1
+    #(dict.insert(seqs, task_id, next), next)
+  })
+}
+
+fn update_seqs(
+  storage: Option(Storage),
+  observed: Dict(String, Int),
+  update: fn(Dict(String, Int)) -> #(Dict(String, Int), a),
+) -> Result(#(Dict(String, Int), a), String) {
+  case storage {
+    None -> Ok(update(observed))
+    Some(storage) -> persist_seqs(storage, observed, update, 4)
+  }
+}
+
+fn persist_seqs(
+  storage: Storage,
+  observed: Dict(String, Int),
+  update: fn(Dict(String, Int)) -> #(Dict(String, Int), a),
+  attempts: Int,
+) -> Result(#(Dict(String, Int), a), String) {
+  use #(stored, etag) <- result.try(load_seqs(storage))
+  let merged =
+    dict.fold(observed, stored, fn(all, key, seq) {
+      dict.insert(all, key, int.max(seq, result.unwrap(dict.get(all, key), 0)))
+    })
+  let #(next, value) = update(merged)
+  let write = case next == stored, etag {
+    True, Some(etag) -> Ok(etag)
+    _, etag -> {
       let payload =
-        dict.to_list(seqs)
+        dict.to_list(next)
         |> list.map(fn(pair) { #(pair.0, json.int(pair.1)) })
         |> json.object
         |> json.to_string
-      let _ = write_atomic(seqs_path(dir), <<payload:utf8>>)
-      Nil
+      case etag {
+        Some(etag) -> storage.put_if_match(seqs_key, etag, <<payload:utf8>>)
+        None -> storage.put_if_none_match(seqs_key, <<payload:utf8>>)
+      }
     }
+  }
+  case write {
+    Ok(_) -> Ok(#(next, value))
+    Error(port.PreconditionFailed) if attempts > 1 ->
+      persist_seqs(storage, observed, update, attempts - 1)
+    Error(_) -> Error("could not persist connector sequences")
   }
 }
 
@@ -1696,12 +1787,3 @@ fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
-
-@external(erlang, "open_loop_ffi", "ensure_dir")
-fn ensure_dir(dir: String) -> Result(Nil, String)
-
-@external(erlang, "open_loop_ffi", "read_file")
-fn read_file(path: String) -> Result(BitArray, ReadError)
-
-@external(erlang, "open_loop_ffi", "write_atomic")
-fn write_atomic(path: String, content: BitArray) -> Result(Nil, String)

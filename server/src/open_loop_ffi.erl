@@ -7,12 +7,7 @@
     now_ms/0,
     random_hex/1,
     ensure_dir/1,
-    read_file/1,
     write_atomic/2,
-    list_json_files/1,
-    delete_file/1,
-    rename_file/2,
-    cleanup_tmp_files/1,
     remove_dir_recursive/1,
     safe_call/2,
     validate_rsa_pem/1,
@@ -42,13 +37,6 @@ ensure_dir(Dir) ->
     case filelib:ensure_path(unicode:characters_to_list(Dir)) of
         ok -> {ok, nil};
         {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
-    end.
-
-read_file(Path) ->
-    case file:read_file(unicode:characters_to_list(Path)) of
-        {ok, Bin} -> {ok, Bin};
-        {error, enoent} -> {error, not_found};
-        {error, Reason} -> {error, {io_error, iolist_to_binary(io_lib:format("~p", [Reason]))}}
     end.
 
 write_atomic(Path, Content) ->
@@ -85,57 +73,6 @@ write_and_sync(Tmp, Content) ->
             Res;
         Err ->
             Err
-    end.
-
-list_json_files(Dir) ->
-    DirStr = unicode:characters_to_list(Dir),
-    case file:list_dir(DirStr) of
-        {ok, Entries} ->
-            Jsons = [unicode:characters_to_binary(E) || E <- lists:sort(Entries),
-                     filename:extension(E) =:= ".json"],
-            {ok, Jsons};
-        {error, enoent} ->
-            {ok, []};
-        {error, Reason} ->
-            {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
-    end.
-
-delete_file(Path) ->
-    case file:delete(unicode:characters_to_list(Path)) of
-        ok -> {ok, nil};
-        {error, enoent} -> {ok, nil};
-        {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
-    end.
-
-rename_file(Src, Dst) ->
-    SrcStr = unicode:characters_to_list(Src),
-    DstStr = unicode:characters_to_list(Dst),
-    case filelib:ensure_path(filename:dirname(DstStr)) of
-        ok ->
-            case file:rename(SrcStr, DstStr) of
-                ok -> {ok, nil};
-                {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
-            end;
-        {error, Reason} ->
-            {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
-    end.
-
-cleanup_tmp_files(Dir) ->
-    DirStr = unicode:characters_to_list(Dir),
-    case file:list_dir(DirStr) of
-        {ok, Entries} ->
-            lists:foreach(
-                fun(E) ->
-                    case string:find(E, ".tmp.") of
-                        nomatch -> ok;
-                        _ -> _ = file:delete(filename:join(DirStr, E)), ok
-                    end
-                end,
-                Entries
-            ),
-            nil;
-        _ ->
-            nil
     end.
 
 remove_dir_recursive(Dir) ->

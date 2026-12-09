@@ -50,13 +50,54 @@ Then open <http://127.0.0.1:8080>.
 | `OPEN_LOOP_SESSION_SECRET` | *(derived)* | Optional secret key for signing `HttpOnly` session cookies and OAuth state cookies (defaults to HMAC-derived key from configured auth secret). |
 | `OPEN_LOOP_GITHUB_OAUTH_BASE` | `https://github.com` | GitHub OAuth base URL (for GitHub Enterprise or mock testing). |
 | `OPEN_LOOP_ALLOWED_HOSTS` | *(unset)* | Optional comma-separated hostnames trusted in tokenless mode alongside loopback (`127.0.0.1`, `localhost`, `[::1]`). |
-| `OPEN_LOOP_DATA_DIR` | `.open-loop/data` | Local atomic JSON storage directory. |
+| `OPEN_LOOP_DATA_DIR` | `.open-loop/data` | Local atomic JSON storage directory when `OPEN_LOOP_STORAGE` is unset. |
+| `OPEN_LOOP_STORAGE` | `local://<OPEN_LOOP_DATA_DIR>` | `local:///absolute/path`, `local://relative/path`, or `s3://bucket[/prefix]`. |
 | `OPEN_LOOP_MONOID_MCP_URL` | *(unset)* | Optional direct Monoid Streamable HTTP MCP URL (`chat_create`, `session_send`, `chat_archive`). Overrides outbound connector when set. |
 | `OPEN_LOOP_MONOID_TOKEN` | *(unset)* | Optional bearer token for authenticating to `OPEN_LOOP_MONOID_MCP_URL`. |
 | `OPEN_LOOP_MONOID_CONNECTOR` | `true` on non-loopback | Enable workspace-isolated outbound Monoid station WebSocket connector (`GET /v1/connect`, native `comma <server> <ol_conn_token>` Tasks protocol). Mint per-workspace `ol_conn_*` and `ol_mcp_*` tokens via `/api/v1/workspaces/{workspace_id}/tokens`. |
 | `OPEN_LOOP_GITHUB_TOKEN` | *(unset)* | GitHub token for PR status polling and autonomous PR merges (`PUT /repos/{owner}/{repo}/pulls/{n}/merge`). Runs in deterministic dry-run merge mode when unset. |
 | `OPEN_LOOP_GITHUB_API_BASE` | `https://api.github.com` | GitHub REST API v3 base URL (for GitHub Enterprise or mock testing). |
 | `OPEN_LOOP_ALLOW_NO_CI` | `false` | When `true`, allows GitHub auto-merge when a PR has zero check runs and zero commit statuses (by default, at least one green check/status is required). |
+
+### S3-compatible storage
+
+Set `OPEN_LOOP_STORAGE=s3://bucket[/prefix]` to store all persistent Open
+Loop records in an existing S3-compatible bucket. For Cloudflare R2 or
+MinIO, set `OPEN_LOOP_S3_ENDPOINT` to the service's HTTP(S) origin. HTTPS
+uses the operating system's trusted CA certificates.
+
+| Variable | AWS fallback | Default |
+|---|---|---|
+| `OPEN_LOOP_S3_ENDPOINT` | `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL` | AWS regional S3 endpoint |
+| `OPEN_LOOP_S3_REGION` | `AWS_REGION`, then `AWS_DEFAULT_REGION` | `auto` for a custom endpoint, `us-east-1` for AWS |
+| `OPEN_LOOP_S3_ACCESS_KEY_ID` | `AWS_ACCESS_KEY_ID` | Required for S3 |
+| `OPEN_LOOP_S3_SECRET_ACCESS_KEY` | `AWS_SECRET_ACCESS_KEY` | Required for S3 |
+| `OPEN_LOOP_S3_SESSION_TOKEN` | `AWS_SESSION_TOKEN` | Optional for temporary credentials |
+| `OPEN_LOOP_S3_PATH_STYLE` | | `true` for a custom endpoint or dotted bucket name, `false` otherwise |
+
+Grant bucket listing and object read, write, and delete access for the
+selected prefix. Startup checks the bucket and exits on a connection
+or authentication error. `/readyz` reports `storage_mode` and caches
+the bucket-list or local write probe for five seconds.
+
+Existing local deployments keep using their volume with zero configuration.
+At startup, the server imports legacy `workspaces.json` from the configured
+backend into per-workspace objects and archives the original under
+`workspaces.json.migrated`. To move from a volume to a bucket, stop the
+server and copy the data directory contents to the target prefix before
+starting with the S3 configuration.
+
+Replicas sharing a prefix read workspace credentials and membership from
+storage on each authorization check. The membership directory is keyed by
+the hash of each user ID. A session lists only that user's index and reads
+the corresponding workspace records. Initial memberships use
+`workspace_members/<user-hash>/<workspace-id>.json`. Invitation grants add
+a unique suffix so cleanup of old grants cannot delete a newer grant's
+index. Existing split workspaces are indexed once on upgrade.
+
+The storage layer supports conditional loop updates. Production orchestration uses a single application instance
+per prefix because worker timers and connector WebSocket routing are
+process-local.
 
 ## Development
 
