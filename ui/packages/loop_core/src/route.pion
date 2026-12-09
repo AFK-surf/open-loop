@@ -1,0 +1,266 @@
+// Canonical URL path <-> UI state router for Open Loop.
+//
+// Supported URL paths:
+//   /                                       -> root (active workspace)
+//   /w/<ws_id>                              -> workspace loop list / default loop
+//   /w/<ws_id>/loops/<loop_id>              -> loop detail (All activity)
+//   /w/<ws_id>/loops/<loop_id>/<tab>        -> loop detail (builds|proposals|reflections|signals)
+//   /w/<ws_id>/new                          -> create loop sheet
+//   /w/<ws_id>/settings                     -> workspace settings (Workspaces tab)
+//   /w/<ws_id>/settings/members             -> workspace settings (Members tab)
+//   /w/<ws_id>/settings/stations            -> workspace settings (Stations / Monoid tab)
+// Also parses shorthand paths without `/w/<ws_id>` prefix (`/loops/...`, `/new`, `/settings/...`).
+
+pub struct UiRoute {
+  pub workspace_id : String
+  pub loop_id : String
+  pub stage_tab : Int
+  pub create_open : Bool
+  pub workspace_open : Bool
+  pub workspace_tab : Int
+}
+
+pub fn empty_route() -> UiRoute {
+  UiRoute::{
+    workspace_id: "",
+    loop_id: "",
+    stage_tab: 0,
+    create_open: false,
+    workspace_open: false,
+    workspace_tab: 0,
+  }
+}
+
+pub fn stage_tab_slug(idx : Int) -> String {
+  if idx == 1 {
+    "builds"
+  } else if idx == 2 {
+    "proposals"
+  } else if idx == 3 {
+    "reflections"
+  } else if idx == 4 {
+    "signals"
+  } else {
+    ""
+  }
+}
+
+pub fn stage_tab_from_slug(slug : String) -> Int {
+  match slug {
+    "builds" => 1
+    "proposals" => 2
+    "reflections" => 3
+    "signals" => 4
+    _ => 0
+  }
+}
+
+pub fn workspace_tab_slug(idx : Int) -> String {
+  if idx == 1 {
+    "members"
+  } else if idx == 2 {
+    "stations"
+  } else {
+    ""
+  }
+}
+
+pub fn workspace_tab_from_slug(slug : String) -> Int {
+  match slug {
+    "members" => 1
+    "stations" | "monoid" => 2
+    _ => 0
+  }
+}
+
+fn hex_val(cu : Int) -> Int {
+  if cu >= 48 && cu <= 57 {
+    cu - 48
+  } else if cu >= 65 && cu <= 70 {
+    cu - 55
+  } else if cu >= 97 && cu <= 102 {
+    cu - 87
+  } else {
+    -1
+  }
+}
+
+fn ascii_char(code : Int) -> String {
+  let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  if code >= 32 && code <= 126 {
+    table.slice(code - 32, code - 31)
+  } else {
+    ""
+  }
+}
+
+pub fn encode_path_segment(s : String) -> String {
+  let out : Array[String] = []
+  let hex = "0123456789ABCDEF"
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let cu = s.code_unit_at(i)
+    let safe = (cu >= 48 && cu <= 57) || (cu >= 65 && cu <= 90) || (cu >= 97 && cu <= 122) || cu == 45 || cu == 95 || cu == 46 || cu == 126
+    if safe {
+      out.push(s.slice(i, i + 1))
+    } else if cu >= 32 && cu < 128 {
+      let hi = (cu / 16) % 16
+      let lo = cu % 16
+      out.push("%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1))
+    }
+    i = i + 1
+  }
+  out.join("")
+}
+
+pub fn decode_path_segment(s : String) -> String {
+  let out : Array[String] = []
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let ch = s.slice(i, i + 1)
+    if ch == "%" && i + 2 < n {
+      let hi = hex_val(s.code_unit_at(i + 1))
+      let lo = hex_val(s.code_unit_at(i + 2))
+      if hi >= 0 && lo >= 0 {
+        let code = hi * 16 + lo
+        if code >= 32 && code <= 126 {
+          out.push(ascii_char(code))
+          i = i + 3
+          continue
+        }
+      }
+    }
+    out.push(ch)
+    i = i + 1
+  }
+  out.join("")
+}
+
+fn split_path_segments(raw_path : String) -> Array[String] {
+  let mut clean = raw_path.trim()
+  let mut q_idx = -1
+  let mut i = 0
+  while i < clean.length() {
+    let ch = clean.slice(i, i + 1)
+    if ch == "?" || ch == "#" {
+      q_idx = i
+      break
+    }
+    i = i + 1
+  }
+  if q_idx >= 0 {
+    clean = clean.slice(0, q_idx)
+  }
+  let out : Array[String] = []
+  let mut start = 0
+  let mut pos = 0
+  let n = clean.length()
+  while pos <= n {
+    let at_sep = pos == n || clean.slice(pos, pos + 1) == "/"
+    if at_sep {
+      if pos > start {
+        let seg = decode_path_segment(clean.slice(start, pos)).trim()
+        if seg != "" {
+          out.push(seg)
+        }
+      }
+      start = pos + 1
+    }
+    pos = pos + 1
+  }
+  out
+}
+
+pub fn parse_route(pathname : String) -> UiRoute {
+  let segs = split_path_segments(pathname)
+  let mut ws_id = ""
+  let mut off = 0
+  if segs.length() >= 2 && segs[0] == "w" {
+    ws_id = segs[1]
+    off = 2
+  }
+  let rem = segs.length() - off
+  if rem <= 0 {
+    return UiRoute::{
+      workspace_id: ws_id,
+      loop_id: "",
+      stage_tab: 0,
+      create_open: false,
+      workspace_open: false,
+      workspace_tab: 0,
+    }
+  }
+  let head = segs[off]
+  if head == "new" {
+    UiRoute::{
+      workspace_id: ws_id,
+      loop_id: "",
+      stage_tab: 0,
+      create_open: true,
+      workspace_open: false,
+      workspace_tab: 0,
+    }
+  } else if head == "settings" {
+    let tab = if rem >= 2 { workspace_tab_from_slug(segs[off + 1]) } else { 0 }
+    UiRoute::{
+      workspace_id: ws_id,
+      loop_id: "",
+      stage_tab: 0,
+      create_open: false,
+      workspace_open: true,
+      workspace_tab: tab,
+    }
+  } else if head == "loops" && rem >= 2 {
+    let lid = segs[off + 1]
+    let tab = if rem >= 3 { stage_tab_from_slug(segs[off + 2]) } else { 0 }
+    UiRoute::{
+      workspace_id: ws_id,
+      loop_id: lid,
+      stage_tab: tab,
+      create_open: false,
+      workspace_open: false,
+      workspace_tab: 0,
+    }
+  } else {
+    UiRoute::{
+      workspace_id: ws_id,
+      loop_id: "",
+      stage_tab: 0,
+      create_open: false,
+      workspace_open: false,
+      workspace_tab: 0,
+    }
+  }
+}
+
+pub fn format_route(route : UiRoute) -> String {
+  let ws = route.workspace_id.trim()
+  let prefix = if ws != "" { "/w/" + encode_path_segment(ws) } else { "" }
+  if route.create_open {
+    prefix + "/new"
+  } else if route.workspace_open {
+    let slug = workspace_tab_slug(route.workspace_tab)
+    if slug != "" {
+      prefix + "/settings/" + slug
+    } else {
+      prefix + "/settings"
+    }
+  } else {
+    let lid = route.loop_id.trim()
+    if lid != "" {
+      let tab_slug = stage_tab_slug(route.stage_tab)
+      let base = prefix + "/loops/" + encode_path_segment(lid)
+      if tab_slug != "" {
+        base + "/" + tab_slug
+      } else {
+        base
+      }
+    } else if prefix != "" {
+      prefix
+    } else {
+      "/"
+    }
+  }
+}
