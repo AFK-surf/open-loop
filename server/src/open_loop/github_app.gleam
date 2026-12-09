@@ -20,6 +20,7 @@ import gleam/result
 import gleam/string
 import gleam/uri
 import logging
+import open_loop/broker/port as broker
 
 /// Safety margin before installation token expiry to force a fresh mint (2 minutes).
 const token_refresh_margin_ms = 120_000
@@ -57,7 +58,11 @@ pub type RepoSummary {
 }
 
 pub opaque type GitHubApp {
-  GitHubApp(config: GitHubAppConfig, subject: Subject(Message))
+  GitHubApp(
+    config: GitHubAppConfig,
+    subject: Subject(Message),
+    broker: broker.Broker,
+  )
 }
 
 type CachedToken {
@@ -134,7 +139,15 @@ pub fn from_name(
   config: GitHubAppConfig,
   name: process.Name(Message),
 ) -> GitHubApp {
-  GitHubApp(config:, subject: process.named_subject(name))
+  from_name_with_broker(config, name, broker.local())
+}
+
+pub fn from_name_with_broker(
+  config: GitHubAppConfig,
+  name: process.Name(Message),
+  broker: broker.Broker,
+) -> GitHubApp {
+  GitHubApp(config:, subject: process.named_subject(name), broker:)
 }
 
 pub fn config(app: GitHubApp) -> GitHubAppConfig {
@@ -166,25 +179,41 @@ pub fn connect_oauth_url(
 pub fn start_actor(
   config: GitHubAppConfig,
 ) -> Result(actor.Started(GitHubApp), actor.StartError) {
-  start_with_name(config, None)
+  start_with_broker(config, broker.local())
+}
+
+pub fn start_with_broker(
+  config: GitHubAppConfig,
+  broker: broker.Broker,
+) -> Result(actor.Started(GitHubApp), actor.StartError) {
+  start_with_name(config, None, broker)
 }
 
 pub fn supervised(
   config: GitHubAppConfig,
   name: process.Name(Message),
 ) -> supervision.ChildSpecification(GitHubApp) {
-  supervision.worker(fn() { start_with_name(config, Some(name)) })
+  supervised_with_broker(config, name, broker.local())
+}
+
+pub fn supervised_with_broker(
+  config: GitHubAppConfig,
+  name: process.Name(Message),
+  broker: broker.Broker,
+) -> supervision.ChildSpecification(GitHubApp) {
+  supervision.worker(fn() { start_with_name(config, Some(name), broker) })
 }
 
 fn start_with_name(
   config: GitHubAppConfig,
   name: Option(process.Name(Message)),
+  broker: broker.Broker,
 ) -> Result(actor.Started(GitHubApp), actor.StartError) {
   let builder =
     actor.new_with_initialiser(1000, fn(self) {
       let handle = case name {
-        Some(n) -> from_name(config, n)
-        None -> GitHubApp(config:, subject: self)
+        Some(n) -> from_name_with_broker(config, n, broker)
+        None -> GitHubApp(config:, subject: self, broker:)
       }
       actor.initialised(State(
         config:,
@@ -335,26 +364,53 @@ pub fn put_connect_candidates(
   workspace_id: String,
   user_id: String,
   installations: List(InstallationInfo),
-) -> Nil {
-  let reply = process.new_subject()
-  process.send(
-    app.subject,
-    PutCandidates(workspace_id:, user_id:, installations:, reply:),
-  )
-  let _ = process.receive(reply, 5000)
-  Nil
+) -> Result(Nil, String) {
+  case app.broker.mode {
+    "redis" -> {
+      let key = candidate_key(workspace_id, user_id)
+      case installations {
+        [] -> broker.kv_del(app.broker, key)
+        _ ->
+          broker.kv_set(
+            app.broker,
+            key,
+            candidate_json(installations),
+            candidate_ttl_ms,
+          )
+      }
+    }
+    _ -> {
+      let reply = process.new_subject()
+      process.send(
+        app.subject,
+        PutCandidates(workspace_id:, user_id:, installations:, reply:),
+      )
+      process.receive(reply, 5000) |> result.replace_error(candidate_timeout)
+    }
+  }
 }
 
 pub fn get_connect_candidates(
   app: GitHubApp,
   workspace_id: String,
   user_id: String,
-) -> List(InstallationInfo) {
-  let reply = process.new_subject()
-  process.send(app.subject, GetCandidates(workspace_id:, user_id:, reply:))
-  case process.receive(reply, 5000) {
-    Ok(items) -> items
-    Error(_) -> []
+) -> Result(List(InstallationInfo), String) {
+  case app.broker.mode {
+    "redis" -> {
+      use stored <- result.try(broker.kv_get(
+        app.broker,
+        candidate_key(workspace_id, user_id),
+      ))
+      case stored {
+        None -> Ok([])
+        Some(raw) -> parse_candidates(raw)
+      }
+    }
+    _ -> {
+      let reply = process.new_subject()
+      process.send(app.subject, GetCandidates(workspace_id:, user_id:, reply:))
+      process.receive(reply, 5000) |> result.replace_error(candidate_timeout)
+    }
   }
 }
 
@@ -364,14 +420,114 @@ pub fn consume_connect_candidate(
   user_id: String,
   installation_id: Int,
 ) -> Result(InstallationInfo, String) {
-  let reply = process.new_subject()
-  process.send(
-    app.subject,
-    ConsumeCandidate(workspace_id:, user_id:, installation_id:, reply:),
+  case app.broker.mode {
+    "redis" ->
+      consume_shared_candidate(
+        app.broker,
+        candidate_key(workspace_id, user_id),
+        installation_id,
+        4,
+      )
+    _ -> {
+      let reply = process.new_subject()
+      process.send(
+        app.subject,
+        ConsumeCandidate(workspace_id:, user_id:, installation_id:, reply:),
+      )
+      case process.receive(reply, 5000) {
+        Ok(res) -> res
+        Error(_) -> Error(candidate_timeout)
+      }
+    }
+  }
+}
+
+const candidate_timeout = "GitHub connection session timed out; please try again"
+
+fn candidate_key(workspace_id: String, user_id: String) -> String {
+  "gh_cand:"
+  <> uri.percent_encode(workspace_id)
+  <> ":"
+  <> uri.percent_encode(user_id)
+}
+
+fn candidate_json(installations: List(InstallationInfo)) -> String {
+  json.array(installations, fn(info) {
+    json.object([
+      #("id", json.int(info.installation_id)),
+      #(
+        "account",
+        json.object([
+          #("id", json.int(info.account_id)),
+          #("login", json.string(info.account_login)),
+          #("type", json.string(info.account_type)),
+        ]),
+      ),
+      #("suspended_at", case info.suspended {
+        True -> json.string("")
+        False -> json.null()
+      }),
+    ])
+  })
+  |> json.to_string
+}
+
+fn parse_candidates(raw: String) -> Result(List(InstallationInfo), String) {
+  json.parse(raw, decode.list(installation_info_decoder()))
+  |> result.replace_error("Invalid shared GitHub connection session")
+}
+
+/// CAS preserves the original deadline and prevents a second replica from
+/// consuming the same verified installation or overwriting a newer OAuth flow.
+const consume_candidate_script =
+  "
+local previous = redis.call('GET', KEYS[1])
+if previous ~= ARGV[1] then return 0 end
+if ARGV[2] == '' then
+  redis.call('DEL', KEYS[1])
+else
+  redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+end
+return 1
+"
+
+fn consume_shared_candidate(
+  broker: broker.Broker,
+  key: String,
+  installation_id: Int,
+  attempts: Int,
+) -> Result(InstallationInfo, String) {
+  use found <- result.try(broker.kv_get(broker, key))
+  use raw <- result.try(option.to_result(
+    found,
+    "GitHub connection session expired; click Connect Existing again",
+  ))
+  use candidates <- result.try(parse_candidates(raw))
+  let #(chosen, remaining) =
+    list.partition(candidates, fn(info) {
+      info.installation_id == installation_id
+    })
+  use candidate <- result.try(
+    list.first(chosen)
+    |> result.replace_error(
+      "GitHub installation was not found in your verified session; click Connect Existing again",
+    ),
   )
-  case process.receive(reply, 5000) {
-    Ok(res) -> res
-    Error(_) -> Error("GitHub connection session timed out; please try again")
+  let replacement = case remaining {
+    [] -> ""
+    _ -> candidate_json(remaining)
+  }
+  use updated <- result.try(
+    broker.eval_script(broker, consume_candidate_script, [key], [
+      raw,
+      replacement,
+    ]),
+  )
+  case updated {
+    broker.Number(1) -> Ok(candidate)
+    broker.Number(0) if attempts > 1 ->
+      consume_shared_candidate(broker, key, installation_id, attempts - 1)
+    _ -> Error("GitHub connection session changed; please try again")
   }
 }
 

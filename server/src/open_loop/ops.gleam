@@ -17,6 +17,7 @@ import logging
 import open_loop/auth.{
   type AuthConfig, type Principal, GlobalToken, LocalAdmin, ScopedMcp, User,
 }
+import open_loop/broker/port as broker
 import open_loop/connector.{type ConnectorHub}
 import open_loop/events.{type Hub, Event}
 import open_loop/github_app.{type GitHubApp}
@@ -38,6 +39,7 @@ pub type Context {
   Context(
     store: Store,
     hub: Hub,
+    broker: broker.Broker,
     registry: Registry,
     connector: ConnectorHub,
     workspaces: WorkspaceStore,

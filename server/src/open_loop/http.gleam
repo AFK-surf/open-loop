@@ -21,6 +21,7 @@ import gleam/uri
 import logging
 import mist
 import open_loop/auth.{type Principal, GlobalToken, LocalAdmin, ScopedMcp, User}
+import open_loop/broker/port as broker
 import open_loop/connector
 import open_loop/events
 import open_loop/github_app
@@ -160,7 +161,9 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
       )
     Get, ["readyz"] -> {
       let st = store.health(ctx.store)
-      let ready = st.writable && st.active_skipped_records == 0
+      let broker_healthy = result.is_ok(broker.health(ctx.broker))
+      let ready =
+        st.writable && st.active_skipped_records == 0 && broker_healthy
       let status = case ready {
         True -> 200
         False -> 503
@@ -175,6 +178,8 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
             #("monoid_mode", json.string(ctx.monoid_mode)),
             #("store_writable", json.bool(st.writable)),
             #("storage_mode", json.string(st.storage_mode)),
+            #("broker_mode", json.string(ctx.broker.mode)),
+            #("broker_healthy", json.bool(broker_healthy)),
             #("active_skipped_records", json.int(st.active_skipped_records)),
             #("quarantined_records", json.int(st.quarantined_records)),
             #("migrated_records", json.int(st.migrated_records)),
@@ -944,26 +949,31 @@ fn handle_github_app_candidates(
                   list.map(ws.github_installations, fn(i) { i.installation_id })
                 Error(_) -> []
               }
-              let items =
-                github_app.get_connect_candidates(app, ws_id, user_id)
-                |> list.filter(fn(c) {
-                  !list.contains(existing_ids, c.installation_id)
-                })
-              let encoded =
-                json.object([
-                  #(
-                    "candidates",
-                    json.array(items, fn(c) {
-                      json.object([
-                        #("installation_id", json.int(c.installation_id)),
-                        #("account_login", json.string(c.account_login)),
-                        #("account_type", json.string(c.account_type)),
-                      ])
-                    }),
-                  ),
-                ])
-              wisp.json_response(json.to_string(encoded), 200)
-              |> response.set_header("cache-control", "no-store")
+              case github_app.get_connect_candidates(app, ws_id, user_id) {
+                Error(reason) -> json_error(503, "unavailable", reason)
+                Ok(candidates) -> {
+                  let items =
+                    candidates
+                    |> list.filter(fn(c) {
+                      !list.contains(existing_ids, c.installation_id)
+                    })
+                  let encoded =
+                    json.object([
+                      #(
+                        "candidates",
+                        json.array(items, fn(c) {
+                          json.object([
+                            #("installation_id", json.int(c.installation_id)),
+                            #("account_login", json.string(c.account_login)),
+                            #("account_type", json.string(c.account_type)),
+                          ])
+                        }),
+                      ),
+                    ])
+                  wisp.json_response(json.to_string(encoded), 200)
+                  |> response.set_header("cache-control", "no-store")
+                }
+              }
             }
           }
         }
@@ -1429,15 +1439,26 @@ fn handle_github_app_callback(
                                                 "save_failed",
                                               )
                                           }
-                                        _, _ -> {
-                                          github_app.put_connect_candidates(
-                                            app,
-                                            ws_id,
-                                            user_id,
-                                            unbound,
-                                          )
-                                          redirect_notice(ws_id, "pick_account")
-                                        }
+                                        _, _ ->
+                                          case
+                                            github_app.put_connect_candidates(
+                                              app,
+                                              ws_id,
+                                              user_id,
+                                              unbound,
+                                            )
+                                          {
+                                            Ok(_) ->
+                                              redirect_notice(
+                                                ws_id,
+                                                "pick_account",
+                                              )
+                                            Error(_) ->
+                                              redirect_err(
+                                                Some(ws_id),
+                                                "save_failed",
+                                              )
+                                          }
                                       }
                                     }
                                   }

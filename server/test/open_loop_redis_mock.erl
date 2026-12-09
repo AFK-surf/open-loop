@@ -1,0 +1,298 @@
+%% Loopback RESP fixture. One mailbox serializes commands, as Redis does.
+-module(open_loop_redis_mock).
+-behaviour(gen_server).
+-include_lib("public_key/include/public_key.hrl").
+-export([start/1, stop/1, drop_clients/1, available/2, advance/2, command_status_redacted/2, verify_resp/0, verify_tls/0]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+
+start(Auth) ->
+    {ok, Pid} = gen_server:start_link(?MODULE, Auth, []),
+    {Pid, gen_server:call(Pid, port)}.
+stop(Pid) -> gen_server:stop(Pid), nil.
+drop_clients(Pid) -> gen_server:call(Pid, drop_clients).
+available(Pid, Value) -> gen_server:call(Pid, {available, Value}).
+advance(Pid, Ms) -> gen_server:call(Pid, {advance, Ms}).
+
+command_status_redacted({broker, _, _, _, {some, {Cmd, Sub}}}, Sensitive) ->
+    lists:all(fun(Pid) ->
+        Status = sys:get_status(Pid),
+        binary:match(iolist_to_binary(io_lib:format("~p", [Status])), Sensitive) =:= nomatch
+    end, [Cmd, Sub]).
+
+verify_resp() ->
+    <<"*2\r\n$3\r\nGET\r\n$4\r\na\r\nb\r\n">> =
+        iolist_to_binary(open_loop_redis_ffi:encode([<<"GET">>, <<"a\r\nb">>])),
+    {ok, {items, [{text, <<"hello">>}, {number, -9}, null]}, <<"+PONG\r\n">>} =
+        open_loop_redis_ffi:parse(<<"*3\r\n$5\r\nhello\r\n:-9\r\n$-1\r\n+PONG\r\n">>),
+    more = open_loop_redis_ffi:parse(<<"*1\r\n$5\r\nhe">>),
+    error = open_loop_redis_ffi:parse(<<"$3\r\nabczx">>),
+    {ok, redis_error, <<>>} = open_loop_redis_ffi:parse(<<"-ERR sensitive value\r\n">>),
+    true.
+
+verify_tls() ->
+    {ok, _} = application:ensure_all_started(ssl),
+    Signing = [{digest, sha256}, {key, {rsa, 2048, 65537}}],
+    Root = public_key:pkix_test_root_cert("Redis test CA", Signing),
+    Alt = #'Extension'{extnID = ?'id-ce-subjectAltName',
+                       extnValue = [{dNSName, "localhost"}]},
+    Options = public_key:pkix_test_data(#{root => Root, intermediates => [],
+        peer => [{extensions, [Alt]} | Signing]}),
+    File = filename:join(os:getenv("TMPDIR", "/tmp"),
+                         "open-loop-test-ca-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8)))),
+    Pem = public_key:pem_encode([{'Certificate', maps:get(cert, Root), not_encrypted}]),
+    ok = file:write_file(File, Pem, [exclusive]),
+    {ok, Mock} = gen_server:start_link(?MODULE, {tls, Options}, []),
+    Port = integer_to_binary(gen_server:call(Mock, port)),
+    try
+        {ok, Untrusted} = open_loop_redis_ffi:parse_url(<<"rediss://localhost:", Port/binary>>),
+        {error, _} = open_loop_redis_ffi:start(Untrusted, false),
+        _ = public_key:cacerts_clear(),
+        ok = public_key:cacerts_load(File),
+        {ok, {started, _, Client}} = open_loop_redis_ffi:start(Untrusted, false),
+        try
+            {ok, {text, <<"PONG">>}} = open_loop_redis_ffi:command(Client, [<<"PING">>]),
+            {ok, Mismatch} = open_loop_redis_ffi:parse_url(<<"rediss://127.0.0.1:", Port/binary>>),
+            {error, _} = open_loop_redis_ffi:start(Mismatch, false),
+            true
+        after open_loop_redis_ffi:stop(Client)
+        end
+    after
+        stop(Mock),
+        _ = public_key:cacerts_clear(),
+        file:delete(File)
+    end.
+
+init({tls, Options}) ->
+    {ok, Socket} = ssl:listen(0, [binary, {active, false}, {log_level, none}, {ip, {127, 0, 0, 1}} | Options]),
+    {ok, {_, Port}} = ssl:sockname(Socket),
+    init_listener({tls, Socket}, Port, []);
+init(Auth) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true},
+                                     {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Listen),
+    init_listener({tcp, Listen}, Port, Auth).
+
+init_listener(Listen, Port, Auth) ->
+    Server = self(),
+    spawn_link(fun() -> accept(Listen, Server) end),
+    {ok, #{listen => Listen, port => Port, auth => Auth, available => true,
+           clients => #{}, keys => #{}, offset => 0}}.
+
+handle_call(port, _, #{port := Port} = State) -> {reply, Port, State};
+handle_call({available, Value}, _, State) -> {reply, nil, State#{available := Value}};
+handle_call({advance, Ms}, _, #{offset := Offset} = State) ->
+    {reply, nil, State#{offset := Offset + Ms}};
+handle_call(drop_clients, _, #{clients := Clients} = State) ->
+    maps:foreach(fun(Pid, _) -> Pid ! close end, Clients),
+    {reply, nil, State#{clients := #{}}};
+handle_call({client, Pid}, _, #{clients := Clients, auth := Auth} = State) ->
+    monitor(process, Pid),
+    Client = #{authorized => Auth =:= [], db => 0, channels => []},
+    {reply, ok, State#{clients := Clients#{Pid => Client}}};
+handle_call({command, _, _}, _, #{available := false} = State) ->
+    {reply, disconnect, State};
+handle_call({command, Pid, Parts}, _, #{clients := Clients} = State) ->
+    case maps:find(Pid, Clients) of
+        {ok, Client} ->
+            {Response, Next} = command(Parts, Pid, Client, State),
+            {reply, Response, Next};
+        error -> {reply, disconnect, State}
+    end.
+
+handle_cast(_, State) -> {noreply, State}.
+handle_info({'DOWN', _, process, Pid, _}, #{clients := Clients} = State) ->
+    {noreply, State#{clients := maps:remove(Pid, Clients)}};
+handle_info(_, State) -> {noreply, State}.
+
+terminate(_, #{listen := Listen, clients := Clients}) ->
+    maps:foreach(fun(Pid, _) -> Pid ! close end, Clients),
+    close(Listen).
+
+accept({Transport, _} = Listen, Server) ->
+    case accept_socket(Listen) of
+        {ok, Socket} ->
+            Pid = spawn_link(fun() ->
+                receive ready -> start_client({Transport, Socket}, Server)
+                end
+            end),
+            ok = controlling_process({Transport, Socket}, Pid),
+            Pid ! ready,
+            accept(Listen, Server);
+        {error, closed} -> ok
+    end.
+
+accept_socket({tcp, Socket}) -> gen_tcp:accept(Socket);
+accept_socket({tls, Socket}) -> ssl:transport_accept(Socket).
+
+controlling_process({tcp, Socket}, Pid) -> gen_tcp:controlling_process(Socket, Pid);
+controlling_process({tls, Socket}, Pid) -> ssl:controlling_process(Socket, Pid).
+
+start_client({tcp, _} = Conn, Server) -> new_client(Conn, Server);
+start_client({tls, Socket}, Server) ->
+    case ssl:handshake(Socket, 1500) of
+        {ok, TLS} -> new_client({tls, TLS}, Server);
+        _ -> ssl:close(Socket)
+    end.
+
+new_client(Conn, Server) ->
+    ok = gen_server:call(Server, {client, self()}),
+    case activate(Conn) of
+        ok -> connected(Conn, Server, <<>>);
+        _ -> close(Conn)
+    end.
+
+connected({_, Socket} = Conn, Server, Buffer) ->
+    receive
+        {Kind, Socket, Chunk} when Kind =:= tcp; Kind =:= ssl ->
+            case commands(Conn, Server, <<Buffer/binary, Chunk/binary>>) of
+                disconnect -> close(Conn);
+                Rest ->
+                    case activate(Conn) of
+                        ok -> connected(Conn, Server, Rest);
+                        _ -> close(Conn)
+                    end
+            end;
+        {push, Frame} ->
+            case send(Conn, encode(Frame)) of
+                ok -> connected(Conn, Server, Buffer);
+                _ -> close(Conn)
+            end;
+        close -> close(Conn);
+        {Kind, Socket} when Kind =:= tcp_closed; Kind =:= ssl_closed -> ok;
+        {Kind, Socket, _} when Kind =:= tcp_error; Kind =:= ssl_error -> close(Conn)
+    end.
+
+activate({tcp, Socket}) -> inet:setopts(Socket, [{active, once}]);
+activate({tls, Socket}) -> ssl:setopts(Socket, [{active, once}]).
+send({tcp, Socket}, Data) -> gen_tcp:send(Socket, Data);
+send({tls, Socket}, Data) -> ssl:send(Socket, Data).
+close({tcp, Socket}) -> gen_tcp:close(Socket);
+close({tls, Socket}) -> ssl:close(Socket).
+
+commands(Socket, Server, Buffer) ->
+    case open_loop_redis_ffi:parse(Buffer) of
+        more -> Buffer;
+        {ok, {items, Items}, Rest} ->
+            Parts = [P || {text, P} <- Items],
+            case gen_server:call(Server, {command, self(), Parts}) of
+                disconnect -> disconnect;
+                Frames ->
+                    case send(Socket, [encode(Frame) || Frame <- Frames]) of
+                        ok -> commands(Socket, Server, Rest);
+                        _ -> disconnect
+                    end
+            end;
+        _ -> disconnect
+    end.
+
+encode({status, Value}) -> [$+, Value, "\r\n"];
+encode({error, Value}) -> [$-, Value, "\r\n"];
+encode(null) -> "$-1\r\n";
+encode(Value) when is_integer(Value) -> [$:, integer_to_binary(Value), "\r\n"];
+encode(Value) when is_binary(Value) -> [$$, integer_to_binary(byte_size(Value)), "\r\n", Value, "\r\n"];
+encode(Values) when is_list(Values) ->
+    [$*, integer_to_binary(length(Values)), "\r\n", [encode(X) || X <- Values]].
+
+reply(Value, State) -> {[Value], State}.
+
+command([<<"AUTH">> | Auth], Pid, Client, #{auth := Auth} = State) ->
+    reply({status, <<"OK">>}, set_client(Pid, Client#{authorized := true}, State));
+command([<<"AUTH">> | _], _, _, State) ->
+    reply({error, <<"WRONGPASS example rejected-redis-password">>}, State);
+command(_, _, #{authorized := false}, State) ->
+    reply({error, <<"NOAUTH">>}, State);
+command([<<"PING">>], _, #{channels := []}, State) -> reply({status, <<"PONG">>}, State);
+command([<<"PING">>], _, _, State) -> reply([<<"pong">>, <<>>], State);
+command([<<"SELECT">>, Db], Pid, Client, State) ->
+    reply({status, <<"OK">>}, set_client(Pid, Client#{db := binary_to_integer(Db)}, State));
+command([Type | Channels], Pid, Client, State) when
+    Type =:= <<"SUBSCRIBE">>; Type =:= <<"UNSUBSCRIBE">> ->
+    {Frames, Next} = lists:mapfoldl(fun(Channel, Acc) ->
+        Prev = maps:get(channels, Acc),
+        {Kind, Updated} = case Type of
+            <<"SUBSCRIBE">> -> {<<"subscribe">>, lists:usort([Channel | Prev])};
+            <<"UNSUBSCRIBE">> -> {<<"unsubscribe">>, lists:delete(Channel, Prev)}
+        end,
+        {[Kind, Channel, length(Updated)], Acc#{channels := Updated}}
+    end, Client, Channels),
+    {Frames, set_client(Pid, Next, State)};
+command([<<"PUBLISH">>, Channel, Payload], _, _, #{clients := Clients} = State) ->
+    Subscribers = [Pid || {Pid, #{channels := Channels}} <- maps:to_list(Clients),
+                          lists:member(Channel, Channels)],
+    [Pid ! {push, [<<"message">>, Channel, Payload]} || Pid <- Subscribers],
+    reply(length(Subscribers), State);
+command([<<"FLUSHALL">>], _, _, State) -> reply({status, <<"OK">>}, State#{keys := #{}});
+command(Parts, _, #{db := Db}, State) ->
+    case Parts of
+        [<<"EVAL">>, Script, Count | Rest] ->
+            {Keys, Args} = lists:split(binary_to_integer(Count), Rest),
+            {Value, Next} = eval(Script, Db, Keys, Args, State),
+            reply(Value, Next);
+        _ ->
+            {Value, Next} = kv(Parts, Db, State),
+            reply(Value, Next)
+    end.
+
+set_client(Pid, Client, #{clients := Clients} = State) -> State#{clients := Clients#{Pid := Client}}.
+
+now(#{offset := Offset}) -> erlang:system_time(millisecond) + Offset.
+
+find(Db, Key, #{keys := Keys} = State) ->
+    Now = now(State),
+    case maps:get({Db, Key}, Keys, {null, infinity}) of
+        {Value, Expiry} when Expiry > Now -> {Value, Expiry};
+        _ -> {null, infinity}
+    end.
+
+value(Db, Key, State) -> element(1, find(Db, Key, State)).
+save(Db, Key, Value, Expiry, #{keys := Keys} = State) ->
+    State#{keys := Keys#{{Db, Key} => {Value, Expiry}}}.
+delete(Db, Key, #{keys := Keys} = State) ->
+    State#{keys := maps:remove({Db, Key}, Keys)}.
+
+kv([<<"GET">>, Key], Db, State) -> {value(Db, Key, State), State};
+kv([<<"MGET">> | Keys], Db, State) -> {[value(Db, Key, State) || Key <- Keys], State};
+kv([<<"SET">>, Key, Value | Opts], Db, State) ->
+    case lists:member(<<"NX">>, Opts) andalso value(Db, Key, State) =/= null of
+        true -> {null, State};
+        false ->
+            Ttl = case Opts of
+                [<<"PX">>, Millis | _] -> now(State) + binary_to_integer(Millis);
+                [<<"EX">>, Seconds | _] -> now(State) + binary_to_integer(Seconds) * 1000;
+                _ -> infinity
+            end,
+            {{status, <<"OK">>}, save(Db, Key, Value, Ttl, State)}
+    end;
+kv([<<"DEL">>, Key], Db, State) ->
+    Count = case value(Db, Key, State) of null -> 0; _ -> 1 end,
+    {Count, delete(Db, Key, State)};
+kv([<<"EXPIRE">>, Key, Seconds], Db, State) ->
+    case value(Db, Key, State) of
+        null -> {0, State};
+        Value -> {1, save(Db, Key, Value, now(State) + binary_to_integer(Seconds) * 1000, State)}
+    end;
+kv([<<"SCAN">>, Cursor, <<"MATCH">>, Pattern, <<"COUNT">>, _], Db, #{keys := Keys} = State) ->
+    Size = byte_size(Pattern) - 1,
+    <<Prefix:Size/binary, $*>> = Pattern,
+    All = lists:sort([Key || {KeyDb, Key} <- maps:keys(Keys),
+                             KeyDb =:= Db, value(Db, Key, State) =/= null]),
+    Offset = min(binary_to_integer(Cursor), length(All)),
+    Page = lists:sublist(lists:nthtail(Offset, All), 3),
+    Next = case Offset + length(Page) >= length(All) of true -> 0; false -> Offset + length(Page) end,
+    {[integer_to_binary(Next), [K || <<P:Size/binary, _/binary>> = K <- Page, P =:= Prefix]], State};
+kv(_, _, State) -> {{error, <<"ERR unsupported test command">>}, State}.
+
+%% Model the repository's atomic scripts. The integration tests exercise
+%% transactions through RESP; native smoke also uses this fixture over TCP.
+eval(<<"\nlocal previous", _/binary>>, Db, [Key], [Previous, Next], State) ->
+    case find(Db, Key, State) of
+        {Previous, Expiry} ->
+            case Next of
+                <<>> -> {1, delete(Db, Key, State)};
+                _ -> {1, save(Db, Key, Next, Expiry, State)}
+            end;
+        _ -> {0, State}
+    end;
+eval(<<"return redis.call('GET', KEYS[1])">>, Db, [Key], [], State) ->
+    {value(Db, Key, State), State};
+eval(_, _, _, _, State) -> {{error, <<"ERR unsupported test script">>}, State}.

@@ -13,10 +13,12 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
+import gleam/result
 import gleam/string
 import gleeunit
 import mist
 import open_loop/auth
+import open_loop/broker/port as broker
 import open_loop/connector
 import open_loop/events
 import open_loop/github_app
@@ -37,6 +39,7 @@ import open_loop/store
 import open_loop/vcs
 import open_loop/worker
 import open_loop/workspace
+import redis_mock
 import s3_loopback
 import wisp/simulate
 
@@ -134,6 +137,7 @@ fn start_test_ctx_full(
     |> supervisor.start
   let ctx =
     ops.Context(
+      broker: broker.local(),
       store: st,
       hub:,
       registry: reg,
@@ -2641,6 +2645,218 @@ pub fn cross_replica_connector_revocation_closes_active_socket_test() {
   s3_loopback.stop(bucket)
 }
 
+pub fn redis_replicas_discover_route_and_revoke_station_test() {
+  let #(mock, redis_port) = redis_mock.start(["fixture", "fixture:password"])
+  let broker_a = redis_mock.broker_on(redis_port, "connector")
+  let broker_b = redis_mock.broker_on(redis_port, "connector")
+  let #(s3, endpoint) = s3_loopback.start(10)
+  let storage = s3_loopback.storage(endpoint, "redis-replicas")
+  let assert Ok(ws_a) = workspace.start_with_storage(storage)
+  let assert Ok(ws_b) = workspace.start_with_storage(storage)
+  let assert Ok(conn_a) = connector.start_with_broker(Some(storage), broker_a)
+  let assert Ok(conn_b) = connector.start_with_broker(Some(storage), broker_b)
+  let assert Ok(w) =
+    workspace.create(ws_a.data, "Shared workspace", "gh:1", "ada")
+  let assert Ok(other) =
+    workspace.create(ws_a.data, "Other workspace", "gh:2", "lin")
+  let assert Ok(#(token, plaintext)) =
+    workspace.create_token(
+      ws_a.data,
+      w.id,
+      workspace.ConnectorToken,
+      "Remote station",
+      "gh:1",
+    )
+  let monoid_a = connector.monoid_client(conn_a.data, None)
+  let #(base, data_dir) =
+    start_test_ctx_custom(
+      Some("test-admin"),
+      monoid_a,
+      vcs.dry_run_vcs_provider(),
+    )
+  let ctx_a =
+    ops.Context(
+      ..base,
+      broker: broker_a,
+      connector: conn_a.data,
+      workspaces: ws_a.data,
+    )
+  let ctx_b =
+    ops.Context(
+      ..base,
+      broker: broker_b,
+      connector: conn_b.data,
+      workspaces: ws_b.data,
+    )
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(http.serve(_, ctx_b, string.repeat("s", 64)))
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let assert Ok(socket) =
+    ws_connect_erl(
+      port,
+      "/v1/connect?name=remote&os=linux&arch=x86_64",
+      "Bearer " <> plaintext,
+    )
+  let assert Ok(connected) = ws_recv_text_erl(socket, 2000)
+  assert string.contains(connected, "\"type\":\"connected\"")
+  let assert Ok(_) =
+    ws_send_text_erl(
+      socket,
+      "{\"type\":\"metadata\",\"capabilities\":{\"task_models\":{\"demo\":[\"model\"]}}}",
+    )
+  let auth_headers = [#("authorization", "Bearer test-admin")]
+  let status = fn(ctx, id) {
+    http_req(
+      ctx,
+      ghttp.Get,
+      "/api/v1/monoid?workspace_id=" <> id,
+      "",
+      auth_headers,
+    )
+  }
+  assert redis_mock.eventually(
+    fn() {
+      let response = status(ctx_a, w.id)
+      response.status == 200
+      && string.contains(simulate.read_body(response), "demo/model")
+    },
+    100,
+  )
+  let other_status = status(ctx_a, other.id)
+  assert other_status.status == 200
+  assert json.parse(
+      simulate.read_body(other_status),
+      decode.at(["stations"], decode.list(decode.dynamic)),
+    )
+    == Ok([])
+
+  let created = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        created,
+        monoid_a.create_chat(
+          w.id,
+          "rec_demo",
+          "Demo recommendation",
+          "Measure traces",
+        ),
+      )
+    })
+  let invite =
+    ack_station_rpc(
+      socket,
+      "task.invite",
+      json.object([
+        #("chat_url", json.string("https://example.com/chats/demo")),
+      ]),
+    )
+  assert string.contains(invite, "Demo recommendation")
+  let put = ack_station_rpc(socket, "task.put", json.object([]))
+  assert string.contains(put, "Measure traces")
+  let assert Ok(Ok(#(created_chat, Some("https://example.com/chats/demo")))) =
+    process.receive(created, 3000)
+
+  // Persistent sequence allocation happens on A while the WebSocket is on B.
+  let loop = Loop(..sample_loop(), workspace_id: w.id)
+  let ensured = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(ensured, monoid_a.ensure_chat(loop, "First turn"))
+    })
+  let _ = ack_station_rpc(socket, "task.invite", json.object([]))
+  let first = ack_station_rpc(socket, "task.put", json.object([]))
+  assert json.parse(first, decode.at(["params", "through"], decode.int))
+    == Ok(1)
+  let assert Ok(Ok(#(loop_chat, _))) = process.receive(ensured, 3000)
+  let result = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(result, monoid_a.send_turn(loop_chat, "Second turn"))
+    })
+  let second = ack_station_rpc(socket, "task.put", json.object([]))
+  assert json.parse(second, decode.at(["params", "through"], decode.int))
+    == Ok(2)
+  assert process.receive(result, 3000) == Ok(Ok(Nil))
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(result, monoid_a.archive_chat(created_chat))
+    })
+  let leave = ack_station_rpc(socket, "task.leave", json.object([]))
+  assert string.contains(leave, "open-loop-rec_demo")
+  assert process.receive(result, 3000) == Ok(Ok(Nil))
+
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        result,
+        monoid_a.resolve_chat_url(Loop(..loop, monoid_chat: Some(loop_chat)))
+          |> result.replace(Nil),
+      )
+    })
+  let _ = ack_station_rpc(socket, "task.invite", json.object([]))
+  assert process.receive(result, 3000) == Ok(Ok(Nil))
+
+  let revoked =
+    http_req(
+      ctx_a,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> w.id <> "/tokens/" <> token.id <> "/revoke",
+      "",
+      auth_headers,
+    )
+  assert revoked.status == 200
+  // No subsequent frame is sent. Frame authorization alone cannot pass this.
+  assert ws_recv_text_erl(socket, 2000) == Error("closed")
+  assert redis_mock.eventually(
+    fn() { connector.list_stations_for_workspace(conn_a.data, w.id) == [] },
+    100,
+  )
+  let readiness = fn() { http_req(ctx_a, ghttp.Get, "/readyz", "", []) }
+  assert readiness().status == 200
+  redis_mock.available(mock, False)
+  redis_mock.drop_clients(mock)
+  assert redis_mock.eventually(fn() { readiness().status == 503 }, 100)
+  assert json.parse(
+      simulate.read_body(readiness()),
+      decode.at(["broker_healthy"], decode.bool),
+    )
+    == Ok(False)
+  redis_mock.available(mock, True)
+  assert redis_mock.eventually(fn() { readiness().status == 200 }, 160)
+  ws_close_erl(socket)
+  let _ = remove_dir_erl(data_dir)
+  s3_loopback.stop(s3)
+  broker.stop(broker_b)
+  broker.stop(broker_a)
+  redis_mock.stop(mock)
+}
+
+fn ack_station_rpc(
+  socket: WsSock,
+  method: String,
+  response: json.Json,
+) -> String {
+  let assert Ok(raw) = ws_recv_text_erl(socket, 3000)
+  assert json.parse(raw, decode.at(["method"], decode.string)) == Ok(method)
+  let assert Ok(rpc_id) = json.parse(raw, decode.at(["id"], decode.string))
+  let assert Ok(_) =
+    ws_send_text_erl(
+      socket,
+      json.to_string(
+        json.object([
+          #("id", json.string(rpc_id)),
+          #("type", json.string("response")),
+          #("result", response),
+        ]),
+      ),
+    )
+  raw
+}
+
 pub fn monoid_connector_websocket_and_rpc_test() {
   let conn_dir = "/tmp/open_loop_conn_test_" <> random_hex(6)
   let assert Ok(started_conn) = connector.start_with_dir(conn_dir)
@@ -4159,6 +4375,7 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
     )
   let ctx =
     ops.Context(
+      broker: broker.local(),
       store: st,
       hub:,
       registry: reg,
@@ -5182,6 +5399,7 @@ pub fn github_app_install_without_code_chains_oauth_test() {
     )
   let ctx =
     ops.Context(
+      broker: broker.local(),
       store: st,
       hub:,
       registry: reg,

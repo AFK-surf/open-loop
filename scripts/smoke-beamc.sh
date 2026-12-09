@@ -33,7 +33,7 @@ PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p
 DATA_DIR="$TMP/data"
 (
   cd "$TMP"
-  unset OPEN_LOOP_STORAGE
+  unset OPEN_LOOP_STORAGE OPEN_LOOP_REDIS_URL
   OPEN_LOOP_PORT="$PORT" OPEN_LOOP_DATA_DIR="$DATA_DIR" exec ./open-loop serve > "$TMP/server.log" 2>&1
 ) &
 SERVER_PID=$!
@@ -73,6 +73,7 @@ else:
 
 st, _, ready = req("GET", "/readyz")
 assert st == 200 and json.loads(ready)["storage_mode"] == "local", ready
+assert json.loads(ready)["broker_mode"] == "local" and json.loads(ready)["broker_healthy"], ready
 
 # Embedded web app: Tier-1 custom Open Loop boot screen + ETag 304 + Vary + pre-compressed wasm
 st, hdrs, html = req("GET", "/")
@@ -254,7 +255,10 @@ echo "smoke-beamc: SIGTERM exit 0 ok"
 # storage in the S3 bucket. Keep the fixture outside that directory.
 mkdir -p "$TMP/s3-fixture" "$TMP/s3-native"
 cp "$BIN" "$TMP/s3-native/open-loop"
-erlc -o "$TMP/s3-fixture" "$ROOT/server/test/open_loop_s3_loopback.erl"
+erlc -o "$TMP/s3-fixture" \
+  "$ROOT/server/test/open_loop_s3_loopback.erl" \
+  "$ROOT/server/test/open_loop_redis_mock.erl" \
+  "$ROOT/server/src/open_loop_redis_ffi.erl"
 erl -noshell -pa "$TMP/s3-fixture" \
-  -eval '[Bin, Dir] = init:get_plain_arguments(), open_loop_s3_loopback:native_smoke(Bin, Dir), halt(0).' \
+  -eval '[Bin, Dir] = init:get_plain_arguments(), open_loop_s3_loopback:native_smoke(Bin, Dir), open_loop_s3_loopback:native_broker_smoke(Bin, Dir), halt(0).' \
   -extra "$TMP/s3-native/open-loop" "$TMP/s3-native"
