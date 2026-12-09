@@ -12,7 +12,10 @@
     list_json_files/1,
     delete_file/1,
     remove_dir_recursive/1,
-    safe_call/2
+    safe_call/2,
+    validate_rsa_pem/1,
+    rs256_sign_pem/2,
+    parse_rfc3339_ms/1
 ]).
 
 plain_arguments() ->
@@ -322,3 +325,54 @@ content_type(<<".json">>) -> <<"application/json">>;
 content_type(<<".svg">>) -> <<"image/svg+xml">>;
 content_type(<<".png">>) -> <<"image/png">>;
 content_type(_) -> <<"application/octet-stream">>.
+
+validate_rsa_pem(PemBin) when is_binary(PemBin) ->
+    case rs256_sign_pem(PemBin, <<"open-loop-pem-check">>) of
+        {ok, _Sig} -> {ok, nil};
+        {error, Reason} -> {error, Reason}
+    end.
+
+rs256_sign_pem(PemBin, SigningInput) when is_binary(PemBin), is_binary(SigningInput) ->
+    case decode_rsa_private_key(PemBin) of
+        {ok, Key} ->
+            try
+                Sig = public_key:sign(SigningInput, sha256, Key),
+                {ok, Sig}
+            catch
+                Class:Reason ->
+                    {error, iolist_to_binary(io_lib:format("RS256 signing failed: ~p:~p", [Class, Reason]))}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+decode_rsa_private_key(PemBin) ->
+    try
+        case public_key:pem_decode(PemBin) of
+            [Entry | _] ->
+                Key = public_key:pem_entry_decode(Entry),
+                Tag = case is_tuple(Key) andalso tuple_size(Key) > 0 of
+                    true -> element(1, Key);
+                    false -> invalid
+                end,
+                case Tag of
+                    'RSAPrivateKey' -> {ok, Key};
+                    'PrivateKeyInfo' -> {ok, Key};
+                    _ -> {error, <<"PEM does not contain an RSA private key">>}
+                end;
+            [] ->
+                {error, <<"invalid or empty RSA PEM private key">>}
+        end
+    catch
+        Class:Reason ->
+            {error, iolist_to_binary(io_lib:format("invalid RSA PEM private key: ~p:~p", [Class, Reason]))}
+    end.
+
+parse_rfc3339_ms(Bin) when is_binary(Bin) ->
+    try
+        Ms = calendar:rfc3339_to_system_time(binary_to_list(Bin), [{unit, millisecond}]),
+        {ok, Ms}
+    catch
+        _:_ ->
+            {error, nil}
+    end.

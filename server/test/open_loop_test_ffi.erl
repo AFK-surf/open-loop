@@ -1,5 +1,5 @@
 -module(open_loop_test_ffi).
--export([free_port/0, ws_connect/3, ws_send_text/2, ws_recv_text/2, ws_close/1]).
+-export([free_port/0, ws_connect/3, ws_send_text/2, ws_recv_text/2, ws_close/1, generate_test_rsa_pem/0]).
 
 free_port() ->
     case gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]) of
@@ -10,6 +10,11 @@ free_port() ->
         {error, _} ->
             {error, nil}
     end.
+
+generate_test_rsa_pem() ->
+    Key = public_key:generate_key({rsa, 2048, 65537}),
+    Entry = public_key:pem_entry_encode('RSAPrivateKey', Key),
+    public_key:pem_encode([Entry]).
 
 ws_connect(Port, Path, AuthHeader) ->
     case gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000) of

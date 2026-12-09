@@ -240,7 +240,7 @@ fn build_signin_gate(parent : view::View, app : App, mobile : Bool) -> Unit {
                         />
                       }
                       if has_tk {
-                        let _ = DsField(body, app, app.field_token, placeholder="Paste OPEN_LOOP_TOKEN", label="Access token", secret=true)
+                        let _ = DsField(body, app, app.field_token, placeholder="Paste access token", label="Access token", secret=true)
                         <ui::Row in={body} rigid>
                           <DsButton
                             app={app}
@@ -422,7 +422,7 @@ fn build_desktop_sidebar(parent : view::View, app : App) -> Unit {
                     <Words in={ec} text=>{"No loops yet"} size={t_base} weight={500} ink=>{pal(app).text_primary} />
                     <Words
                       in={ec}
-                      text=>{"Create an optimization loop or connect an agent via /mcp."}
+                      text=>{"Create an optimization loop or connect a station in Workspace Settings."}
                       size={t_sm}
                       ink=>{pal(app).text_tertiary}
                       wrap
@@ -586,8 +586,9 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App, show_rail : Bool) -
             let rev = app.detail_rev.get()
             let sel = app.selected_id.get()
             let has_err = app.error_banner.get() != ""
+            let gh_cfg = if app.github_app_configured.get() { "1" } else { "0" }
             match app.current_detail_untracked() {
-              Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}"
+              Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}:\{gh_cfg}"
               _ => if sel == "" { if has_err { "error_empty" } else { "empty" } } else { "loading:\{sel}" }
             }
           },
@@ -604,7 +605,7 @@ fn build_desktop_detail_sheet(sheet : view::View, app : App, show_rail : Bool) -
                 pad_y={g24}
                 gap={s12}
                 children={fn(lc : view::View) -> Unit {
-                  <Words in={lc} text=>{"Loading loop telemetry…"} size={t_base} ink=>{pal(app).text_tertiary} />
+                  <Words in={lc} text=>{"Loading…"} size={t_base} ink=>{pal(app).text_tertiary} />
                 }}
               />
             } else {
@@ -1055,8 +1056,9 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
               fn() {
                 let rev = app.detail_rev.get()
                 let sel = app.selected_id.get()
+                let gh_cfg = if app.github_app_configured.get() { "1" } else { "0" }
                 match app.current_detail_untracked() {
-                  Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}"
+                  Some(d) if d.loop_item.id == sel => "\{sel}:\{rev}:\{gh_cfg}"
                   _ => if sel == "" { "empty" } else { "loading:\{sel}" }
                 }
               },
@@ -1064,7 +1066,7 @@ fn build_mobile_native_detail(parent : view::View, app : App) -> Unit {
                 if key == "empty" {
                   build_welcome_empty(v, app, true)
                 } else if key.starts_with("loading:") {
-                  <Words in={v} text=>{"Loading loop telemetry…"} size={tm_base} ink=>{pal(app).text_tertiary} />
+                  <Words in={v} text=>{"Loading…"} size={tm_base} ink=>{pal(app).text_tertiary} />
                 } else {
                   match app.current_detail_untracked() {
                     Some(detail) => build_mobile_detail_body(v, app, detail)
@@ -1278,6 +1280,8 @@ fn build_pr_action_card(
 ) -> Unit {
   let run_id = run.id
   let is_auto = detail.loop_item.merge_policy != "manual"
+  let gh_ready = detail.github_connected
+  let gh_app_avail = app.github_app_configured.untracked()
   let pr_title = match detail.loop_item.active_pr_number {
     Some(n) => "PR #\{n}"
     None => "Cycle \{run.cycle} PR"
@@ -1290,11 +1294,23 @@ fn build_pr_action_card(
     Some(u) if u != "" && loop_core::is_http_url(u) => true
     _ => false
   }
-  let status_lbl = if is_auto { "Auto-merge armed" } else { "Awaiting review" }
-  let footer_copy = if is_auto {
-    "Auto-merge enabled: Open Loop squash-merges automatically on the next tick once checks pass."
+  let status_lbl = if !gh_ready {
+    if gh_app_avail { "GitHub not connected" } else { "Merge on GitHub" }
+  } else if is_auto {
+    "Auto-merge ready"
   } else {
-    "Manual merge policy: review the pull request and merge when ready."
+    "Awaiting review"
+  }
+  let footer_copy = if !gh_ready {
+    if gh_app_avail {
+      "Connect GitHub in Workspace Settings to let Open Loop verify checks and merge pull requests for this repository."
+    } else {
+      "Automatic GitHub merging is not enabled on this server. Merge this pull request on GitHub to continue."
+    }
+  } else if is_auto {
+    "Auto-merge is on. Open Loop will merge this pull request once GitHub checks pass."
+  } else {
+    "Manual review is on. Review the pull request and merge when ready."
   }
   let body_sz = if mobile { tm_base } else { t_base }
   let sub_sz = if mobile { tm_sm } else { t_sm }
@@ -1360,7 +1376,7 @@ fn build_pr_action_card(
 
     HLine(card, app)
 
-    // Recessed PR Action Footer (one-click Merge Now — zero manual SHA entry)
+    // Recessed PR Action Footer — strictly reflects real GitHub merge capability
     let _ = card.box(fn(mg : view::View) -> Unit {
       let _ = mg
       .padding(view::Live::Is((s16, s12, s16, s12)))
@@ -1372,17 +1388,30 @@ fn build_pr_action_card(
           gap={s10}
           children={fn(mc : view::View) -> Unit {
             <Words in={mc} text=>{footer_copy} size={sub_sz} ink=>{pal(app).text_tertiary} wrap />
-            <ui::Row in={mc} rigid>
-              <DsButton
-                app={app}
-                label=>{"Merge Now"}
-                size={.Touch}
-                tone={.Primary}
-                full_width
-                disabled=>{app.is_busy()}
-                on_press=>{app.merge_pr(run_id)}
-              />
-            </ui::Row>
+            if gh_ready {
+              <ui::Row in={mc} rigid>
+                <DsButton
+                  app={app}
+                  label=>{"Merge Now"}
+                  size={.Touch}
+                  tone={.Primary}
+                  full_width
+                  disabled=>{app.is_busy()}
+                  on_press=>{app.merge_pr(run_id)}
+                />
+              </ui::Row>
+            } else if gh_app_avail {
+              <ui::Row in={mc} rigid>
+                <DsButton
+                  app={app}
+                  label=>{"Connect GitHub"}
+                  size={.Touch}
+                  tone={.Primary}
+                  full_width
+                  on_press=>{app.open_github_settings()}
+                />
+              </ui::Row>
+            }
           }}
         />
       } else {
@@ -1393,15 +1422,26 @@ fn build_pr_action_card(
           children={fn(mr : view::View) -> Unit {
             let w = Words(mr, text=fn() { footer_copy }, size=sub_sz, ink=fn() { pal(app).text_tertiary }, wrap=true)
             let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = DsButton(
-              mr,
-              app=app,
-              label=fn() { "Merge Now" },
-              size=BtnSize::Sm,
-              tone=BtnTone::Primary,
-              disabled=fn() { app.is_busy() },
-              on_press=fn() { app.merge_pr(run_id) },
-            )
+            if gh_ready {
+              let _ = DsButton(
+                mr,
+                app=app,
+                label=fn() { "Merge Now" },
+                size=BtnSize::Sm,
+                tone=BtnTone::Primary,
+                disabled=fn() { app.is_busy() },
+                on_press=fn() { app.merge_pr(run_id) },
+              )
+            } else if gh_app_avail {
+              let _ = DsButton(
+                mr,
+                app=app,
+                label=fn() { "Connect GitHub" },
+                size=BtnSize::Sm,
+                tone=BtnTone::Primary,
+                on_press=fn() { app.open_github_settings() },
+              )
+            }
           }}
         />
       }
@@ -1587,7 +1627,7 @@ fn build_unified_timeline(parent : view::View, app : App, detail : loop_core::Lo
   if total == 0 {
     <Words
       in={parent}
-      text=>{"No cycle activity yet. Advance the loop or ingest live signals via /mcp."}
+      text=>{"No activity yet. Run a check now or wait for the next scheduled check."}
       size={body_sz}
       ink=>{pal(app).text_tertiary}
       wrap
@@ -1719,7 +1759,7 @@ fn build_signals_list(parent : view::View, app : App, detail : loop_core::LoopDe
   if detail.signals.length() == 0 {
     <Words
       in={parent}
-      text=>{"No signals ingested yet. Push via POST /api/v1/loops/{id}/signals or MCP."}
+      text=>{"No measurements recorded yet."}
       size={body_sz}
       ink=>{pal(app).text_tertiary}
       wrap
@@ -1785,7 +1825,7 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     open_by=>{app.create_open.get()}
     on_close=>{app.close_create()}
     title="New optimization loop"
-    subtitle="1 Loop = 1 Monoid Chat · Auto-merge by default"
+    subtitle="Each loop runs in a dedicated workspace session and merges automatically once checks pass"
     footer={fn(ft : view::View) -> Unit {
       <ui::Row in={ft} pad_x={s4} pad_y={s4} gap={s8} align={.Middle} rigid>
         <ui::Spacer />
@@ -1911,11 +1951,21 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
           <ui::Row
             in={d}
             gap={s8}
+            align={.End}
             children={fn(r : view::View) -> Unit {
-              let f1 = DsField(r, app, app.field_cadence, placeholder="Cadence sec (0=manual)", label="Cadence seconds")
+              let f1 = DsField(r, app, app.field_cadence, placeholder="300 (0 = manual)", label="Check interval (seconds)")
               let _ = f1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              let f2 = DsField(r, app, app.field_merge_policy, placeholder="auto or manual", label="Merge policy")
-              let _ = f2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = r.box(fn(mp : view::View) -> Unit {
+                let _ = mp.gap(view::Live::Is(s4))
+                <Words in={mp} text=>{"Merge mode"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
+                DsSegmentedFilter(
+                  mp,
+                  app,
+                  ["Auto-merge", "Manual"],
+                  selected_idx=fn() { if app.create_merge_policy.get() == "manual" { 1 } else { 0 } },
+                  on_select=fn(idx : Int) { app.set_create_merge_policy(if idx == 1 { "manual" } else { "auto" }) },
+                )
+              })
             }}
           />
         }}
@@ -1929,8 +1979,8 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
     in={root}
     open_by=>{app.workspace_open.get()}
     on_close=>{app.close_workspace()}
-    title="Workspace & Stations"
-    subtitle="Equal-member workspaces · Per-workspace stations & MCP tokens"
+    title="Workspace Settings"
+    subtitle="Manage members, GitHub access, and connected stations"
     children={fn(body : view::View) -> Unit {
       <ui::Col
         in={body}
@@ -1940,7 +1990,7 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
           DsSegmentedFilter(
             d,
             app,
-            ["Workspaces", "Members", "Stations"],
+            ["Workspaces", "Members", "GitHub", "Stations"],
             selected_idx=fn() { app.workspace_tab.get() },
             on_select=fn(idx : Int) { app.set_workspace_tab(idx) },
           )
@@ -1957,6 +2007,25 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                     .ground(view::Live::By(fn() { pal(app).error_bg }))
                     .edge(view::Live::By(fn() { (border_w, pal(app).error_border) }))
                     <Words in={b} text=>{app.workspace_error.get()} size={t_sm} weight={500} ink=>{pal(app).error} wrap />
+                  })
+                }
+              },
+              at_once=true,
+            )
+          })
+
+          let _ = d.box(fn(notice_slot : view::View) -> Unit {
+            notice_slot.pick(
+              fn() { app.workspace_notice.get() != "" },
+              fn(nv : view::View, has_notice : Bool) -> Unit {
+                if has_notice {
+                  let _ = nv.box(fn(b : view::View) -> Unit {
+                    let _ = b
+                    .padding(view::Live::Is((s12, s8, s12, s8)))
+                    .radius(view::Live::Is(r_sm))
+                    .ground(view::Live::By(fn() { pal(app).bg_secondary }))
+                    .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
+                    <Words in={b} text=>{app.workspace_notice.get()} size={t_sm} weight={500} ink=>{pal(app).text_primary} wrap />
                   })
                 }
               },
@@ -2017,11 +2086,14 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                 let tab = app.workspace_tab.get()
                 let ws_rev = app.workspaces_rev.get()
                 let det_rev = app.workspace_detail_rev.get()
+                let cand_rev = app.github_candidates_rev.get()
                 let cur = app.active_workspace_id.get()
                 let mkey = "\{app.monoid_mode.get()}|"
                 + (if app.monoid_connected.get() { "1" } else { "0" })
-                + "|\{app.monoid_station.get()}|\{app.monoid_station_count.get()}|\{app.monoid_public_url.get()}"
-                "\{tab}|\{ws_rev}|\{det_rev}|\{cur}|\{mkey}"
+                + "|\{app.monoid_station.get()}|\{app.monoid_station_count.get()}|\{app.monoid_public_url.get()}|"
+                + (if app.github_app_configured.get() { "1" } else { "0" })
+                + "|\{app.github_app_slug.get()}"
+                "\{tab}|\{ws_rev}|\{det_rev}|\{cand_rev}|\{cur}|\{mkey}"
               },
               fn(tv : view::View, _k : String) -> Unit {
                 let tab = app.workspace_tab.untracked()
@@ -2029,6 +2101,8 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                   build_ws_tab_general(tv, app)
                 } else if tab == 1 {
                   build_ws_tab_members(tv, app)
+                } else if tab == 2 {
+                  build_ws_tab_github(tv, app)
                 } else {
                   build_ws_tab_stations(tv, app)
                 }
@@ -2059,7 +2133,7 @@ fn build_ws_tab_general(parent : view::View, app : App) -> Unit {
           <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
             <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
               <Words text=>{w.name} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
-              <Words text=>{"\{wid} · \{members_lbl}"} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+              <Words text=>{members_lbl} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
             </ui::Col>
             if is_cur {
               <Words text=>{"Active"} size={t_sm} weight={500} ink=>{pal(app).success} />
@@ -2118,7 +2192,7 @@ fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
               <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
                 <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
                   <Words text=>{m.login} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
-                  <Words text=>{uid} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+                  <Words text=>{"@\{m.login}"} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
                 </ui::Col>
                 <DsButton app={app} label=>{btn_lbl} size={.Xs} tone={.Secondary} disabled=>{!can_remove} on_press=>{app.remove_workspace_member(uid)} />
               </ui::Row>
@@ -2130,7 +2204,7 @@ fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
             for inv in detail.invites {
               let inv_id = inv.id
               <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
-                <Words text=>{inv_id} size={t_sm} ink=>{pal(app).text_secondary} shrinks />
+                <Words text=>{"Reusable invite link"} size={t_sm} ink=>{pal(app).text_secondary} shrinks />
                 if inv.use_count > 0L {
                   <Words text=>{"\{inv.use_count} joined"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
                 }
@@ -2145,8 +2219,85 @@ fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
   />
 }
 
+fn build_ws_tab_github(parent : view::View, app : App) -> Unit {
+  let app_ready = app.github_app_configured.untracked()
+  <ui::Col
+    in={parent}
+    gap={s12}
+    children={fn(col : view::View) -> Unit {
+      if !app_ready {
+        <Words
+          in={col}
+          text=>{"GitHub App integration is not enabled on this server yet. Ask your server administrator to configure the Open Loop GitHub App."}
+          size={t_sm}
+          ink=>{pal(app).text_tertiary}
+          wrap
+        />
+      } else {
+        <Words
+          in={col}
+          text=>{"Install the Open Loop GitHub App on a new organization or personal account, or connect an account that already has the app installed. Each workspace manages its own bindings independently."}
+          size={t_sm}
+          ink=>{pal(app).text_tertiary}
+          wrap
+        />
+        <ui::Row in={col} gap={s8} align={.Middle} rigid>
+          <DsButton app={app} label=>{"Install GitHub App"} size={.Xs} tone={.Primary} on_press=>{app.install_github_app()} />
+          <DsButton app={app} label=>{"Connect Existing"} size={.Xs} tone={.Secondary} on_press=>{app.connect_existing_github()} />
+        </ui::Row>
+      }
+      if app.github_candidates_data.v.length() > 0 {
+        HLine(col, app)
+        <SectionLabel in={col} app={app} text="Available to Connect" />
+        for cand in app.github_candidates_data.v {
+          let cid = cand.installation_id
+          let ckind = if cand.account_type == "User" { "Personal account" } else { "Organization" }
+          <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
+            <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
+              <Words text=>{"@\{cand.account_login}"} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
+              <Words text=>{ckind} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+            </ui::Col>
+            <DsButton app={app} label=>{"Connect"} size={.Xs} tone={.Primary} on_press=>{app.bind_github_candidate(cid)} />
+          </ui::Row>
+        }
+      }
+      HLine(col, app)
+      match app.workspace_detail_data.v {
+        None => {
+          let _ = Words(col, text=fn() { "Loading connected GitHub accounts…" }, size=t_sm, ink=fn() { pal(app).text_tertiary })
+        }
+        Some(detail) => {
+          <SectionLabel in={col} app={app} text="Connected GitHub Accounts" />
+          if detail.github_installations.length() == 0 {
+            let _ = Words(col, text=fn() { "No GitHub accounts connected to this workspace yet." }, size=t_sm, ink=fn() { pal(app).text_tertiary }, wrap=true)
+          } else {
+            for inst in detail.github_installations {
+              let iid = inst.installation_id
+              let kind_lbl = if inst.account_type == "User" { "Personal account" } else { "Organization" }
+              <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
+                <ui::Col gap={s2} grow={1.0} shrink={1.0} min_width={0.0}>
+                  <Words text=>{"@\{inst.account_login}"} size={t_base} weight={500} ink=>{pal(app).text_primary} shrinks />
+                  <Words text=>{kind_lbl} size={t_sm} ink=>{pal(app).text_quaternary} shrinks />
+                </ui::Col>
+                <DsButton app={app} label=>{"Disconnect"} size={.Xs} tone={.Secondary} on_press=>{app.disconnect_github_installation(iid)} />
+              </ui::Row>
+            }
+          }
+        }
+      }
+    }}
+  />
+}
+
 fn build_ws_tab_stations(parent : view::View, app : App) -> Unit {
   let mode = app.monoid_mode.untracked()
+  let mode_lbl = if mode == "monoid_connector" {
+    "Live station"
+  } else if mode == "local" {
+    "Local demo"
+  } else {
+    "Remote endpoint"
+  }
   let connected = app.monoid_connected.untracked()
   let station = app.monoid_station.untracked()
   let count = app.monoid_station_count.untracked()
@@ -2157,9 +2308,9 @@ fn build_ws_tab_stations(parent : view::View, app : App) -> Unit {
     in={parent}
     gap={s12}
     children={fn(col : view::View) -> Unit {
-      DsPropRow(col, app, "Mode", mode)
+      DsPropRow(col, app, "Connection", mode_lbl)
       DsPropRow(col, app, "Stations", status_val, positive=connected)
-      DsPropRow(col, app, "MCP URL", "\{target}/mcp")
+      DsPropRow(col, app, "Tool Endpoint", "\{target}/mcp")
       HLine(col, app)
       let _ = DsField(col, app, app.field_token_label, placeholder="Label (e.g. Office Mac)", label="Mint workspace token")
       <ui::Row in={col} gap={s8} align={.Middle} rigid>

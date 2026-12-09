@@ -31,12 +31,16 @@ test "parse_route and format_route round-trip workspace, loop, activity tab, set
   debug_assert(set_mem.workspace_open && set_mem.workspace_tab == 1, "settings members")
   debug_assert(format_route(set_mem) == "/w/ws_1/settings/members", "format settings members")
 
+  let set_gh = parse_route("/w/ws_1/settings/github")
+  debug_assert(set_gh.workspace_open && set_gh.workspace_tab == 2, "settings github")
+  debug_assert(format_route(set_gh) == "/w/ws_1/settings/github", "format settings github")
+
   let set_st = parse_route("/w/ws_1/settings/stations")
-  debug_assert(set_st.workspace_open && set_st.workspace_tab == 2, "settings stations")
+  debug_assert(set_st.workspace_open && set_st.workspace_tab == 3, "settings stations")
   debug_assert(format_route(set_st) == "/w/ws_1/settings/stations", "format settings stations")
 
   let set_monoid_alias = parse_route("/settings/monoid")
-  debug_assert(set_monoid_alias.workspace_open && set_monoid_alias.workspace_tab == 2, "monoid alias maps to stations tab")
+  debug_assert(set_monoid_alias.workspace_open && set_monoid_alias.workspace_tab == 3, "monoid alias maps to stations tab")
 
   let encoded = parse_route("/w/ws%201/loops/loop%3A2/reflections")
   debug_assert(encoded.workspace_id == "ws 1" && encoded.loop_id == "loop:2" && encoded.stage_tab == 3, "percent-decoding segments")

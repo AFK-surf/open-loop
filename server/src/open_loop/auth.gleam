@@ -20,6 +20,8 @@ pub const session_cookie_name = "open_loop_session"
 
 pub const oauth_state_cookie_name = "open_loop_oauth_state"
 
+pub const gh_install_state_cookie_name = "open_loop_gh_install_state"
+
 pub const session_ttl_seconds = 604_800
 
 pub const oauth_state_ttl_seconds = 600
@@ -215,6 +217,62 @@ pub fn verify_oauth_state_cookie(
             >>)
           {
             True -> Ok(invite)
+            False -> Error(Nil)
+          }
+      }
+    }
+  }
+}
+
+pub fn mint_gh_install_state_cookie(
+  cfg: AuthConfig,
+  state: String,
+  workspace_id: String,
+  user_id: String,
+  now_sec: Int,
+) -> String {
+  let exp_sec = now_sec + oauth_state_ttl_seconds
+  let payload =
+    json.to_string(
+      json.object([
+        #("state", json.string(state)),
+        #("workspace_id", json.string(workspace_id)),
+        #("user_id", json.string(user_id)),
+        #("exp", json.int(exp_sec)),
+      ]),
+    )
+  sign_value(cfg.session_key, "gh-install-state-v1", payload)
+}
+
+pub fn verify_gh_install_state_cookie(
+  cfg: AuthConfig,
+  cookie_val: String,
+  given_state: String,
+  expected_user_id: String,
+  now_sec: Int,
+) -> Result(String, Nil) {
+  case verify_value(cfg.session_key, "gh-install-state-v1", cookie_val) {
+    Error(_) -> Error(Nil)
+    Ok(payload) -> {
+      let dec = {
+        use expected_state <- decode.field("state", decode.string)
+        use workspace_id <- decode.field("workspace_id", decode.string)
+        use user_id <- decode.field("user_id", decode.string)
+        use exp_sec <- decode.field("exp", decode.int)
+        decode.success(#(expected_state, workspace_id, user_id, exp_sec))
+      }
+      case json.parse(payload, dec) {
+        Error(_) -> Error(Nil)
+        Ok(#(expected_state, workspace_id, user_id, exp_sec)) ->
+          case
+            exp_sec > now_sec
+            && workspace_id != ""
+            && user_id == expected_user_id
+            && crypto.secure_compare(<<given_state:utf8>>, <<
+              expected_state:utf8,
+            >>)
+          {
+            True -> Ok(workspace_id)
             False -> Error(Nil)
           }
       }

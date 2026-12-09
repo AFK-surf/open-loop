@@ -18,6 +18,7 @@ import mist
 import open_loop/auth
 import open_loop/connector
 import open_loop/events
+import open_loop/github_app
 import open_loop/http
 import open_loop/model.{
   type Loop, AutoMerge, AwaitingPrReview, BuildFailed, Building,
@@ -128,6 +129,9 @@ fn start_test_ctx_full(
       auth: auth.token_only(auth_token),
       allowed_hosts:,
       monoid_mode: monoid_client.name,
+      vcs_mode: vcs_provider.name,
+      github_app: None,
+      can_merge_repo: vcs_provider.can_merge_repo,
       actor: auth.LocalAdmin,
       active_workspace: None,
     )
@@ -790,7 +794,8 @@ pub fn http_ergonomics_security_and_mcp_parity_test() {
     ])
   assert lan_ok.status == 200
   let h_body = simulate.read_body(lan_ok)
-  assert string.contains(h_body, "\"auto_merge_default\":true")
+  assert string.contains(h_body, "\"vcs_mode\":\"dry_run\"")
+  assert string.contains(h_body, "\"auto_merge_default\":false")
   assert string.contains(h_body, "\"monoid_mode\":\"local\"")
 
   // Missing bearer token -> 401
@@ -945,7 +950,7 @@ pub fn dry_run_vcs_refuses_fake_merge_on_real_pr_test() {
   assert adv_hold.status == 200
   assert string.contains(
     simulate.read_body(adv_hold),
-    "awaiting_github_token_or_merge_sha",
+    "awaiting_github_integration",
   )
 
   // One-click merge without commit_sha returns 409 Conflict in dry-run mode on real PR
@@ -997,7 +1002,7 @@ pub fn github_pr_binding_checks_and_reentrant_approval_test() {
           mist.Bytes(bytes_tree.from_string(
             "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
             <> verified_sha
-            <> "\",\"ref\":\"wrong-branch\"},\"base\":{\"ref\":\"main\"}}",
+            <> "\",\"ref\":\"wrong-branch\",\"repo\":{\"full_name\":\"acme/storefront\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/storefront\"}}}",
           )),
         )
       ghttp.Get, ["repos", "acme", "storefront", "commits", sha, "check-runs"]
@@ -1045,9 +1050,11 @@ pub fn github_pr_binding_checks_and_reentrant_approval_test() {
     )
 
   // Verify GitHub check-runs parser handles passed, pending, and failed checks (P1-1)
-  assert gh_prov.get_checks_status("acme/storefront", verified_sha)
+  assert gh_prov.get_checks_status("ws_local", "acme/storefront", verified_sha)
     == Ok(vcs.ChecksPassed)
-  assert case gh_prov.get_checks_status("acme/storefront", drifted_sha) {
+  assert case
+    gh_prov.get_checks_status("ws_local", "acme/storefront", drifted_sha)
+  {
     Ok(vcs.ChecksPending(_)) -> True
     _ -> False
   }
@@ -1208,15 +1215,15 @@ pub fn paginated_checks_empty_ci_guard_and_crash_recovery_test() {
   let strict_prov = vcs.github_provider("ghp_t", base)
   let no_ci_prov = vcs.github_provider_with_options("ghp_t", base, True)
 
-  assert case strict_prov.get_checks_status("acme/web", sha_paged) {
+  assert case strict_prov.get_checks_status("ws_local", "acme/web", sha_paged) {
     Ok(vcs.ChecksFailed(msg)) -> string.contains(msg, "e2e")
     _ -> False
   }
-  assert case strict_prov.get_checks_status("acme/web", sha_empty) {
+  assert case strict_prov.get_checks_status("ws_local", "acme/web", sha_empty) {
     Ok(vcs.ChecksPending(_)) -> True
     _ -> False
   }
-  assert no_ci_prov.get_checks_status("acme/web", sha_empty)
+  assert no_ci_prov.get_checks_status("ws_local", "acme/web", sha_empty)
     == Ok(vcs.ChecksPassed)
 
   // 2. Crash recovery + closed-PR retired solution + AwaitingPrReview reconfirm (P1-2, P1-3, P1-4)
@@ -1410,13 +1417,19 @@ pub fn github_vcs_auto_merge_roundtrip_test() {
   let prov =
     vcs.github_provider("ghp_test", "http://127.0.0.1:" <> int.to_string(port))
   let assert Ok(vcs.MergeSucceeded(sha)) =
-    prov.merge_pr("acme/web", Some(11), "Ship PR #11", Some("deadbeef1234"))
+    prov.merge_pr(
+      "ws_local",
+      "acme/web",
+      Some(11),
+      "Ship PR #11",
+      Some("deadbeef1234"),
+    )
   assert sha == "0123456789abcdef0123456789abcdef01234567"
   let assert Ok(put_body) = process.receive(req_sub, 1000)
   assert string.contains(put_body, "\"sha\":\"deadbeef1234\"")
 
   let assert Ok(vcs.MergePending(reason)) =
-    prov.merge_pr("acme/web", Some(12), "Ship PR #12", None)
+    prov.merge_pr("ws_local", "acme/web", Some(12), "Ship PR #12", None)
   assert string.contains(reason, "pending")
 }
 
@@ -2577,7 +2590,7 @@ pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
         decode.list(decode.at(["name"], decode.string)),
       ),
     )
-  assert list.length(g_tools) == 33
+  assert list.length(g_tools) == 34
   assert list.contains(g_tools, "workspace_create")
 
   let m_list_resp =
@@ -3107,3 +3120,424 @@ fn ws_recv_text_erl(sock: WsSock, timeout_ms: Int) -> Result(String, String)
 
 @external(erlang, "open_loop_test_ffi", "ws_close")
 fn ws_close_erl(sock: WsSock) -> Nil
+
+@external(erlang, "open_loop_test_ffi", "generate_test_rsa_pem")
+fn generate_test_rsa_pem_erl() -> String
+
+pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
+  // 1. Generate a real 2048-bit RSA private key at test runtime & validate PEM normalization + RS256 JWT minting.
+  let raw_pem = generate_test_rsa_pem_erl()
+  let escaped_pem = string.replace(raw_pem, "\n", "\\n")
+  let assert Ok(norm_pem) = github_app.normalize_private_key_pem(escaped_pem)
+  assert github_app.normalize_private_key_pem("not-a-key")
+    |> fn(r) {
+      case r {
+        Error(_) -> True
+        Ok(_) -> False
+      }
+    }
+
+  let verified_sha = "1234567890abcdef1234567890abcdef12345678"
+  let merge_sha = "fedcba0987654321fedcba0987654321fedcba09"
+  let branch_ref_holder = process.new_subject()
+  let _ = branch_ref_holder
+
+  // Start mock GitHub App + REST API server serving installation #777 (org "acme")
+  let gh_handler = fn(req: request.Request(mist.Connection)) {
+    case req.method, request.path_segments(req) {
+      ghttp.Get, ["app", "installations", "777"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"id\":777,\"account\":{\"id\":9001,\"login\":\"acme\",\"type\":\"Organization\"},\"suspended_at\":null}",
+          )),
+        )
+      ghttp.Post, ["login", "oauth", "access_token"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"access_token\":\"ghu_test_user\"}",
+          )),
+        )
+      ghttp.Get, ["user"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string("{\"id\":1001,\"login\":\"alice\"}")),
+        )
+      ghttp.Get, ["user", "installations"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"total_count\":2,\"installations\":[{\"id\":777,\"account\":{\"id\":9001,\"login\":\"acme\",\"type\":\"Organization\"},\"suspended_at\":null},{\"id\":778,\"account\":{\"id\":9002,\"login\":\"beta\",\"type\":\"Organization\"},\"suspended_at\":null}]}",
+          )),
+        )
+      ghttp.Post, ["app", "installations", "777", "access_tokens"] ->
+        response.new(201)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"token\":\"ghs_inst_777_token\",\"expires_at\":\"2099-01-01T00:00:00Z\"}",
+          )),
+        )
+      // PR #55 is from an external fork ("attacker/app") — MUST be rejected even if branch name matches!
+      ghttp.Get, ["repos", "acme", "app", "pulls", "55"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
+            <> verified_sha
+            <> "\",\"ref\":\"any\",\"repo\":{\"full_name\":\"attacker/app\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/app\"}}}",
+          )),
+        )
+      // PR #56 is same-repo and ready to squash-merge
+      ghttp.Get, ["repos", "acme", "app", "pulls", "56"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"open\",\"merged\":false,\"draft\":false,\"head\":{\"sha\":\""
+            <> verified_sha
+            <> "\",\"ref\":\"same\",\"repo\":{\"full_name\":\"acme/app\"}},\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/app\"}}}",
+          )),
+        )
+      ghttp.Get, ["repos", "acme", "app", "commits", _, "check-runs"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"total_count\":1,\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}",
+          )),
+        )
+      ghttp.Get, ["repos", "acme", "app", "commits", _, "status"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"state\":\"success\",\"total_count\":1}",
+          )),
+        )
+      ghttp.Put, ["repos", "acme", "app", "pulls", "56", "merge"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string("{\"sha\":\"" <> merge_sha <> "\"}")),
+        )
+      _, _ ->
+        response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    }
+  }
+  let gh_port = free_port()
+  let assert Ok(_) =
+    mist.new(gh_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(gh_port)
+    |> mist.start
+  let gh_base = "http://127.0.0.1:" <> int.to_string(gh_port)
+
+  let app_cfg =
+    github_app.GitHubAppConfig(
+      app_id: "12345",
+      slug: "open-loop-test",
+      private_key_pem: norm_pem,
+      api_base: gh_base,
+      oauth_base: gh_base,
+      client_id: "Iv1.test",
+      client_secret: "secret_test",
+    )
+  let assert Ok(jwt) = github_app.mint_app_jwt(app_cfg, 1_700_000_000)
+  assert list.length(string.split(jwt, ".")) == 3
+
+  let assert Ok(started_app) = github_app.start_actor(app_cfg)
+  let gh_app = started_app.data
+
+  // Boot test context using workspace-scoped GitHub App VCS provider
+  let tmp_dir = "/tmp/open_loop_gh_app_test_" <> int.to_string(auth.now_ms())
+  let store_name = process.new_name("test_gh_store")
+  let ws_name = process.new_name("test_gh_ws")
+  let hub_name = process.new_name("test_gh_hub")
+  let conn_name = process.new_name("test_gh_conn")
+  let sup_name = process.new_name("test_gh_sup")
+  let reg_name = process.new_name("test_gh_reg")
+  let st = store.from_name(store_name)
+  let ws_store = workspace.from_name(ws_name)
+  let hub = events.from_name(hub_name)
+  let conn_hub = connector.from_name(conn_name)
+  let reg = registry.from_name(reg_name)
+  let vcs_prov = vcs.github_app_provider(gh_app, ws_store, gh_base, False)
+  let deps =
+    worker.RuntimeDeps(
+      store: st,
+      hub:,
+      monoid: monoid.local_client(),
+      vcs: vcs_prov,
+    )
+  let assert Ok(_) =
+    supervisor.new(supervisor.RestForOne)
+    |> supervisor.add(store.supervised(tmp_dir, store_name))
+    |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
+    |> supervisor.add(events.supervised(hub_name))
+    |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
+    |> supervisor.add(registry.worker_supervisor_spec(sup_name))
+    |> supervisor.start
+
+  let auth_cfg =
+    auth.AuthConfig(
+      token: None,
+      github_client_id: Some("Iv1.test"),
+      github_client_secret: Some("secret_test"),
+      github_allowed_users: ["alice", "bob"],
+      github_allow_any: False,
+      public_url: Some("https://loop.example.com"),
+      session_key: auth.derive_session_key(Some("test-key"), None, None),
+      github_oauth_base: gh_base,
+      github_api_base: gh_base,
+    )
+  let ctx =
+    ops.Context(
+      store: st,
+      hub:,
+      registry: reg,
+      connector: conn_hub,
+      workspaces: ws_store,
+      version: "0.2.0-test",
+      auth: auth_cfg,
+      allowed_hosts: [],
+      monoid_mode: "local",
+      vcs_mode: vcs_prov.name,
+      github_app: Some(gh_app),
+      can_merge_repo: vcs_prov.can_merge_repo,
+      actor: auth.LocalAdmin,
+      active_workspace: None,
+    )
+
+  // Two isolated workspaces: ws_a (alice) and ws_b (bob)
+  let assert Ok(ws_a) =
+    workspace.create(ws_store, "Acme Team", "gh:1001", "alice")
+  let assert Ok(ws_b) =
+    workspace.create(ws_store, "Other Team", "gh:2002", "bob")
+  let alice_cookie =
+    auth.session_cookie_name
+    <> "="
+    <> auth.mint_session_cookie(
+      auth_cfg,
+      "gh:1001",
+      "alice",
+      "github",
+      auth.now_ms() / 1000,
+    )
+
+  // 2. Start GitHub App install flow for ws_a and complete callback with OAuth proof
+  let start_req =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/install?workspace=" <> ws_a.id,
+    )
+    |> request.set_header("cookie", alice_cookie)
+  let start_resp = http.handle_wisp(start_req, ctx)
+  assert start_resp.status == 302
+  let assert Ok(loc) = response.get_header(start_resp, "location")
+  assert string.contains(loc, "/apps/open-loop-test/installations/new?state=")
+  let assert Ok(state_cookie_hdr) =
+    response.get_header(start_resp, "set-cookie")
+  let assert Some(state_pair) =
+    list.first(string.split(state_cookie_hdr, ";")) |> option.from_result
+  let assert [_, state_val] = string.split(loc, "?state=")
+
+  let cb_req =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/callback?installation_id=777&state="
+        <> state_val
+        <> "&code=valid_code",
+    )
+    |> request.set_header("cookie", alice_cookie <> "; " <> state_pair)
+  let cb_resp = http.handle_wisp(cb_req, ctx)
+  assert cb_resp.status == 302
+  let assert Ok(cb_loc) = response.get_header(cb_resp, "location")
+  assert cb_loc
+    == "/w/" <> ws_a.id <> "/settings/github?github_notice=connected"
+
+  // 3. Strict per-workspace isolation: ws_a can merge acme/app, ws_b CANNOT!
+  assert vcs_prov.can_merge_repo(ws_a.id, "acme/app") == True
+  assert vcs_prov.can_merge_repo(ws_b.id, "acme/app") == False
+
+  // 4. Fork PR (#55 from attacker/app) MUST be rejected by parse + worker verification (P0-3)
+  let assert Ok(vcs.PrOpen(head_repo:, base_repo:, ..)) =
+    vcs_prov.get_pr_status(ws_a.id, "acme/app", 55)
+  assert head_repo == Some("attacker/app")
+  assert base_repo == Some("acme/app")
+
+  // 5. Manual merge policy MUST block ScopedMcp agent tokens from calling run_record_merge (P1-5)
+  let create_manual =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Manual Guard\",\"repo\":\"acme/app\",\"metric_name\":\"ms\",\"baseline_value\":100,\"target_value\":50,\"merge_policy\":\"manual\",\"cadence_seconds\":0}",
+      [
+        #("content-type", "application/json"),
+        #("cookie", alice_cookie),
+        #("x-open-loop-workspace", ws_a.id),
+      ],
+    )
+  assert create_manual.status == 201
+  let assert Ok(manual_loop_id) =
+    json.parse(
+      simulate.read_body(create_manual),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let assert Ok(#(_, mcp_tok)) =
+    workspace.create_token(
+      ws_store,
+      ws_a.id,
+      workspace.McpToken,
+      "agent",
+      "gh:1001",
+    )
+  let agent_merge =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> manual_loop_id <> "/runs/run_any/merged",
+      "{}",
+      [
+        #("content-type", "application/json"),
+        #("authorization", "Bearer " <> mcp_tok),
+      ],
+    )
+  assert agent_merge.status == 403
+
+  // 6. Unconfigured VCS mode MUST reject dry-run:// PRs and unverified commit_sha merges (P0-1)
+  let #(unconf_ctx, _) =
+    start_test_ctx_custom(
+      None,
+      monoid.local_client(),
+      vcs.unconfigured_vcs_provider(),
+    )
+  let u_create =
+    http_req(
+      unconf_ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Prod Unconf\",\"repo\":\"acme/app\",\"metric_name\":\"ms\",\"baseline_value\":100,\"target_value\":50,\"cadence_seconds\":0}",
+      json_headers(),
+    )
+  assert u_create.status == 201
+  let assert Ok(u_id) =
+    json.parse(
+      simulate.read_body(u_create),
+      decode.at(["loop", "id"], decode.string),
+    )
+  // Verify GET /api/v1/loops/{id} honestly reports github_connected: false
+  let u_get = http_req(unconf_ctx, ghttp.Get, "/api/v1/loops/" <> u_id, "", [])
+  assert u_get.status == 200
+  assert json.parse(
+      simulate.read_body(u_get),
+      decode.at(["github_connected"], decode.bool),
+    )
+    == Ok(False)
+  // Disconnect GitHub installation from ws_a -> can_merge_repo immediately becomes False
+  let disc_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_a.id <> "/github-installations/777/disconnect",
+      "{}",
+      [
+        #("content-type", "application/json"),
+        #("cookie", alice_cookie),
+      ],
+    )
+  assert disc_resp.status == 200
+  assert vcs_prov.can_merge_repo(ws_a.id, "acme/app") == False
+
+  // 7. Reconnect an already-installed org via Connect Existing OAuth flow (P1-1) without uninstalling on GitHub,
+  //    picking ONLY #777 (@acme) so #778 (@beta) is NOT leaked into ws_a.
+  let conn_start =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/connect?workspace=" <> ws_a.id,
+    )
+    |> request.set_header("cookie", alice_cookie)
+  let conn_resp = http.handle_wisp(conn_start, ctx)
+  assert conn_resp.status == 302
+  let assert Ok(conn_loc) = response.get_header(conn_resp, "location")
+  assert string.contains(conn_loc, "/login/oauth/authorize?client_id=Iv1.test")
+  let assert Ok(conn_cookie_hdr) = response.get_header(conn_resp, "set-cookie")
+  let assert Some(conn_state_pair) =
+    list.first(string.split(conn_cookie_hdr, ";")) |> option.from_result
+  let assert [_, conn_state_val] = string.split(conn_loc, "&state=")
+
+  let conn_cb =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/callback?code=valid_code&state="
+        <> conn_state_val,
+    )
+    |> request.set_header("cookie", alice_cookie <> "; " <> conn_state_pair)
+  let conn_cb_resp = http.handle_wisp(conn_cb, ctx)
+  assert conn_cb_resp.status == 302
+  let assert Ok(conn_cb_loc) = response.get_header(conn_cb_resp, "location")
+  assert conn_cb_loc
+    == "/w/" <> ws_a.id <> "/settings/github?github_notice=pick_account"
+
+  let cand_resp =
+    http_req(
+      ctx,
+      ghttp.Get,
+      "/api/v1/auth/github-app/candidates?workspace=" <> ws_a.id,
+      "",
+      [#("cookie", alice_cookie)],
+    )
+  assert cand_resp.status == 200
+  let cand_body = simulate.read_body(cand_resp)
+  assert string.contains(cand_body, "\"acme\"")
+  assert string.contains(cand_body, "\"beta\"")
+
+  let bind_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/auth/github-app/connect",
+      "{\"workspace_id\":\"" <> ws_a.id <> "\",\"installation_id\":777}",
+      [
+        #("content-type", "application/json"),
+        #("cookie", alice_cookie),
+      ],
+    )
+  assert bind_resp.status == 200
+  assert vcs_prov.can_merge_repo(ws_a.id, "acme/app") == True
+  assert vcs_prov.can_merge_repo(ws_a.id, "beta/app") == False
+
+  // 8. setup_action=request redirects cleanly with install_requested notice (not invalid_state)
+  let req_start =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/install?workspace=" <> ws_a.id,
+    )
+    |> request.set_header("cookie", alice_cookie)
+  let req_resp = http.handle_wisp(req_start, ctx)
+  let assert Ok(req_loc) = response.get_header(req_resp, "location")
+  let assert Ok(req_cookie_hdr) = response.get_header(req_resp, "set-cookie")
+  let assert Some(req_state_pair) =
+    list.first(string.split(req_cookie_hdr, ";")) |> option.from_result
+  let assert [_, req_state_val] = string.split(req_loc, "?state=")
+  let req_cb =
+    simulate.request(
+      ghttp.Get,
+      "/api/v1/auth/github-app/callback?setup_action=request&state="
+        <> req_state_val,
+    )
+    |> request.set_header("cookie", alice_cookie <> "; " <> req_state_pair)
+  let req_cb_resp = http.handle_wisp(req_cb, ctx)
+  assert req_cb_resp.status == 302
+  let assert Ok(req_cb_loc) = response.get_header(req_cb_resp, "location")
+  assert req_cb_loc
+    == "/w/" <> ws_a.id <> "/settings/github?github_notice=install_requested"
+}

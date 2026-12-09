@@ -54,6 +54,9 @@ fn render_signin(path : String, dark : Bool) -> Unit {
       has_token: true,
       workspaces: [],
       active_workspace: "",
+      vcs_mode: "github_app",
+      github_app_configured: true,
+      github_app_slug: "open-loop",
     }),
   )
   let _ = film::picture(

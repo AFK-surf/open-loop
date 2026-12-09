@@ -142,12 +142,21 @@ pub struct WorkspaceTokenItem {
   pub created_by : String
 }
 
+pub struct GitHubInstallationItem {
+  pub installation_id : Int64
+  pub account_login : String
+  pub account_type : String
+  pub connected_by : String
+  pub connected_at_ms : Int64
+}
+
 pub struct WorkspaceDetail {
   pub id : String
   pub name : String
   pub members : Array[WorkspaceMember]
   pub invites : Array[WorkspaceInvite]
   pub tokens : Array[WorkspaceTokenItem]
+  pub github_installations : Array[GitHubInstallationItem]
 }
 
 pub struct MintedSecret {
@@ -166,6 +175,9 @@ pub struct AuthStatus {
   pub has_token : Bool
   pub workspaces : Array[WorkspaceSummary]
   pub active_workspace : String
+  pub vcs_mode : String
+  pub github_app_configured : Bool
+  pub github_app_slug : String
 }
 
 pub struct MonoidStatus {
@@ -178,6 +190,7 @@ pub struct MonoidStatus {
 
 pub struct LoopDetail {
   pub loop_item : LoopItem
+  pub github_connected : Bool
   pub signals : Array[SignalItem]
   pub suggestions : Array[SuggestionItem]
   pub solutions : Array[SolutionItem]
@@ -690,6 +703,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
   if selected.id == "loop_demo_security" {
     {
       loop_item: selected,
+      github_connected: true,
       signals: [
         {
           id: "sig_sec_1",
@@ -774,6 +788,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
   } else if selected.id == "loop_demo_latency" {
     {
       loop_item: selected,
+      github_connected: true,
       signals: [
         {
           id: "sig_lat_1",
@@ -812,6 +827,7 @@ pub fn showcase_detail(id : String) -> LoopDetail {
   } else {
     {
       loop_item: selected,
+      github_connected: true,
       signals: [
         {
           id: "sig_conv_1",
@@ -1148,8 +1164,13 @@ pub fn decode_loop_detail(raw : String) -> Result[LoopDetail, String] {
         }
         None => ()
       }
+      let github_connected = match doc.get_bool("github_connected") {
+        Some(v) => v
+        None => false
+      }
       Ok({
         loop_item: loop_item,
+        github_connected: github_connected,
         signals: signals,
         suggestions: suggestions,
         solutions: solutions,
@@ -1237,12 +1258,28 @@ pub fn decode_workspace_detail(raw : String) -> Result[WorkspaceDetail, String] 
           }
           None => ()
         }
+        let github_installations : Array[GitHubInstallationItem] = []
+        match w.get_array("github_installations") {
+          Some(arr) => {
+            for inst in arr {
+              github_installations.push({
+                installation_id: i64_or(inst, "installation_id", 0L),
+                account_login: str_or(inst, "account_login", ""),
+                account_type: str_or(inst, "account_type", "Organization"),
+                connected_by: str_or(inst, "connected_by", ""),
+                connected_at_ms: i64_or(inst, "connected_at_ms", 0L),
+              })
+            }
+          }
+          None => ()
+        }
         Ok({
           id: str_or(w, "id", ""),
           name: str_or(w, "name", "Workspace"),
           members: members,
           invites: invites,
           tokens: tokens,
+          github_installations: github_installations,
         })
       }
     }
@@ -1340,6 +1377,12 @@ pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
         None => ()
       }
       let active_workspace = str_or(doc, "active_workspace", "")
+      let vcs_mode = str_or(doc, "vcs_mode", "unconfigured")
+      let github_app_configured = match doc.get_bool("github_app_configured") {
+        Some(v) => v
+        None => false
+      }
+      let github_app_slug = str_or(doc, "github_app_slug", "")
       Ok({
         auth_required: auth_required,
         authenticated: authenticated,
@@ -1349,6 +1392,9 @@ pub fn decode_auth_status(raw : String) -> Result[AuthStatus, String] {
         has_token: has_token,
         workspaces: workspaces,
         active_workspace: active_workspace,
+        vcs_mode: vcs_mode,
+        github_app_configured: github_app_configured,
+        github_app_slug: github_app_slug,
       })
     }
   }
@@ -1381,6 +1427,34 @@ pub fn decode_monoid_status(raw : String) -> Result[MonoidStatus, String] {
         primary_station: primary_station,
         public_url: public_url,
       })
+    }
+  }
+}
+
+pub fn decode_github_candidates(raw : String) -> Result[Array[GitHubInstallationItem], String] {
+  match json::parse(raw) {
+    Err(_) => Err("invalid github candidates json")
+    Ok(doc) => {
+      let out : Array[GitHubInstallationItem] = []
+      match doc.get_array("candidates") {
+        Some(arr) => {
+          for item in arr {
+            let iid = i64_or(item, "installation_id", 0L)
+            let login = str_or(item, "account_login", "")
+            if iid > 0L && login != "" {
+              out.push({
+                installation_id: iid,
+                account_login: login,
+                account_type: str_or(item, "account_type", "Organization"),
+                connected_by: "",
+                connected_at_ms: 0L,
+              })
+            }
+          }
+        }
+        None => ()
+      }
+      Ok(out)
     }
   }
 }
