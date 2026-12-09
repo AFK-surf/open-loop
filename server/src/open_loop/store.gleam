@@ -30,6 +30,27 @@ pub opaque type Store {
   Store(subject: Subject(Message), storage_mode: String, owner: Option(String))
 }
 
+pub opaque type ChildWrite {
+  ChildWrite(directory: String, loop_id: String, id: String, payload: Json)
+}
+
+pub fn signal_write(signal: Signal) -> ChildWrite {
+  ChildWrite("signals", signal.loop_id, signal.id, model.signal_to_json(signal))
+}
+
+pub fn run_write(run: BuildRun) -> ChildWrite {
+  ChildWrite("runs", run.loop_id, run.id, model.build_run_to_json(run))
+}
+
+pub fn reflection_write(reflection: Reflection) -> ChildWrite {
+  ChildWrite(
+    "reflections",
+    reflection.loop_id,
+    reflection.id,
+    model.reflection_to_json(reflection),
+  )
+}
+
 pub type StoreHealth {
   StoreHealth(
     writable: Bool,
@@ -76,8 +97,10 @@ pub opaque type Message {
     previous: Loop,
     next: Loop,
     owner: String,
+    children: List(ChildWrite),
     reply: Subject(Result(Loop, StoreError)),
   )
+  WriteUnownedChildren(List(ChildWrite), Subject(Result(Nil, StoreError)))
   ReserveEffect(
     loop: Loop,
     owner: String,
@@ -457,18 +480,34 @@ pub fn replace_loop(
   store: Store,
   previous: Loop,
   next: Loop,
+  children: List(ChildWrite),
 ) -> Result(Loop, StoreError) {
-  case store.storage_mode, store.owner {
-    "local", _ -> put_loop(store, next)
-    _, Some(owner) ->
-      store_call(store, ReplaceOwned(previous:, next:, owner:, reply: _))
-    _, None ->
-      update_loop_cas(store, previous.id, fn(current) {
-        case current == previous {
-          True -> Ok(next)
-          False -> Error(Conflict("stored record has changed"))
-        }
+  case store.owner {
+    Some(owner) ->
+      store_call(store, ReplaceOwned(
+        previous:,
+        next:,
+        owner:,
+        children:,
+        reply: _,
+      ))
+    None -> {
+      use _ <- result.try(case children {
+        [] -> Ok(Nil)
+        _ -> store_call(store, WriteUnownedChildren(children, _))
       })
+      case store.storage_mode, previous == next {
+        "local", True -> Ok(next)
+        "local", False -> put_loop(store, next)
+        _, _ ->
+          update_loop_cas(store, previous.id, fn(current) {
+            case current == previous {
+              True -> Ok(next)
+              False -> Error(Conflict("stored record has changed"))
+            }
+          })
+      }
+    }
   }
 }
 
@@ -615,7 +654,24 @@ fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
       process.send(reply, saved)
       actor.continue(state)
     }
-    ReplaceOwned(previous, next, owner, reply) -> {
+    WriteUnownedChildren(children, reply) -> {
+      let persisted =
+        list.try_each(children, fn(child) {
+          write_child(
+            storage,
+            None,
+            child.directory,
+            child.loop_id,
+            child.id,
+            child.payload,
+            fn(payload) { payload },
+          )
+          |> result.replace(Nil)
+        })
+      process.send(reply, persisted)
+      actor.continue(state)
+    }
+    ReplaceOwned(previous, next, owner, children, reply) -> {
       let saved = {
         use path <- result.try(loop_path(previous.id))
         use #(root, etag) <- result.try(
@@ -626,7 +682,25 @@ fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
         )
         case root.loop == previous && previous.id == next.id {
           False -> Error(Conflict("stored record has changed"))
-          True ->
+          True -> {
+            use root <- result.try(
+              list.try_fold(children, root, fn(root, child) {
+                use id <- result.try(check_id(child.id))
+                use _ <- result.try(case child.loop_id == previous.id {
+                  True -> Ok(Nil)
+                  False -> Error(InvalidId(child.loop_id))
+                })
+                let key =
+                  child.directory <> "/" <> previous.id <> "/" <> id <> ".json"
+                loop_fence.stage_child(
+                  storage,
+                  root,
+                  key,
+                  json.to_string(child.payload),
+                )
+                |> result.map_error(storage_error)
+              }),
+            )
             loop_fence.write(
               storage,
               path,
@@ -635,6 +709,7 @@ fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
             )
             |> result.map_error(storage_error)
             |> result.replace(next)
+          }
         }
       }
       process.send(reply, saved)

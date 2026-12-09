@@ -1498,10 +1498,6 @@ fn do_ingest_signal(
       severity:,
       created_at_ms: now,
     )
-  use saved_sig <- result.try(
-    store.put_signal(state.deps.store, signal)
-    |> result.map_error(map_store_err),
-  )
   let defined_updates =
     model.filter_defined_metrics(loop.metrics, merged_metrics)
   let next_metrics = model.apply_metric_updates(loop.metrics, defined_updates)
@@ -1535,14 +1531,16 @@ fn do_ingest_signal(
       updated_at_ms: now,
     )
     |> model.sync_primary_fields
-  use saved_loop <- result.try(save_loop(state, loop, updated))
+  use saved_loop <- result.try(
+    save_loop_and_children(state, loop, updated, [store.signal_write(signal)]),
+  )
   events.publish(
     state.deps.hub,
     Event(
       kind: "signal.ingested",
       workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
-      payload: model.signal_to_json(saved_sig),
+      payload: model.signal_to_json(signal),
       at_ms: now,
     ),
   )
@@ -1550,7 +1548,7 @@ fn do_ingest_signal(
     True -> publish_loop(state, "loop.updated", saved_loop, now)
     False -> Nil
   }
-  Ok(#(saved_sig, saved_loop))
+  Ok(#(signal, saved_loop))
 }
 
 fn do_create_suggestion(
@@ -3156,29 +3154,27 @@ fn do_report_pr(
       finished_at_ms: Some(finished),
       log_excerpt: string.slice(log_excerpt, 0, max_log_excerpt_length),
     )
-  use saved_run <- result.try(
-    store.put_run(state.deps.store, done_run) |> result.map_error(map_store_err),
-  )
-  use saved_loop <- result.try(case is_reconfirm {
+  use next <- result.try(case is_reconfirm {
     True ->
       case loop.wait {
         None -> Ok(loop)
-        Some(_) -> {
-          let cleared = Loop(..loop, wait: None, updated_at_ms: finished)
-          use s <- result.try(save_loop(state, loop, cleared))
-          publish_loop(state, "loop.updated", s, finished)
-          Ok(s)
-        }
+        Some(_) -> Ok(Loop(..loop, wait: None, updated_at_ms: finished))
       }
     False -> {
       use awaiting_loop <- result.try(
         model.transition(loop, PrOpened(canonical_url), finished)
         |> result.map_error(WorkerConflict),
       )
-      let with_num = Loop(..awaiting_loop, active_pr_number: canonical_num)
-      save_loop(state, loop, with_num)
+      Ok(Loop(..awaiting_loop, active_pr_number: canonical_num))
     }
   })
+  use saved_loop <- result.try(
+    save_loop_and_children(state, loop, next, [store.run_write(done_run)]),
+  )
+  case is_reconfirm && option.is_some(loop.wait) {
+    True -> publish_loop(state, "loop.updated", saved_loop, finished)
+    False -> Nil
+  }
   events.publish(
     state.deps.hub,
     Event(
@@ -3188,11 +3184,11 @@ fn do_report_pr(
       },
       workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
-      payload: model.build_run_to_json(saved_run),
+      payload: model.build_run_to_json(done_run),
       at_ms: finished,
     ),
   )
-  Ok(#(saved_loop, saved_run, run.head_sha != saved_run.head_sha))
+  Ok(#(saved_loop, done_run, run.head_sha != done_run.head_sha))
 }
 
 fn on_build_dispatch_failed(
@@ -4527,18 +4523,18 @@ fn do_create_reflection(
       next_action:,
       created_at_ms: now,
     )
-  use saved_ref <- result.try(
-    store.put_reflection(state.deps.store, reflection)
-    |> result.map_error(map_store_err),
+  use saved_loop <- result.try(
+    save_loop_and_children(state, loop, next_loop, [
+      store.reflection_write(reflection),
+    ]),
   )
-  use saved_loop <- result.try(save_loop(state, loop, next_loop))
   events.publish(
     state.deps.hub,
     Event(
       kind: "reflection.created",
       workspace_id: saved_loop.workspace_id,
       loop_id: state.loop_id,
-      payload: model.reflection_to_json(saved_ref),
+      payload: model.reflection_to_json(reflection),
       at_ms: now,
     ),
   )
@@ -4582,7 +4578,7 @@ fn do_create_reflection(
     }
     _, _ -> Nil
   }
-  Ok(#(saved_loop, saved_ref))
+  Ok(#(saved_loop, reflection))
 }
 
 fn reserve_effect(
@@ -4616,13 +4612,22 @@ fn save_loop(
   previous: Loop,
   next: Loop,
 ) -> Result(Loop, WorkerError) {
+  save_loop_and_children(state, previous, next, [])
+}
+
+fn save_loop_and_children(
+  state: State,
+  previous: Loop,
+  next: Loop,
+  children: List(store.ChildWrite),
+) -> Result(Loop, WorkerError) {
   case lease_is_current(state) {
     False -> {
       process.send(state.self, LeaseLost)
       Error(WorkerBusy)
     }
     True ->
-      case store.replace_loop(state.deps.store, previous, next) {
+      case store.replace_loop(state.deps.store, previous, next, children) {
         Error(store.Conflict(_)) as err -> {
           process.send(state.self, LeaseLost)
           result.map_error(err, map_store_err)

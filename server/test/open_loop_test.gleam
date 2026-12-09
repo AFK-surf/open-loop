@@ -6596,7 +6596,7 @@ pub fn ha_expired_owner_cannot_commit_against_new_s3_etag_test() {
   let a_result = process.new_subject()
   let pause_a_write = fn(path, etag, bytes) {
     let raw = result.unwrap(bit_array.to_string(bytes), "")
-    case string.contains(raw, "\"name\":\"Stale A\"") {
+    case string.contains(raw, "signals/loop_test_1/") {
       True -> {
         let release = process.new_subject()
         process.send(blocked, release)
@@ -6630,7 +6630,13 @@ pub fn ha_expired_owner_cannot_commit_against_new_s3_etag_test() {
   let _ =
     process.spawn_unlinked(fn() {
       let patched =
-        http_req(a, ghttp.Patch, path, "{\"name\":\"Stale A\"}", json_headers())
+        http_req(
+          a,
+          ghttp.Post,
+          path <> "/signals",
+          "{\"summary\":\"Stale observation\",\"metric_value\":999}",
+          json_headers(),
+        )
       process.send(reply, patched.status)
     })
   let assert Ok(release) = process.receive(blocked, 2500)
@@ -6652,12 +6658,15 @@ pub fn ha_expired_owner_cannot_commit_against_new_s3_etag_test() {
   let patched =
     http_req(b, ghttp.Patch, path, "{\"name\":\"Winner B\"}", json_headers())
   assert patched.status == 200
+  assert store.list_signals(b.store, loop.id) == Ok([])
   process.send(release, Nil)
   assert process.receive(a_result, 1500)
     == Ok(Error(storage_port.PreconditionFailed))
   assert process.receive(reply, 1500) == Ok(409)
   let assert Ok(after) = store.get_loop(a.store, loop.id)
   assert after.name == "Winner B"
+  assert after.current_value == loop.current_value
+  assert store.list_signals(b.store, loop.id) == Ok([])
   let assert Ok(#(record, _)) =
     loop_fence.read(storage, "loops/" <> loop.id <> ".json")
   assert record.owner

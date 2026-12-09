@@ -116,17 +116,23 @@ pub fn write_child(
         Some(token) -> check(root, token)
         None -> Ok(Nil)
       })
-      let version =
-        "loop_versions/" <> root.loop.id <> "/" <> random_hex(16) <> ".json"
-      use _ <- result.try(storage.put_if_none_match(version, <<payload:utf8>>))
-      write(
-        storage,
-        loop_path,
-        etag,
-        Root(..root, children: dict.insert(root.children, key, version)),
-      )
+      use updated <- result.try(stage_child(storage, root, key, payload))
+      write(storage, loop_path, etag, updated)
     }
   }
+}
+
+/// Stage immutable bytes. Readers only see the new version after the root CAS.
+pub fn stage_child(
+  storage: Storage,
+  root: Root,
+  key: String,
+  payload: String,
+) -> Result(Root, StorageError) {
+  let version =
+    "loop_versions/" <> root.loop.id <> "/" <> random_hex(16) <> ".json"
+  use _ <- result.map(storage.put_if_none_match(version, <<payload:utf8>>))
+  Root(..root, children: dict.insert(root.children, key, version))
 }
 
 /// Reserve the attempt before calling a provider. An ambiguous delivery can
