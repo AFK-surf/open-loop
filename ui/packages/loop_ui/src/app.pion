@@ -445,7 +445,6 @@ pub struct App {
   pub error_banner : signals::Signal[String]
   pub sheet_error : signals::Signal[String]
   pub show_detail : signals::Signal[Bool]
-  pub on_mobile_list : signals::Signal[Bool]
   pub boot_route : signals::Ref[Option[loop_core::UiRoute]]
   pub last_synced_path : signals::Ref[String]
   pub stage_tab : signals::Signal[Int]
@@ -527,7 +526,6 @@ pub fn App::new(
     error_banner: signals::signal(""),
     sheet_error: signals::signal(""),
     show_detail: signals::signal(false),
-    on_mobile_list: signals::signal(false),
     boot_route: signals::ref_new(None),
     last_synced_path: signals::ref_new(""),
     stage_tab: signals::signal(0),
@@ -661,20 +659,8 @@ pub fn App::start(self : App) -> Unit {
     }
     let init_path = hostapi::app_said("open_loop.pathname")
     if init_path != "" {
-      let r = loop_core::parse_route(init_path)
-      self.boot_route.v = Some(r)
-      self.stage_tab.set(r.stage_tab)
-      if r.create_open {
-        self.create_open.set(true)
-      }
-      if r.workspace_open {
-        self.workspace_tab.set(r.workspace_tab)
-        self.workspace_open.set(true)
-      }
-      if r.loop_id != "" {
-        self.selected_id.set(r.loop_id)
-        self.show_detail.set(true)
-      }
+      // Defer opening modal sheets or deep-linked detail until AuthLoaded confirms authentication.
+      self.boot_route.v = Some(loop_core::parse_route(init_path))
       self.last_synced_path.v = init_path
     }
     self.worker.send(ApiCmd::FetchAuthStatus)
@@ -683,7 +669,7 @@ pub fn App::start(self : App) -> Unit {
 
 pub fn App::current_route_path(self : App) -> String {
   let ws_id = self.active_workspace_id.untracked()
-  let loop_id = if self.on_mobile_list.untracked() { "" } else { self.selected_id.untracked() }
+  let loop_id = if self.show_detail.untracked() { self.selected_id.untracked() } else { "" }
   loop_core::format_route(loop_core::UiRoute::{
     workspace_id: ws_id,
     loop_id: loop_id,
@@ -721,7 +707,6 @@ fn App::apply_route(self : App, raw_path : String) -> Unit {
   }
   self.last_synced_path.v = raw_path
   let mut ws_changed = false
-  let mut ws_allowed = true
   if route.workspace_id != "" && route.workspace_id != self.active_workspace_id.untracked() {
     let mut allowed = !self.auth_required.untracked()
     for w in self.workspaces_data.v {
@@ -729,22 +714,23 @@ fn App::apply_route(self : App, raw_path : String) -> Unit {
         allowed = true
       }
     }
-    ws_allowed = allowed
-    if allowed {
-      ws_changed = true
-      self.active_workspace_id.set(route.workspace_id)
-      self.workspace_error.set("")
-      self.set_minted_secret(None)
-      self.copied_hint.set("")
-      self.loops_data.v = []
-      self.loops_rev.set(self.loops_rev.untracked() + 1)
-      self.detail_data.v = None
-      self.detail_rev.set(self.detail_rev.untracked() + 1)
-      self.workspace_detail_data.v = None
-      self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
-      if self.live_mode {
-        hostapi::app_tell("open_loop.set_workspace", route.workspace_id)
-      }
+    if !allowed {
+      self.sync_url(false)
+      return
+    }
+    ws_changed = true
+    self.active_workspace_id.set(route.workspace_id)
+    self.workspace_error.set("")
+    self.set_minted_secret(None)
+    self.copied_hint.set("")
+    self.loops_data.v = []
+    self.loops_rev.set(self.loops_rev.untracked() + 1)
+    self.detail_data.v = None
+    self.detail_rev.set(self.detail_rev.untracked() + 1)
+    self.workspace_detail_data.v = None
+    self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
+    if self.live_mode {
+      hostapi::app_tell("open_loop.set_workspace", route.workspace_id)
     }
   }
   if route.create_open && !self.create_open.untracked() {
@@ -764,24 +750,29 @@ fn App::apply_route(self : App, raw_path : String) -> Unit {
       self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
     }
   }
-  if ws_allowed && route.loop_id != "" {
-    let prev = self.selected_id.untracked()
-    self.on_mobile_list.set(false)
-    self.show_detail.set(true)
-    self.selected_id.set(route.loop_id)
-    if prev != route.loop_id || ws_changed {
-      self.selected_metric_idx.set(0)
-      self.detail_data.v = None
-      self.detail_rev.set(self.detail_rev.untracked() + 1)
-      self.worker.send(ApiCmd::FetchDetail(route.loop_id))
+  if route.loop_id != "" {
+    let same_ws_missing = !ws_changed && self.loops_data.v.length() > 0 && match self.find_loop_untracked(route.loop_id) {
+      Some(_) => false
+      None => true
+    }
+    if !same_ws_missing {
+      let prev = self.selected_id.untracked()
+      self.show_detail.set(true)
+      self.selected_id.set(route.loop_id)
+      if prev != route.loop_id || ws_changed {
+        self.selected_metric_idx.set(0)
+        self.detail_data.v = None
+        self.detail_rev.set(self.detail_rev.untracked() + 1)
+        if !ws_changed {
+          self.worker.send(ApiCmd::FetchDetail(route.loop_id))
+        }
+      }
     }
   } else if ws_changed {
     self.selected_id.set("")
     self.show_detail.set(false)
-    self.on_mobile_list.set(false)
-  } else if ws_allowed && !route.create_open && !route.workspace_open {
+  } else if !route.create_open && !route.workspace_open {
     self.show_detail.set(false)
-    self.on_mobile_list.set(true)
   }
   if ws_changed {
     self.refresh()
@@ -857,7 +848,6 @@ pub fn App::select_loop(self : App, id : String) -> Unit {
   let prev = self.selected_id.untracked()
   self.selected_id.set(id)
   self.show_detail.set(true)
-  self.on_mobile_list.set(false)
   self.create_open.set(false)
   self.workspace_open.set(false)
   self.error_banner.set("")
@@ -873,12 +863,14 @@ pub fn App::select_loop(self : App, id : String) -> Unit {
 
 pub fn App::set_stage_tab(self : App, idx : Int) -> Unit {
   self.stage_tab.set(idx)
+  if self.selected_id.untracked() != "" {
+    self.show_detail.set(true)
+  }
   self.sync_url(true)
 }
 
 pub fn App::back_to_list(self : App) -> Unit {
   self.show_detail.set(false)
-  self.on_mobile_list.set(true)
   self.sync_url(true)
 }
 
@@ -898,7 +890,7 @@ pub fn App::open_create(self : App) -> Unit {
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
-  self.sync_url(true)
+  self.sync_url(false)
 }
 
 pub fn App::add_extra_metric(self : App) -> Unit {
@@ -974,7 +966,7 @@ pub fn App::close_workspace(self : App) -> Unit {
   self.workspace_error.set("")
   self.set_minted_secret(None)
   self.copied_hint.set("")
-  self.sync_url(true)
+  self.sync_url(false)
 }
 
 pub fn App::open_monoid(self : App) -> Unit {
@@ -1011,7 +1003,7 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   self.loops_data.v = []
   self.loops_rev.set(self.loops_rev.untracked() + 1)
   self.selected_id.set("")
-  self.on_mobile_list.set(false)
+  self.show_detail.set(false)
   self.stage_tab.set(0)
   self.selected_metric_idx.set(0)
   self.detail_data.v = None
@@ -1323,13 +1315,31 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         match self.boot_route.v {
           Some(br) => {
             self.boot_route.v = None
-            if br.workspace_id != "" && br.workspace_id != chosen_ws {
+            let ws_matches = br.workspace_id == "" || br.workspace_id == chosen_ws
+            if ws_matches {
+              self.stage_tab.set(br.stage_tab)
+              if br.create_open {
+                self.sheet_error.set("")
+                self.extra_metrics.v = []
+                self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
+                self.workspace_open.set(false)
+                self.create_open.set(true)
+              } else if br.workspace_open {
+                self.create_open.set(false)
+                self.workspace_tab.set(br.workspace_tab)
+                self.workspace_open.set(true)
+                if chosen_ws != "" {
+                  self.worker.send(ApiCmd::FetchWorkspaces)
+                  self.worker.send(ApiCmd::FetchWorkspaceDetail(chosen_ws))
+                }
+              }
+              if br.loop_id != "" {
+                self.selected_id.set(br.loop_id)
+                self.show_detail.set(true)
+              }
+            } else {
               self.selected_id.set("")
               self.show_detail.set(false)
-            }
-            if br.workspace_open && chosen_ws != "" {
-              self.worker.send(ApiCmd::FetchWorkspaces)
-              self.worker.send(ApiCmd::FetchWorkspaceDetail(chosen_ws))
             }
           }
           None => ()
@@ -1466,7 +1476,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.loops_data.v = []
       self.loops_rev.set(self.loops_rev.untracked() + 1)
       self.selected_id.set("")
-      self.on_mobile_list.set(false)
+      self.show_detail.set(false)
       self.detail_data.v = None
       self.detail_rev.set(self.detail_rev.untracked() + 1)
       self.last_synced_path.v = "/"

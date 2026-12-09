@@ -278,9 +278,12 @@ test "multi-dimensional metrics switcher and create dialog extra dimensions pass
 
 test "URL path reflects UI state transitions and popstate restores UI state cleanly" {
   let app = mock_app()
-  debug_assert(app.current_route_path() == "/w/ws_local/loops/loop_demo_conversion", "initial loop path")
+  // Cold start: default loop is selected in background, show_detail=false keeps URL at workspace root for mobile list parity.
+  debug_assert(app.current_route_path() == "/w/ws_local", "cold start path stays at workspace root")
 
+  // Switching tab on desktop default loop promotes URL to explicit loop + tab path.
   app.set_stage_tab(1)
+  debug_assert(app.show_detail.untracked(), "set_stage_tab promotes show_detail")
   debug_assert(app.current_route_path() == "/w/ws_local/loops/loop_demo_conversion/builds", "builds tab path")
 
   app.select_loop("loop_demo_security")
@@ -311,7 +314,47 @@ test "URL path reflects UI state transitions and popstate restores UI state clea
   debug_assert(app.show_detail.untracked(), "popstate opens detail")
   debug_assert(!app.create_open.untracked() && !app.workspace_open.untracked(), "popstate closes modals")
 
-  // Simulate popstate to settings/members
+  // Popstate to nonexistent loop in same workspace does not overwrite valid selection
+  app.on_event(ApiEvent::RouteChanged("/w/ws_local/loops/loop_deleted"))
+  debug_assert(app.selected_id.untracked() == "loop_demo_conversion", "stale loop popstate ignored")
+
+  // Popstate to unauthorized workspace does not open modal sheets on current workspace
+  app.auth_required.set(true)
+  app.authenticated.set(true)
+  app.on_event(ApiEvent::RouteChanged("/w/ws_foreign/settings/members"))
+  debug_assert(!app.workspace_open.untracked(), "unauthorized workspace popstate does not open settings")
+
+  // Simulate popstate to allowed settings/members
   app.on_event(ApiEvent::RouteChanged("/w/ws_local/settings/members"))
   debug_assert(app.workspace_open.untracked() && app.workspace_tab.untracked() == 1, "popstate opens members settings")
+
+  // Unauthenticated deep-link must NOT open modal sheets over sign-in gate until AuthLoaded confirms auth
+  let gated = mock_app()
+  gated.boot_route.v = Some(loop_core::parse_route("/w/ws_local/settings/members"))
+  gated.on_event(
+    ApiEvent::AuthLoaded({
+      auth_required: true,
+      authenticated: false,
+      user: "",
+      user_id: "",
+      has_github: true,
+      has_token: true,
+      workspaces: [],
+      active_workspace: "",
+    }),
+  )
+  debug_assert(!gated.workspace_open.untracked() && !gated.create_open.untracked(), "unauthenticated deep-link keeps modals closed")
+  gated.on_event(
+    ApiEvent::AuthLoaded({
+      auth_required: true,
+      authenticated: true,
+      user: "alice",
+      user_id: "gh:1001",
+      has_github: true,
+      has_token: true,
+      workspaces: [{ id: "ws_local", name: "Local", member_count: 1L }],
+      active_workspace: "ws_local",
+    }),
+  )
+  debug_assert(gated.workspace_open.untracked() && gated.workspace_tab.untracked() == 1, "authenticated AuthLoaded applies boot deep-link")
 }

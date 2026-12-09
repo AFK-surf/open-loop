@@ -65,13 +65,14 @@
 
   const readBootState = () => {
     try {
-      // Restore deep-link path saved before GitHub OAuth redirect when returning to root `/`.
-      if (location.pathname === '/' && !location.search && window.sessionStorage) {
-        const saved = safeAppPath(window.sessionStorage.getItem(NEXT_PATH_KEY));
+      // Unconditionally consume any saved OAuth post-login path so failures/invites never leave stale state.
+      let savedNext = '';
+      if (window.sessionStorage) {
+        savedNext = safeAppPath(window.sessionStorage.getItem(NEXT_PATH_KEY));
         window.sessionStorage.removeItem(NEXT_PATH_KEY);
-        if (saved && saved !== '/' && history && history.replaceState) {
-          history.replaceState(null, '', saved);
-        }
+      }
+      if (location.pathname === '/' && !location.search && savedNext && savedNext !== '/' && history && history.replaceState) {
+        history.replaceState(null, '', savedNext);
       }
       const pathCtx = parsePathContext(location.pathname);
       if (pathCtx.wsId) {
