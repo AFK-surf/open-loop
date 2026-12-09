@@ -65,7 +65,9 @@ pub fn merge_method_label(method : String) -> String {
 pub struct LoopItem {
   pub id : String
   pub name : String
+  pub instructions : String
   pub repo : String
+  pub base_branch : String
   pub template : String
   pub stage : LoopStage
   pub paused_from : Option[LoopStage]
@@ -1033,6 +1035,8 @@ pub fn showcase_loops() -> Array[LoopItem] {
         },
       ],
       cycle: 2L,
+      instructions: "",
+      base_branch: "main",
       max_cycles: 10L,
       cadence_ms: 300000L,
       active_pr_url: Some("https://github.com/acme/storefront/pull/104"),
@@ -1071,6 +1075,8 @@ pub fn showcase_loops() -> Array[LoopItem] {
         },
       ],
       cycle: 3L,
+      instructions: "",
+      base_branch: "main",
       max_cycles: 10L,
       cadence_ms: 900000L,
       active_pr_url: None,
@@ -1109,6 +1115,8 @@ pub fn showcase_loops() -> Array[LoopItem] {
         },
       ],
       cycle: 1L,
+      instructions: "",
+      base_branch: "main",
       max_cycles: 8L,
       cadence_ms: 60000L,
       active_pr_url: None,
@@ -1544,6 +1552,8 @@ fn decode_loop_item(item : json::Json) -> Result[LoopItem, String] {
     current_value: current_value,
     metrics: metrics,
     cycle: i64_or(item, "cycle", 1L),
+    instructions: str_or(item, "instructions", ""),
+    base_branch: str_or(item, "base_branch", "main"),
     max_cycles: i64_or(item, "max_cycles", 10L),
     cadence_ms: i64_or(item, "cadence_ms", 0L),
     active_pr_url: opt_str(item, "active_pr_url"),

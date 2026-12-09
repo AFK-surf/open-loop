@@ -1,3 +1,4 @@
+import "json"
 import "lg"
 import "signals"
 import "loop_core"
@@ -733,7 +734,7 @@ test "create loop recommends workspace metrics and passes desktop and mobile App
 
 test "loop settings mutations use PATCH with an encoded loop id and a partial body" {
   let body = "{\"merge_method\":\"merge\"}"
-  let (method, path, payload, _) = api_request_parts(ApiCmd::UpdateLoop("loop/one", body))
+  let (method, path, payload, _) = api_request_parts(ApiCmd::UpdateLoop("loop/one", body, false))
   debug_assert(method == "PATCH", "updates must use PATCH")
   debug_assert(path == "/api/v1/loops/loop%2Fone", "updates must address the existing loop")
   debug_assert(payload == body, "updates must use the supplied partial body")
@@ -771,4 +772,180 @@ test "merge Properties controls update the selected loop on desktop and mobile i
       t.dispose()
     }
   }
+}
+
+test "Edit saves a complete metric list in place and keeps the draft on rejection" {
+  let seed = loop_core::showcase_loops()[0]
+  let item = loop_core::LoopItem::{
+    ..seed, instructions: "Use the same fixture.", base_branch: "trunk", merge_policy: "manual", merge_method: "rebase",
+  }
+  let sent : signals::Ref[Array[ApiCmd]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { sent.v.push(cmd) })
+  let detail = loop_core::LoopDetail::{ ..loop_core::showcase_detail(item.id), loop_item: item }
+  let app = App::new(worker, live_mode=false, initial_loops=[item], initial_detail=Some(detail))
+  let transport = Transport::new()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1280.0, h=820.0, theme=lg::ui_theme)
+  t.frames(20)
+  t.click(.Button, label="Edit")
+  t.frames(24)
+  debug_assert(has_drawn_text(t, "Edit loop"), "edit sheet opened from Properties")
+  let draft = match app.edit.get() {
+    Some(value) => value
+    None => panic("Edit did not open")
+  }
+  debug_assert(draft.field_name.text() == item.name && draft.field_instructions.text() == item.instructions, "name and instructions prefilled")
+  debug_assert(draft.field_branch.text() == "trunk" && draft.field_cadence.text() == "300" && draft.field_max_cycles.text() == "10", "branch, cadence and cycle cap prefilled")
+  debug_assert(draft.merge_policy.get() == "manual" && draft.merge_method.get() == "rebase", "merge settings prefilled")
+  let rows = draft.metrics.get()
+  debug_assert(rows.length() == 3, "every existing metric is editable")
+  for i = 0; i < rows.length(); i = i + 1 {
+    let row = rows[i]
+    let m = item.metrics[i]
+    debug_assert(row.field_name.text() == m.name && row.field_unit.text() == m.unit, "metric identity prefilled")
+    debug_assert(row.field_baseline.text() == "\{m.baseline_value}" && row.field_target.text() == "\{m.target_value}", "metric values prefilled")
+    debug_assert(row.role.get() == m.role && row.direction.get() == m.direction, "metric role and direction prefilled")
+  }
+  let target_field = t.all(.TextField, label="Target / bound")[0].rect
+  t.tap(target_field.0 + target_field.2 * 0.5, target_field.1 + target_field.3 * 0.5)
+  t.press("End")
+  t.backspace()
+  t.backspace()
+  t.type_text("75")
+  debug_assert(rows[0].field_target.text() == "475", "target field accepts keyboard edits")
+  // Scope Remove to the second metric by its painted row position.
+  let remove_buttons = t.all(.Button, label="Remove")
+  debug_assert(remove_buttons.length() == 3, "each metric has a remove action")
+  let rect = remove_buttons[1].rect
+  t.tap(rect.0 + rect.2 * 0.5, rect.1 + rect.3 * 0.5)
+  t.frames(10)
+  t.click(.Button, label="+ Add Metric")
+  t.frames(10)
+  let added = draft.metrics.get()[2]
+  added.field_name.set("timeouts")
+  added.field_unit.set("count")
+  added.field_baseline.set("7")
+  added.field_target.set("3")
+  draft.field_instructions.set("Use the cold-cache fixture.")
+  t.click(.Button, label="Save Changes")
+  app.drain_ready(transport)
+  let (method, path, body, _) = api_request_parts(sent.v[0])
+  debug_assert(method == "PATCH" && path == "/api/v1/loops/loop_demo_conversion", "PATCH addresses the existing loop")
+  match json::parse(body) {
+    Ok(patch) => {
+      debug_assert(patch.get("base_branch") is None, "unchanged branch omitted during an active PR")
+      debug_assert(patch.get_str("instructions") == Some("Use the cold-cache fixture."), "instructions updated")
+      debug_assert(patch.get_i64("cadence_seconds") == Some(300L) && patch.get_i64("max_cycles") == Some(10L), "cadence and max cycles use API units")
+      let metrics = match patch.get_array("metrics") { Some(value) => value None => panic("missing metrics") }
+      debug_assert(metrics.length() == 3, "one removed, one added")
+      debug_assert(metrics[0].get_str("name") == Some(item.metrics[0].name) && metrics[0].get_i64("target_value") == Some(475L), "same-name metric updated in place")
+      debug_assert(metrics[1].get_str("name") == Some(item.metrics[2].name), "remaining metric preserved")
+      debug_assert(metrics[2].get_str("name") == Some("timeouts") && metrics[2].get_str("unit") == Some("count"), "added metric identity")
+      debug_assert(metrics[2].get_str("role") == Some("guardrail") && metrics[2].get_str("direction") == Some("lower"), "guardrail semantics")
+      debug_assert(metrics[2].get_i64("baseline_value") == Some(7L) && metrics[2].get_i64("target_value") == Some(3L), "added metric bounds")
+    }
+    Err(_) => panic("patch invalid JSON")
+  }
+  debug_assert(app.is_busy(), "save stays busy pending response")
+  app.on_event(ApiEvent::EditFailed("Backend rejected the update."))
+  t.frames(12)
+  debug_assert(has_drawn_text(t, "Backend rejected the update."), "server error is visible at the top")
+  debug_assert(app.edit.get() is Some(_) && added.field_name.text() == "timeouts" && draft.field_instructions.text() == "Use the cold-cache fixture.", "failed save preserves input")
+  draft.field_instructions.set("")
+  t.click(.Button, label="Save Changes")
+  app.drain_ready(transport)
+  let (_, _, retry_body, _) = api_request_parts(sent.v[1])
+  debug_assert(retry_body.contains("\"instructions\":\"\""), "empty instructions are submitted to clear them")
+  app.on_event(ApiEvent::EditSaved)
+  app.drain_ready(transport)
+  debug_assert(app.edit.get() is None && app.selected_id.get() == item.id, "save closes the sheet and keeps selection")
+  debug_assert(sent.v[2] is ApiCmd::FetchLoops && sent.v[4] is ApiCmd::FetchDetail(_), "success refreshes list and detail")
+  t.dispose()
+}
+
+test "Edit validates names, integer bounds, at least one goal, cycle and cadence before PATCH" {
+  let (t, app) = tester(1280.0, 820.0)
+  t.click(.Button, label="Edit")
+  t.frames(24)
+  let draft = match app.edit.get() { Some(value) => value None => panic("Edit did not open") }
+  let rows = draft.metrics.get()
+  draft.metrics.set([])
+  app.submit_edit()
+  debug_assert(draft.error.get().contains("at least one Goal") && !app.is_busy(), "empty list blocked")
+  draft.metrics.set(rows)
+  rows[0].field_name.set(" ")
+  app.submit_edit()
+  debug_assert(draft.error.get().contains("needs a name") && !app.is_busy(), "blank name blocked")
+  rows[0].field_name.set(rows[1].field_name.text())
+  app.submit_edit()
+  debug_assert(draft.error.get().contains("unique") && !app.is_busy(), "duplicate blocked")
+  rows[0].field_name.set("conversion")
+  rows[0].field_target.set("1.5")
+  app.submit_edit()
+  debug_assert(draft.error.get().contains("valid integer") && !app.is_busy(), "fractional target blocked")
+  rows[0].field_target.set("475")
+  draft.field_cadence.set("29")
+  app.submit_edit()
+  debug_assert(draft.error.get().contains("Check interval") && !app.is_busy(), "too-short cadence blocked")
+  draft.field_cadence.set("30")
+  draft.field_max_cycles.set("1")
+  app.submit_edit()
+  debug_assert(draft.error.get().contains("current cycle") && !app.is_busy(), "cycle cap below current cycle blocked")
+  t.dispose()
+}
+
+test "Edit sheet passes desktop, inline Properties, and mobile Apple UI audits" {
+  for size in [(1280.0, 820.0), (920.0, 820.0), (390.0, 844.0)] {
+    let (t, app) = tester(size.0, size.1)
+    app.show_detail.set(true)
+    t.frames(16)
+    if size.0 < 1030.0 {
+      let _ = t.scroll_all_to_end()
+      t.frames(16)
+    }
+    t.click(.Button, label="Edit")
+    t.frames(24)
+    debug_assert(has_drawn_text(t, "Edit loop") && has_drawn_text(t, "Metric 1"), "editing is visible at \{size.0}")
+    if size.0 < 820.0 {
+      let actions = t.all(.Button, label="Remove")
+      debug_assert(actions.length() >= 2 && actions[0].rect.0 + actions[0].rect.2 <= size.0 - s16 &&
+        actions[1].rect.0 + actions[1].rect.2 <= size.0 - s16, "mobile Remove buttons fit inside the sheet")
+    }
+    lg::assert_apple_ui(t, label="edit_loop_light", allow_large_overlay=true)
+    app.toggle_dark()
+    t.frames(24)
+    lg::assert_apple_ui(t, label="edit_loop_dark", allow_large_overlay=true)
+    t.click(.Button, label="Cancel")
+    t.frames(24)
+    debug_assert(app.edit.get() is None, "Cancel dismisses the form")
+    t.dispose()
+  }
+}
+
+test "Edit respects terminal loops and only patches a changed, unlocked base branch" {
+  let item = loop_core::showcase_loops()[0]
+  for stage in [loop_core::LoopStage::Converged, loop_core::LoopStage::Exhausted] {
+    let terminal = loop_core::LoopItem::{ ..item, stage: stage }
+    let (t, app) = tester(1280.0, 820.0, seed=[terminal])
+    debug_assert(t.query(.Button, label="Edit") is None, "terminal Properties has no Edit button")
+    app.open_edit(terminal)
+    debug_assert(app.edit.get() is None, "terminal loop cannot open a draft")
+    t.dispose()
+  }
+  let idle = loop_core::LoopItem::{ ..item, stage: loop_core::LoopStage::Observing, active_pr_url: None }
+  let (t, app) = tester(1280.0, 820.0, seed=[idle])
+  app.open_edit(idle)
+  let draft = match app.edit.get() { Some(value) => value None => panic("missing draft") }
+  draft.field_branch.set("release/next")
+  match draft.patch(idle) {
+    Ok(body) => debug_assert(body.contains("\"base_branch\":\"release/next\""), "changed branch sent when idle")
+    Err(e) => panic(e)
+  }
+  let paused_build = loop_core::LoopItem::{ ..idle, stage: loop_core::LoopStage::Paused, paused_from: Some(loop_core::LoopStage::Building) }
+  debug_assert(draft.patch(paused_build) is Err(_), "paused active build locks branch changes")
+  draft.field_branch.set(idle.base_branch)
+  match draft.patch(paused_build) {
+    Ok(body) => debug_assert(!body.contains("\"base_branch\""), "other updates remain available while build is paused")
+    Err(e) => panic(e)
+  }
+  t.dispose()
 }

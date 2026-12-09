@@ -1,0 +1,172 @@
+import "loop_core"
+import "signals"
+import "ui"
+
+pub struct EditLoopDraft {
+  pub original : loop_core::LoopItem
+  pub field_name : ui::Field
+  pub field_instructions : ui::Field
+  pub field_branch : ui::Field
+  pub field_cadence : ui::Field
+  pub field_max_cycles : ui::Field
+  pub merge_policy : signals::Signal[String]
+  pub merge_method : signals::Signal[String]
+  pub metrics : signals::Signal[Array[CreateMetricDraft]]
+  pub error : signals::Signal[String]
+}
+
+fn can_edit_loop(item : loop_core::LoopItem) -> Bool {
+  // The worker rejects all updates once a loop converges or exhausts its budget.
+  item.stage != loop_core::LoopStage::Converged && item.stage != loop_core::LoopStage::Exhausted
+}
+
+fn branch_edit_locked(item : loop_core::LoopItem) -> Bool {
+  item.stage == loop_core::LoopStage::Building ||
+  item.stage == loop_core::LoopStage::AwaitingPrReview ||
+  item.paused_from is Some(loop_core::LoopStage::Building) ||
+  item.paused_from is Some(loop_core::LoopStage::AwaitingPrReview) ||
+  item.active_pr_url is Some(_)
+}
+
+pub fn App::open_edit(self : App, item : loop_core::LoopItem) -> Unit {
+  if !can_edit_loop(item) || self.in_flight.untracked() > 0 || self.selected_id.untracked() != item.id {
+    return
+  }
+  let metrics : Array[CreateMetricDraft] = []
+  for m in item.metrics {
+    metrics.push(metric_draft(m.name, m.unit, m.baseline_value, m.target_value, m.direction, m.role))
+  }
+  self.edit.set(Some({
+    original: item,
+    field_name: ui::Field::new(text=item.name),
+    field_instructions: ui::Field::new(text=item.instructions),
+    field_branch: ui::Field::new(text=item.base_branch),
+    field_cadence: ui::Field::new(text="\{item.cadence_ms / 1000L}"),
+    field_max_cycles: ui::Field::new(text="\{item.max_cycles}"),
+    merge_policy: signals::signal(item.merge_policy),
+    merge_method: signals::signal(item.merge_method),
+    metrics: signals::signal_ref(metrics),
+    error: signals::signal(""),
+  }))
+}
+
+pub fn App::close_edit(self : App) -> Unit {
+  if self.in_flight.untracked() == 0 {
+    self.edit.set(None)
+  }
+}
+
+fn EditLoopDraft::add_metric(self : EditLoopDraft) -> Unit {
+  let rows = self.metrics.untracked()
+  if rows.length() < 256 {
+    let next : Array[CreateMetricDraft] = []
+    for row in rows {
+      next.push(row)
+    }
+    next.push(metric_draft("", "", 0L, 0L, "lower", "guardrail"))
+    self.metrics.set(next)
+  }
+}
+
+fn EditLoopDraft::remove_metric(self : EditLoopDraft, index : Int) -> Unit {
+  let rows = self.metrics.untracked()
+  let next : Array[CreateMetricDraft] = []
+  for i = 0; i < rows.length(); i = i + 1 {
+    if i != index {
+      next.push(rows[i])
+    }
+  }
+  self.metrics.set(next)
+}
+
+fn EditLoopDraft::patch(self : EditLoopDraft, current : loop_core::LoopItem) -> Result[String, String] {
+  let name = self.field_name.text().trim()
+  if name == "" {
+    return Err("Loop name is required.")
+  }
+  let cadence = match parse_i64_strict(self.field_cadence.text()) {
+    Some(v) if v == 0L || (v >= 30L && v <= 31536000L) => v
+    _ => return Err("Check interval must be 0 (manual) or 30..31536000 seconds.")
+  }
+  let max_cycles = match parse_i64_strict(self.field_max_cycles.text()) {
+    Some(v) if v >= 1L && v >= current.cycle && v <= 1000000L => v
+    _ => return Err("Max cycles must be an integer from the current cycle (\{current.cycle}) to 1000000.")
+  }
+  let metrics : Array[CreateMetricSpec] = []
+  let mut has_goal = false
+  for row in self.metrics.untracked() {
+    let metric_name = row.field_name.text().trim()
+    if metric_name == "" {
+      return Err("Every metric needs a name.")
+    }
+    for metric in metrics {
+      if metric.name == metric_name {
+        return Err("Metric names must be unique: \{metric_name}.")
+      }
+    }
+    let baseline = match parse_i64_strict(row.field_baseline.text()) {
+      Some(v) => v
+      None => return Err("Baseline for \{metric_name} must be a valid integer.")
+    }
+    let target = match parse_i64_strict(row.field_target.text()) {
+      Some(v) => v
+      None => return Err("Target for \{metric_name} must be a valid integer.")
+    }
+    let role = row.role.untracked()
+    has_goal = has_goal || role == "goal"
+    metrics.push({
+      name: metric_name,
+      unit: row.field_unit.text().trim(),
+      baseline_value: baseline,
+      target_value: target,
+      direction: row.direction.untracked(),
+      role: role,
+    })
+  }
+  if !has_goal {
+    return Err("Keep at least one Goal metric.")
+  }
+
+  let branch = self.field_branch.text().trim()
+  let branch_json = if branch == self.original.base_branch {
+    ""
+  } else {
+    if branch_edit_locked(current) {
+      return Err("The base branch is locked while a build or pull request is active.")
+    }
+    if branch == "" {
+      return Err("Base branch is required.")
+    }
+    ",\"base_branch\":\{json_quote(branch)}"
+  }
+  let instructions = json_quote(self.field_instructions.text().trim())
+  let policy = json_quote(self.merge_policy.untracked())
+  let method = json_quote(self.merge_method.untracked())
+  Ok("{\"name\":\{json_quote(name)},\"instructions\":\{instructions},\"metrics\":\{metric_specs_json(metrics)},\"cadence_seconds\":\{cadence},\"max_cycles\":\{max_cycles},\"merge_policy\":\{policy},\"merge_method\":\{method}\{branch_json}}")
+}
+
+pub fn App::submit_edit(self : App) -> Unit {
+  if self.in_flight.untracked() > 0 {
+    return
+  }
+  match self.edit.untracked() {
+    Some(draft) => {
+      let current = match self.current_detail_untracked() {
+        Some(detail) if detail.loop_item.id == draft.original.id => detail.loop_item
+        _ => draft.original
+      }
+      if !can_edit_loop(current) {
+        draft.error.set("This loop has finished and can no longer be edited.")
+        return
+      }
+      match draft.patch(current) {
+        Ok(body) => {
+          draft.error.set("")
+          self.send_mutation(ApiCmd::UpdateLoop(draft.original.id, body, true))
+        }
+        Err(msg) => draft.error.set(msg)
+      }
+    }
+    None => ()
+  }
+}

@@ -3,6 +3,7 @@
 
 import "film"
 import "lg"
+import "loop_core"
 import "loop_ui"
 import "view"
 
@@ -96,7 +97,31 @@ fn render_recommendation(path : String, w : Double, h : Double, dark : Bool, scr
   ), "recommendation shot failed")
 }
 
+fn render_edit(path : String, w : Double, h : Double, dark : Bool) -> Unit {
+  let item = loop_core::LoopItem::{
+    ..loop_core::showcase_loops()[0],
+    repo: "acme/demo",
+    name: "Checkout performance",
+    instructions: "Measure against the same checkout fixture.",
+    metrics: [
+      { name: "conversion", unit: "bps", baseline_value: 320L, target_value: 450L, current_value: 418L, direction: "higher", role: "goal" },
+      { name: "payment errors", unit: "bps", baseline_value: 6L, target_value: 10L, current_value: 4L, direction: "lower", role: "guardrail" },
+    ],
+  }
+  let app = loop_ui::mock_app(seed=[item])
+  app.dark.set(dark)
+  app.show_detail.set(true)
+  app.open_edit(item)
+  debug_assert(film::picture(
+    fn(root : view::View) -> Unit { loop_ui::build_app(root, app) },
+    path=path, w=w, h=h, scale=3.0, dark=dark, at=0.7, theme=lg::ui_theme,
+  ), "edit sheet shot failed")
+}
+
 pub fn main() -> Unit {
+  render_edit("shots/edit-desktop-light.png", 1280.0, 820.0, false)
+  render_edit("shots/edit-desktop-dark.png", 1280.0, 820.0, true)
+  render_edit("shots/edit-mobile-light.png", 390.0, 844.0, false)
   render_desktop("shots/desktop-light-3x.png", false, "", 0, "")
   render_desktop("shots/desktop-dark-3x.png", true, "", 0, "")
   render_desktop("shots/desktop-reflect-3x.png", false, "loop_demo_security", 0, "")

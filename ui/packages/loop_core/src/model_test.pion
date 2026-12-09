@@ -316,3 +316,29 @@ test "loop details decode configured merge method and default older loops to squ
     _ => debug_assert(false, "both loop responses must decode")
   }
 }
+
+test "loop detail decodes editable configuration and legacy metric defaults" {
+  let body = "{\"loop\":{\"id\":\"demo\",\"stage\":\"building\",\"instructions\":\"Measure twice.\",\"base_branch\":\"trunk\",\"cycle\":3,\"max_cycles\":17,\"cadence_ms\":45000,\"merge_policy\":\"manual\",\"merge_method\":\"rebase\",\"metrics\":[{\"name\":\"speed\",\"unit\":\"fps\",\"baseline_value\":40,\"target_value\":60,\"direction\":\"higher\",\"role\":\"goal\"},{\"name\":\"errors\",\"unit\":\"count\",\"baseline_value\":2,\"target_value\":0,\"current_value\":1,\"direction\":\"lower\",\"role\":\"guardrail\"}]}}"
+  match decode_loop_detail(body) {
+    Ok(detail) => {
+      let item = detail.loop_item
+      debug_assert(item.instructions == "Measure twice." && item.base_branch == "trunk", "text configuration")
+      debug_assert(item.cycle == 3L && item.max_cycles == 17L && item.cadence_ms == 45000L, "cycle configuration")
+      debug_assert(item.merge_policy == "manual" && item.merge_method == "rebase", "merge configuration")
+      debug_assert(item.metrics.length() == 2 && item.metrics[0].direction == "higher", "all metrics and direction")
+      let guardrail = item.metrics[1]
+      debug_assert(guardrail.name == "errors" && guardrail.unit == "count" && guardrail.role == "guardrail", "guardrail identity")
+      debug_assert(guardrail.baseline_value == 2L && guardrail.target_value == 0L && guardrail.current_value == 1L, "guardrail values")
+    }
+    Err(e) => panic(e)
+  }
+  match decode_loops_response("{\"loops\":[{\"stage\":\"observing\",\"metric_name\":\"latency\",\"baseline_value\":10,\"target_value\":5}]}") {
+    Ok(items) => {
+      let item = items[0]
+      debug_assert(item.instructions == "" && item.base_branch == "main", "legacy text defaults")
+      debug_assert(item.max_cycles == 10L && item.cadence_ms == 0L && item.merge_policy == "auto" && item.merge_method == "squash", "legacy settings")
+      debug_assert(item.metrics.length() == 1 && item.metrics[0].name == "latency" && item.metrics[0].direction == "lower" && item.metrics[0].role == "goal", "legacy metric remains editable")
+    }
+    Err(e) => panic(e)
+  }
+}
