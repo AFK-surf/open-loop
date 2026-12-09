@@ -1663,10 +1663,10 @@ pub fn sanitize_http_url(raw: Option(String)) -> Option(String) {
         False ->
           case uri.parse(trimmed) {
             Ok(parsed) ->
-              case parsed.scheme, parsed.host {
-                Some("https"), Some(host) if host != "" -> Some(trimmed)
-                Some("http"), Some(host) if host != "" -> Some(trimmed)
-                _, _ -> None
+              case parsed.scheme, parsed.userinfo, parsed.host {
+                Some("https"), None, Some(host) if host != "" -> Some(trimmed)
+                Some("http"), None, Some(host) if host != "" -> Some(trimmed)
+                _, _, _ -> None
               }
             Error(_) -> None
           }

@@ -95,6 +95,7 @@ pub opaque type Message {
     rpc_id: String,
     workspace_id: String,
     preferred_station: Option(String),
+    exact_station: Bool,
     task_id: Option(String),
     method: String,
     params: Json,
@@ -761,9 +762,13 @@ fn sanitize_origin(raw: Option(String)) -> Option(String) {
   case model.sanitize_http_url(raw) {
     None -> None
     Some(url) ->
-      case string.contains(url, "?") || string.contains(url, "#") {
-        True -> None
-        False -> Some(strip_trailing_slashes(url))
+      case
+        string.starts_with(string.lowercase(url), "https://")
+        && !string.contains(url, "?")
+        && !string.contains(url, "#")
+      {
+        False -> None
+        True -> Some(strip_trailing_slashes(url))
       }
   }
 }
@@ -924,6 +929,7 @@ fn call_station_rpc(
   hub: ConnectorHub,
   workspace_id: String,
   preferred_station: Option(String),
+  exact_station: Bool,
   task_id: Option(String),
   method: String,
   params: Json,
@@ -936,6 +942,7 @@ fn call_station_rpc(
       rpc_id:,
       workspace_id:,
       preferred_station:,
+      exact_station:,
       task_id:,
       method:,
       params:,
@@ -978,6 +985,7 @@ pub fn monoid_client_with_app_url(
         hub,
         loop.workspace_id,
         loop.monoid.station,
+        False,
         Some(task_id),
         "task.invite",
         invite_params,
@@ -991,6 +999,7 @@ pub fn monoid_client_with_app_url(
         hub,
         loop.workspace_id,
         Some(st_info.name),
+        False,
         Some(task_id),
         "task.put",
         put_params,
@@ -1025,15 +1034,23 @@ pub fn monoid_client_with_app_url(
                         hub,
                         ws_id,
                         Some(station_name),
-                        Some(task_id),
+                        True,
+                        None,
                         "task.invite",
                         invite_params,
                       ))
-                      Ok(extract_invite_chat_url(
-                        invite_raw,
-                        st_info,
-                        default_origin,
-                      ))
+                      case
+                        string.lowercase(st_info.name)
+                        == string.lowercase(string.trim(station_name))
+                      {
+                        True ->
+                          Ok(extract_invite_chat_url(
+                            invite_raw,
+                            st_info,
+                            default_origin,
+                          ))
+                        False -> Ok(None)
+                      }
                     }
                   }
               }
@@ -1051,6 +1068,7 @@ pub fn monoid_client_with_app_url(
         hub,
         ws_id,
         Some(station_name),
+        False,
         Some(task_id),
         "task.put",
         put_params,
@@ -1065,6 +1083,7 @@ pub fn monoid_client_with_app_url(
         hub,
         ws_id,
         Some(station_name),
+        False,
         Some(task_id),
         "task.leave",
         json.object([#("task", json.string(task_id))]),
@@ -1411,17 +1430,31 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
       rpc_id,
       workspace_id,
       preferred_station,
+      exact_station,
       task_id,
       method,
       params,
       reply,
     ) ->
-      case pick_station(state, workspace_id, preferred_station, task_id) {
+      case
+        pick_station(
+          state,
+          workspace_id,
+          preferred_station,
+          exact_station,
+          task_id,
+        )
+      {
         None -> {
-          process.send(
-            reply,
-            Error("no Monoid station connected for workspace " <> workspace_id),
-          )
+          let err = case exact_station, preferred_station {
+            True, Some(name) ->
+              "target Monoid station "
+              <> name
+              <> " is offline in workspace "
+              <> workspace_id
+            _, _ -> "no Monoid station connected for workspace " <> workspace_id
+          }
+          process.send(reply, Error(err))
           actor.continue(state)
         }
         Some(entry) -> {
@@ -1509,6 +1542,7 @@ fn pick_station(
   state: State,
   workspace_id: String,
   preferred_station: Option(String),
+  exact_station: Bool,
   task_id: Option(String),
 ) -> Option(StationEntry) {
   let entries =
@@ -1527,26 +1561,31 @@ fn pick_station(
     }
     None -> None
   }
-  let by_route = case task_id {
-    Some(tid) ->
-      dict.get(state.task_routes, tid)
-      |> result.try(fn(cid) {
-        case dict.get(state.stations, cid) {
-          Ok(e) if e.info.workspace_id == workspace_id -> Ok(e)
-          _ -> Error(Nil)
-        }
-      })
-      |> option.from_result
-    None -> None
+  case exact_station {
+    True -> by_name
+    False -> {
+      let by_route = case task_id {
+        Some(tid) ->
+          dict.get(state.task_routes, tid)
+          |> result.try(fn(cid) {
+            case dict.get(state.stations, cid) {
+              Ok(e) if e.info.workspace_id == workspace_id -> Ok(e)
+              _ -> Error(Nil)
+            }
+          })
+          |> option.from_result
+        None -> None
+      }
+      let fallback =
+        entries
+        |> list.sort(fn(a, b) {
+          int.compare(b.info.last_seen_ms, a.info.last_seen_ms)
+        })
+        |> list.first
+        |> option.from_result
+      option.or(by_name, option.or(by_route, fallback))
+    }
   }
-  let fallback =
-    entries
-    |> list.sort(fn(a, b) {
-      int.compare(b.info.last_seen_ms, a.info.last_seen_ms)
-    })
-    |> list.first
-    |> option.from_result
-  option.or(by_name, option.or(by_route, fallback))
 }
 
 fn seqs_path(data_dir: String) -> String {

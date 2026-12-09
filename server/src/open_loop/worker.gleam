@@ -136,6 +136,7 @@ type State {
     last_prompt_key: Option(String),
     prompt_in_flight: Option(String),
     chat_url_resolving: Bool,
+    chat_url_backoff_until_ms: Int,
     tick_epoch: Int,
     cadence_ms: Int,
   )
@@ -162,6 +163,7 @@ pub fn start_supervised(
       last_prompt_key: None,
       prompt_in_flight: None,
       chat_url_resolving: False,
+      chat_url_backoff_until_ms: 0,
       tick_epoch: 1,
       cadence_ms:,
     ))
@@ -645,13 +647,25 @@ fn ensure_monoid_chat(
 }
 
 fn maybe_backfill_chat_url(state: State, loop: Loop) -> State {
+  let is_active_stage = case loop.stage {
+    Observing
+    | Suggesting
+    | Planning
+    | Building
+    | AwaitingPrReview
+    | Reflecting -> True
+    Converged | Exhausted | Paused -> False
+  }
+  let now = now_ms()
   case
+    is_active_stage,
     loop.monoid_chat_url,
     loop.monoid_chat,
     state.chat_url_resolving,
+    now >= state.chat_url_backoff_until_ms,
     state.deps.monoid.name != "local"
   {
-    None, Some(chat_ref), False, True ->
+    True, None, Some(chat_ref), False, True, True ->
       case needs_remote_chat_upgrade(state, chat_ref) {
         True -> state
         False -> {
@@ -668,7 +682,7 @@ fn maybe_backfill_chat_url(state: State, loop: Loop) -> State {
           State(..state, chat_url_resolving: True)
         }
       }
-    _, _, _, _ -> state
+    _, _, _, _, _, _ -> state
   }
 }
 
@@ -677,6 +691,7 @@ fn on_chat_url_resolved(
   expected_ref: String,
   outcome: Result(Option(String), String),
 ) -> State {
+  let now = now_ms()
   let next_state = State(..state, chat_url_resolving: False)
   case outcome {
     Ok(Some(raw_url)) ->
@@ -685,20 +700,20 @@ fn on_chat_url_resolved(
           if loop.monoid_chat == Some(expected_ref)
           && loop.monoid_chat_url == None
         -> {
-          let now = now_ms()
           let updated =
             Loop(..loop, monoid_chat_url: Some(url), updated_at_ms: now)
           case save_loop(next_state, updated) {
             Ok(saved) -> {
               publish_loop(next_state, "loop.updated", saved, now)
-              next_state
+              State(..next_state, chat_url_backoff_until_ms: 0)
             }
-            Error(_) -> next_state
+            Error(_) ->
+              State(..next_state, chat_url_backoff_until_ms: now + 60_000)
           }
         }
-        _, _ -> next_state
+        _, _ -> State(..next_state, chat_url_backoff_until_ms: now + 60_000)
       }
-    _ -> next_state
+    _ -> State(..next_state, chat_url_backoff_until_ms: now + 60_000)
   }
 }
 

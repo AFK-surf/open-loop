@@ -1957,6 +1957,16 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   let assert Ok(Ok(resolved_url)) = process.receive(resolve_sub, 3000)
   assert resolved_url == chat_url
 
+  // 4c. P1-1 negative test: resolve_chat_url NEVER falls back to another online station when target station is offline
+  let offline_ref =
+    "monoid://connector/" <> ws.id <> "/offline-station/open-loop-loop_test_1"
+  let offline_loop =
+    Loop(..ws_loop, monoid_chat: Some(offline_ref), monoid_chat_url: None)
+  let assert Error(offline_err) = client.resolve_chat_url(offline_loop)
+  assert string.contains(offline_err, "offline-station")
+  // Confirm the other online station (`office-mac`) received zero stray task.invite frames
+  let assert Error(_) = ws_recv_text_erl(sock, 150)
+
   // 5. Station sends task.post -> monotonic seq 6 + idempotent key dedupe
   let assert Ok(_) =
     ws_send_text_erl(
@@ -2824,9 +2834,13 @@ fn write_atomic_erl(path: String, content: String) -> Result(Nil, String)
 fn remove_dir_erl(dir: String) -> Result(Nil, String)
 
 pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
-  // 1. Strict HTTP(S) sanitization rejects non-HTTP schemes, whitespace, and malformed origins
+  // 1. Strict HTTP(S) sanitization rejects non-HTTP schemes, userinfo, whitespace, and non-HTTPS origins
   assert model.sanitize_http_url(Some("javascript:alert(1)")) == None
   assert model.sanitize_http_url(Some("monoid://local/loop_1")) == None
+  assert model.sanitize_http_url(Some(
+      "https://app.still.fail@evil.example/o/ws/st/k",
+    ))
+    == None
   assert model.sanitize_http_url(Some("https://app.still.fail/o/ws/st/k\n"))
     == Some("https://app.still.fail/o/ws/st/k")
   assert model.sanitize_http_url(Some("https://app.still.fail/o/ws/st/bad key"))
@@ -2839,6 +2853,13 @@ pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
     )
     == Some("https://app.still.fail/o/ws_1/st_1/comma%3ATASK%3A1796800001.1")
   assert connector.build_monoid_chat_url(
+      "http://app.still.fail",
+      Some("ws_1"),
+      Some("st_1"),
+      Some("comma:TASK:1"),
+    )
+    == None
+  assert connector.build_monoid_chat_url(
       "https://app.still.fail?bad=1",
       Some("ws_1"),
       Some("st_1"),
@@ -2846,7 +2867,7 @@ pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
     )
     == None
 
-  // 2. Worker asynchronously backfills monoid_chat_url on advance for legacy connector loops
+  // 2. Worker asynchronously backfills monoid_chat_url on advance for active legacy connector loops
   let backfill_done = process.new_subject()
   let expected_url =
     "https://app.still.fail/o/01WS/02ST/comma%3ATASK%3A1796810957.726000"
@@ -2856,8 +2877,8 @@ pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
       ensure_chat: fn(loop, _prompt) {
         Ok(#("monoid://connector/ws_local/st/open-loop-" <> loop.id, None))
       },
-      resolve_chat_url: fn(_loop) {
-        process.send(backfill_done, True)
+      resolve_chat_url: fn(loop) {
+        process.send(backfill_done, loop.id)
         Ok(Some(expected_url))
       },
       send_turn: fn(_ref, _prompt) { Ok(Nil) },
@@ -2892,12 +2913,19 @@ pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
       ),
     )
 
+  let updated_ev = process.new_subject()
+  events.subscribe(ctx.hub, process.self(), fn(d) {
+    case d.event.kind == "loop.updated" && d.event.loop_id == loop_id {
+      True -> process.send(updated_ev, True)
+      False -> Nil
+    }
+  })
   let adv =
     http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
   assert adv.status == 200
-  let assert Ok(True) = process.receive(backfill_done, 2000)
-  // Wait briefly for worker actor to persist ChatUrlResolved
-  process.sleep(60)
+  let assert Ok(got_backfill_id) = process.receive(backfill_done, 2000)
+  assert got_backfill_id == loop_id
+  let assert Ok(True) = process.receive(updated_ev, 2000)
   let get_resp = http_req(ctx, ghttp.Get, "/api/v1/loops/" <> loop_id, "", [])
   assert get_resp.status == 200
   let assert Ok(got_url) =
@@ -2906,6 +2934,40 @@ pub fn monoid_chat_url_sanitization_and_legacy_backfill_test() {
       decode.at(["loop", "monoid_chat_url"], decode.string),
     )
   assert got_url == expected_url
+
+  // 3. P1-2 negative test: Converged (archived) loop NEVER triggers resolve_chat_url on advance
+  let c2_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Archived Loop\",\"repo\":\"acme/web\",\"metric_name\":\"p95_ms\",\"baseline_value\":200,\"target_value\":100}",
+      json_headers(),
+    )
+  assert c2_resp.status == 201
+  let assert Ok(conv_id) =
+    json.parse(
+      simulate.read_body(c2_resp),
+      decode.at(["loop", "id"], decode.string),
+    )
+  let assert Ok(conv0) = store.get_loop(ctx.store, conv_id)
+  let assert Ok(_) =
+    store.put_loop(
+      ctx.store,
+      Loop(
+        ..conv0,
+        stage: model.Converged,
+        monoid_chat: Some(
+          "monoid://connector/ws_local/st/open-loop-" <> conv_id,
+        ),
+        monoid_chat_url: None,
+      ),
+    )
+  let conv_adv =
+    http_req(ctx, ghttp.Post, "/api/v1/loops/" <> conv_id <> "/advance", "", [])
+  assert conv_adv.status == 200
+  assert string.contains(simulate.read_body(conv_adv), "already_converged")
+  let assert Error(_) = process.receive(backfill_done, 150)
 }
 
 @external(erlang, "open_loop_ffi", "web_asset_from_dir")
