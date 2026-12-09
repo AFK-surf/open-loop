@@ -2106,15 +2106,16 @@ fn build_create_analysis(parent : view::View, app : App, mobile : Bool) -> Unit 
       fn() { app.analysis_running() },
       fn(v : view::View, running : Bool) -> Unit {
         if running {
+          let _ = v.says(view::Live::Is(Some(view::said(view::Role::Group, label="Station analysis"))))
           let _ = v.gap(view::Live::Is(s4))
           let _ = Words(v, text=fn() { "Analyzing in Monoid…" }, size=t_sm, ink=fn() { pal(app).text_secondary })
           let _ = v.box(fn(actions : view::View) -> Unit {
             actions.pick(
               fn() { app.recommendation_rev.get() },
               fn(r : view::View, _rev : Int) -> Unit {
+                let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(s8))).gap(view::Live::Is(s8)).lines_up(view::Live::Is(Some(view::Along::Middle)))
                 match app.recommendation.v {
                   Some(item) => {
-                    let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(s8)).lines_up(view::Live::Is(Some(view::Along::Middle)))
                     if loop_core::is_http_url(item.monoid_chat_url) {
                       let _ = DsExternalLink(r, app, "View session ↗", mobile=mobile, on_press=fn() {
                         app.open_external_url(item.monoid_chat_url)
@@ -2126,13 +2127,22 @@ fn build_create_analysis(parent : view::View, app : App, mobile : Bool) -> Unit 
                   }
                   None => ()
                 }
+                let _ = DsButton(r, app=app, label=fn() { "Cancel" }, size=button_size, on_press=fn() {
+                  app.cancel_analysis()
+                })
               },
               at_once=true,
             )
           })
         } else {
           <ui::Row in={v} rigid>
-            <DsButton app={app} label=>{"Analyze & Recommend"} size={button_size} disabled=>{!app.can_recommend()} on_press=>{app.recommend_metrics()} />
+            <DsButton
+              app={app}
+              label=>{if app.ready_recommendation().is_some() { "Re-analyze" } else { "Analyze & Recommend" }}
+              size={button_size}
+              disabled=>{!app.can_recommend()}
+              on_press=>{app.recommend_metrics()}
+            />
           </ui::Row>
         }
       },
@@ -2141,25 +2151,73 @@ fn build_create_analysis(parent : view::View, app : App, mobile : Bool) -> Unit 
   })
   let _ = parent.box(fn(slot : view::View) -> Unit {
     slot.pick(
-      fn() {
-        let _ = app.recommendation_rev.get()
-        match app.recommendation.v {
-          Some(rec) if rec.status == "ready" && rec.repo == app.field_repo.text().trim() && rec.goal == app.field_goal.text().trim() =>
-          rec.rationale
-          _ => ""
-        }
-      },
-      fn(v : view::View, rationale : String) -> Unit {
-        if rationale != "" {
-          let summary = if rationale.length() > 320 { rationale.slice(0, 320) + "…" } else { rationale }
-          let _ = DsFormCard(v, app, fn(card : view::View) -> Unit {
-            SectionLabel(card, app=app, text="Station recommendation")
-            let _ = Words(card, text=fn() { summary }, size=t_sm, ink=fn() { pal(app).text_primary }, wrap=true)
-          })
+      fn() { (app.recommendation_rev.get(), app.field_repo.text().trim(), app.field_goal.text().trim()) },
+      fn(v : view::View, _key : (Int, String, String)) -> Unit {
+        match app.ready_recommendation() {
+          Some(rec) => build_recommendation_card(v, app, rec, mobile, button_size)
+          None => ()
         }
       },
       at_once=true,
     )
+  })
+}
+
+fn rationale_preview(rationale : String) -> String {
+  let mut end = 240
+  while end > 0 && rationale.slice(end - 1, end).trim() != "" {
+    end = end - 1
+  }
+  if end == 0 {
+    end = 240
+    // Keep surrogate pairs intact when a single token exceeds the preview.
+    let next = rationale.code_unit_at(end)
+    if next >= 56320 && next <= 57343 {
+      end = end - 1
+    }
+  }
+  rationale.slice(0, end).trim() + "…"
+}
+
+fn build_recommendation_card(
+  parent : view::View, app : App, rec : loop_core::MetricRecommendation, mobile : Bool, button_size : BtnSize,
+) -> Unit {
+  let count = rec.metrics.length()
+  let metrics = if count == 1 { "1 metric" } else { "\{count} metrics" }
+  let merge = loop_core::merge_method_label(rec.merge_method)
+  let cadence = match rec.cadence_seconds {
+    Some(seconds) => " / " + loop_core::cadence_label(seconds * 1000L)
+    None => ""
+  }
+  let summary = "\{metrics} / \{rec.base_branch} / \{merge}\{cadence}"
+  let rationale = rec.rationale
+  let long = rationale.length() > 320
+  let preview = if long { rationale_preview(rationale) } else { rationale }
+  let size = if mobile { tm_sm } else { t_sm }
+  let _ = DsFormCard(parent, app, fn(card : view::View) -> Unit {
+    let _ = Words(card, text=fn() { "Station recommendation" }, size=size, weight=500, ink=fn() { pal(app).text_primary })
+    let _ = Words(card, text=fn() { summary }, size=size, ink=fn() { pal(app).text_secondary }, wrap=true)
+    if long || loop_core::is_http_url(rec.monoid_chat_url) {
+      let _ = card.box(fn(actions : view::View) -> Unit {
+        let _ = actions.row(view::Live::Is(true)).wraps(view::Live::Is(Some(s8))).gap(view::Live::Is(s8)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        if loop_core::is_http_url(rec.monoid_chat_url) {
+          let _ = DsExternalLink(actions, app, "View session ↗", mobile=mobile, on_press=fn() {
+            app.open_external_url(rec.monoid_chat_url)
+          })
+        }
+        if long {
+          let _ = DsButton(actions, app=app, size=button_size,
+            label=fn() { if app.recommendation_expanded.get() { "Collapse" } else { "Show full" } },
+            on_press=fn() { app.recommendation_expanded.set(!app.recommendation_expanded.untracked()) },
+          )
+        }
+      })
+    }
+    if rationale != "" {
+      let _ = Words(card, text=fn() { if app.recommendation_expanded.get() { rationale } else { preview } },
+        size=size, ink=fn() { pal(app).text_primary }, wrap=true,
+      )
+    }
   })
 }
 
@@ -2173,8 +2231,8 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     open_by=>{app.create_open.get()}
     on_close=>{app.close_create()}
     title="New optimization loop"
-    width={520.0}
-    max_height={720.0}
+    width={640.0}
+    max_height={800.0}
     footer={fn(ft : view::View) -> Unit {
       ft.pick(
         mobile,
@@ -2192,8 +2250,8 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
     }}
     children={fn(body : view::View) -> Unit {
       let _ = body.max_height(view::Live::By(fn() {
-        let height = root.window_h() - 176.0
-        let cap = if mobile() { 540.0 } else { 560.0 }
+        let height = root.window_h() - 148.0
+        let cap = if mobile() { 580.0 } else { 660.0 }
         Some(if height < 160.0 { 160.0 } else if height > cap { cap } else { height })
       }))
       let _ = ui::scroll_box(body, fn(scroll : view::View) -> Unit {

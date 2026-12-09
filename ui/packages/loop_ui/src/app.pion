@@ -29,6 +29,7 @@ pub struct CreateMetricDraft {
 }
 
 pub struct CreateLoopInput {
+  pub instructions : String
   pub name : String
   pub repo : String
   pub base_branch : String
@@ -279,7 +280,8 @@ fn api_request_parts(cmd : ApiCmd) -> (String, String, String, PendingKind) {
         )
       }
       let m_json = "[" + m_parts.join(",") + "]"
-      let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"base_branch\":\{json_quote(inp.base_branch)},\"template\":\{json_quote(inp.template)},\"metrics\":\{m_json},\"cadence_seconds\":\{inp.cadence_seconds},\"merge_policy\":\{json_quote(inp.merge_policy)},\"merge_method\":\{json_quote(inp.merge_method)}}"
+      let instructions = if inp.instructions == "" { "" } else { ",\"instructions\":\{json_quote(inp.instructions)}" }
+      let b = "{\"name\":\{json_quote(inp.name)},\"repo\":\{json_quote(inp.repo)},\"base_branch\":\{json_quote(inp.base_branch)},\"template\":\{json_quote(inp.template)},\"metrics\":\{m_json},\"cadence_seconds\":\{inp.cadence_seconds},\"merge_policy\":\{json_quote(inp.merge_policy)},\"merge_method\":\{json_quote(inp.merge_method)}\{instructions}}"
       ("POST", "/api/v1/loops", b, PendingKind::ExpectMutation("Loop created", true))
     }
     ApiCmd::UpdateLoop(loop_id, body) =>
@@ -568,6 +570,7 @@ pub struct App {
   pub analysis_input : signals::Signal[(String, String)]
   pub analyzing : signals::Signal[Bool]
   pub recommendation : signals::Ref[Option[loop_core::MetricRecommendation]]
+  pub recommendation_expanded : signals::Signal[Bool]
   pub recommendation_rev : signals::Signal[Int]
   pub extra_metrics : signals::Ref[Array[CreateMetricDraft]]
   pub extra_metrics_rev : signals::Signal[Int]
@@ -672,6 +675,7 @@ pub fn App::new(
     analysis_input: signals::signal(("", "")),
     analyzing: signals::signal(false),
     recommendation: signals::ref_new(None),
+    recommendation_expanded: signals::signal(true),
     recommendation_rev: signals::signal(0),
     extra_metrics: signals::ref_new([]),
     extra_metrics_rev: signals::signal(1),
@@ -1074,9 +1078,7 @@ fn App::show_create(self : App) -> Unit {
   self.create_merge_method.set("squash")
   self.extra_metrics.v = []
   self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
-  self.analysis_epoch.v = self.analysis_epoch.v + 1
-  self.analyzing.set(false)
-  self.set_recommendation(None)
+  self.cancel_analysis()
   self.workspace_repos.v = []
   self.workspace_repos_rev.set(self.workspace_repos_rev.untracked() + 1)
   self.workspace_open.set(false)
@@ -1447,10 +1449,26 @@ fn App::workspace_repo_branch(self : App, name : String) -> String {
 }
 
 fn App::create_base_branch(self : App, repo : String) -> String {
-  match self.recommendation.v {
-    Some(rec) if rec.repo == repo && rec.status == "ready" => rec.base_branch
-    _ => self.workspace_repo_branch(repo)
+  match self.ready_recommendation() {
+    Some(rec) => rec.base_branch
+    None => self.workspace_repo_branch(repo)
   }
+}
+
+fn App::ready_recommendation(self : App) -> Option[loop_core::MetricRecommendation] {
+  let _ = self.recommendation_rev.get()
+  let repo = self.field_repo.text().trim()
+  let goal = self.field_goal.text().trim()
+  match self.recommendation.v {
+    Some(rec) if rec.status == "ready" && rec.repo == repo && rec.goal == goal => Some(rec)
+    _ => None
+  }
+}
+
+pub fn App::cancel_analysis(self : App) -> Unit {
+  self.analysis_epoch.v = self.analysis_epoch.v + 1
+  self.analyzing.set(false)
+  self.set_recommendation(None)
 }
 
 pub fn App::analysis_running(self : App) -> Bool {
@@ -1504,6 +1522,9 @@ fn App::set_recommendation(self : App, rec : Option[loop_core::MetricRecommendat
 fn App::on_recommendation(self : App, epoch : Int, initial : Bool, rec : loop_core::MetricRecommendation) -> Unit {
   if !self.is_current_analysis(epoch) {
     return
+  }
+  if rec.status == "ready" {
+    self.recommendation_expanded.set(true)
   }
   self.set_recommendation(Some(rec))
   self.sheet_error.set("")
@@ -1640,6 +1661,7 @@ pub fn App::submit_create(self : App) -> Unit {
     })
   }
   let inp = CreateLoopInput::{
+    instructions: self.field_goal.text().trim(),
     name: name,
     repo: repo,
     base_branch: self.create_base_branch(repo),
