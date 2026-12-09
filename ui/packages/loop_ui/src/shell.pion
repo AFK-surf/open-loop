@@ -2465,23 +2465,44 @@ fn build_edit_dialog(root : view::View, app : App) -> Unit {
       }, at_once=true)
     }}
     children={fn(body : view::View) -> Unit {
-      if app.edit.untracked() is Some(draft) {
-        let _ = body.max_height(view::Live::By(fn() {
-          let room = root.window_h() - 164.0
-          let cap = if mobile() { 600.0 } else { 640.0 }
-          Some(if room < 160.0 { 160.0 } else if room > cap { cap } else { room })
-        }))
-        body.show(fn() { draft.error.get() != "" }, fn(err : view::View) -> Unit {
-          <ui::Box in={err} pad_x={s16} pad_y={s8} rigid>
-            <Words text=>{draft.error.get()} size={t_sm} weight={500} ink=>{pal(app).error} wrap />
-          </ui::Box>
-        })
-        let _ = ui::scroll_box(body, fn(scroll : view::View) -> Unit {
-          scroll.pick(mobile, fn(content : view::View, narrow : Bool) -> Unit {
-            build_edit_form(content, app, draft, narrow)
-          }, at_once=true)
-        })
+      let _ = body.max_height(view::Live::By(fn() {
+        let room = root.window_h() - 164.0
+        let cap = if mobile() { 600.0 } else { 640.0 }
+        Some(if room < 160.0 { 160.0 } else if room > cap { cap } else { room })
+      }))
+      // The sheet stays mounted during its exit motion. Keep its final draft
+      // until another edit opens or Invar removes the sheet.
+      let shown : signals::Ref[Option[EditLoopDraft]] = signals::ref_new(app.edit.untracked())
+      let message = fn() {
+        let _ = app.edit_revision.get()
+        match app.edit.untracked() {
+          Some(draft) => draft.error.get()
+          None => match shown.v { Some(draft) => draft.error.get() None => "" }
+        }
       }
+      body.show(fn() { message() != "" }, fn(err : view::View) -> Unit {
+        <ui::Box in={err} pad_x={s16} pad_y={s8} rigid>
+          <Words text=>{message()} size={t_sm} weight={500} ink=>{pal(app).error} wrap />
+        </ui::Box>
+      })
+      let _ = ui::scroll_box(body, fn(scroll : view::View) -> Unit {
+        scroll.pick(
+          fn() {
+            let revision = app.edit_revision.get()
+            if app.edit.untracked() is Some(draft) {
+              shown.v = Some(draft)
+            }
+            let id = match shown.v { Some(draft) => draft.original.id None => "" }
+            (id, revision, mobile())
+          },
+          fn(content : view::View, key : (String, Int, Bool)) -> Unit {
+            if shown.v is Some(draft) {
+              build_edit_form(content, app, draft, key.2)
+            }
+          },
+          at_once=true,
+        )
+      })
     }}
   />
 }

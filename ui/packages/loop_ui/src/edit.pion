@@ -36,6 +36,7 @@ pub fn App::open_edit(self : App, item : loop_core::LoopItem) -> Unit {
   for m in item.metrics {
     metrics.push(metric_draft(m.name, m.unit, m.baseline_value, m.target_value, m.direction, m.role))
   }
+  self.edit_revision.set(self.edit_revision.untracked() + 1)
   self.edit.set(Some({
     original: item,
     field_name: ui::Field::new(text=item.name),
@@ -79,19 +80,25 @@ fn EditLoopDraft::remove_metric(self : EditLoopDraft, index : Int) -> Unit {
   self.metrics.set(next)
 }
 
-fn EditLoopDraft::patch(self : EditLoopDraft, current : loop_core::LoopItem) -> Result[String, String] {
-  let name = self.field_name.text().trim()
-  if name == "" {
-    return Err("Loop name is required.")
+fn EditLoopDraft::metrics_changed(self : EditLoopDraft) -> Bool {
+  let rows = self.metrics.untracked()
+  if rows.length() != self.original.metrics.length() {
+    return true
   }
-  let cadence = match parse_i64_strict(self.field_cadence.text()) {
-    Some(v) if v == 0L || (v >= 30L && v <= 31536000L) => v
-    _ => return Err("Check interval must be 0 (manual) or 30..31536000 seconds.")
+  for i = 0; i < rows.length(); i = i + 1 {
+    let row = rows[i]
+    let metric = self.original.metrics[i]
+    if row.field_name.text().trim() != metric.name.trim() || row.field_unit.text().trim() != metric.unit.trim() ||
+    parse_i64_strict(row.field_baseline.text()) != Some(metric.baseline_value) ||
+    parse_i64_strict(row.field_target.text()) != Some(metric.target_value) ||
+    row.direction.untracked() != metric.direction || row.role.untracked() != metric.role {
+      return true
+    }
   }
-  let max_cycles = match parse_i64_strict(self.field_max_cycles.text()) {
-    Some(v) if v >= 1L && v >= current.cycle && v <= 1000000L => v
-    _ => return Err("Max cycles must be an integer from the current cycle (\{current.cycle}) to 1000000.")
-  }
+  false
+}
+
+fn EditLoopDraft::validated_metrics(self : EditLoopDraft) -> Result[Array[CreateMetricSpec], String] {
   let metrics : Array[CreateMetricSpec] = []
   let mut has_goal = false
   for row in self.metrics.untracked() {
@@ -127,22 +134,58 @@ fn EditLoopDraft::patch(self : EditLoopDraft, current : loop_core::LoopItem) -> 
     return Err("Keep at least one Goal metric.")
   }
 
+  Ok(metrics)
+}
+
+fn EditLoopDraft::patch(self : EditLoopDraft, current : loop_core::LoopItem) -> Result[Option[String], String] {
+  let original = self.original
+  let fields : Array[String] = []
+  let name = self.field_name.text().trim()
+  if name != original.name.trim() {
+    if name == "" {
+      return Err("Loop name is required.")
+    }
+    fields.push("\"name\":\{json_quote(name)}")
+  }
+  let instructions = self.field_instructions.text().trim()
+  if instructions != original.instructions.trim() {
+    fields.push("\"instructions\":\{json_quote(instructions)}")
+  }
+  match parse_i64_strict(self.field_cadence.text()) {
+    Some(v) if v == original.cadence_ms / 1000L => ()
+    Some(v) if v == 0L || (v >= 30L && v <= 31536000L) => fields.push("\"cadence_seconds\":\{v}")
+    _ => return Err("Check interval must be 0 (manual) or 30..31536000 seconds.")
+  }
+  match parse_i64_strict(self.field_max_cycles.text()) {
+    Some(v) if v == original.max_cycles => ()
+    Some(v) if v >= 1L && v >= current.cycle && v <= 1000000L => fields.push("\"max_cycles\":\{v}")
+    _ => return Err("Max cycles must be an integer from the current cycle (\{current.cycle}) to 1000000.")
+  }
+  if self.metrics_changed() {
+    match self.validated_metrics() {
+      Ok(metrics) => fields.push("\"metrics\":\{metric_specs_json(metrics)}")
+      Err(msg) => return Err(msg)
+    }
+  }
   let branch = self.field_branch.text().trim()
-  let branch_json = if branch == self.original.base_branch {
-    ""
-  } else {
+  if branch != original.base_branch {
     if branch_edit_locked(current) {
       return Err("The base branch is locked while a build or pull request is active.")
     }
     if branch == "" {
       return Err("Base branch is required.")
     }
-    ",\"base_branch\":\{json_quote(branch)}"
+    fields.push("\"base_branch\":\{json_quote(branch)}")
   }
-  let instructions = json_quote(self.field_instructions.text().trim())
-  let policy = json_quote(self.merge_policy.untracked())
-  let method = json_quote(self.merge_method.untracked())
-  Ok("{\"name\":\{json_quote(name)},\"instructions\":\{instructions},\"metrics\":\{metric_specs_json(metrics)},\"cadence_seconds\":\{cadence},\"max_cycles\":\{max_cycles},\"merge_policy\":\{policy},\"merge_method\":\{method}\{branch_json}}")
+  let policy = self.merge_policy.untracked()
+  if policy != original.merge_policy {
+    fields.push("\"merge_policy\":\{json_quote(policy)}")
+  }
+  let method = self.merge_method.untracked()
+  if method != original.merge_method {
+    fields.push("\"merge_method\":\{json_quote(method)}")
+  }
+  Ok(if fields.length() == 0 { None } else { Some("{" + fields.join(",") + "}") })
 }
 
 pub fn App::submit_edit(self : App) -> Unit {
@@ -155,12 +198,13 @@ pub fn App::submit_edit(self : App) -> Unit {
         Some(detail) if detail.loop_item.id == draft.original.id => detail.loop_item
         _ => draft.original
       }
-      if !can_edit_loop(current) {
-        draft.error.set("This loop has finished and can no longer be edited.")
-        return
-      }
       match draft.patch(current) {
-        Ok(body) => {
+        Ok(None) => self.close_edit()
+        Ok(Some(body)) => {
+          if !can_edit_loop(current) {
+            draft.error.set("This loop has finished and can no longer be edited.")
+            return
+          }
           draft.error.set("")
           self.send_mutation(ApiCmd::UpdateLoop(draft.original.id, body, true))
         }

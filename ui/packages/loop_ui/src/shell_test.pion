@@ -267,7 +267,7 @@ test "multi-dimensional metrics switcher and create dialog extra dimensions pass
   t.frames(10)
   debug_assert(has_text(t, "Guardrail"), "expected default guardrail role on extra metric")
   debug_assert(has_text(t, "Minimize"), "expected explicit direction control on extra metric")
-  app.toggle_extra_metric_direction(0)
+  app.extra_metrics.v[0].direction.set("higher")
   t.frames(6)
   debug_assert(has_text(t, "Maximize"), "toggling direction switches guardrail to maximize")
   debug_assert(has_text(t, "Remove"), "expected remove control on extra dimension")
@@ -777,7 +777,7 @@ test "merge Properties controls update the selected loop on desktop and mobile i
 test "Edit saves a complete metric list in place and keeps the draft on rejection" {
   let seed = loop_core::showcase_loops()[0]
   let item = loop_core::LoopItem::{
-    ..seed, instructions: "Use the same fixture.", base_branch: "trunk", merge_policy: "manual", merge_method: "rebase",
+    ..seed, instructions: "Use the same fixture.", base_branch: "trunk", cadence_ms: 10000L, merge_policy: "auto", merge_method: "rebase",
   }
   let sent : signals::Ref[Array[ApiCmd]] = signals::ref_new([])
   let worker = ui::Worker::inline(fn(cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { sent.v.push(cmd) })
@@ -789,13 +789,19 @@ test "Edit saves a complete metric list in place and keeps the draft on rejectio
   t.click(.Button, label="Edit")
   t.frames(24)
   debug_assert(has_drawn_text(t, "Edit loop"), "edit sheet opened from Properties")
+  t.click(.Button, label="Save Changes")
+  app.drain_ready(transport)
+  debug_assert(app.edit.get() is None && sent.v.length() == 0, "unchanged save closes without sending a request")
+  t.frames(24)
+  t.click(.Button, label="Edit")
+  t.frames(24)
   let draft = match app.edit.get() {
     Some(value) => value
     None => panic("Edit did not open")
   }
   debug_assert(draft.field_name.text() == item.name && draft.field_instructions.text() == item.instructions, "name and instructions prefilled")
-  debug_assert(draft.field_branch.text() == "trunk" && draft.field_cadence.text() == "300" && draft.field_max_cycles.text() == "10", "branch, cadence and cycle cap prefilled")
-  debug_assert(draft.merge_policy.get() == "manual" && draft.merge_method.get() == "rebase", "merge settings prefilled")
+  debug_assert(draft.field_branch.text() == "trunk" && draft.field_cadence.text() == "10" && draft.field_max_cycles.text() == "10", "branch, cadence and cycle cap prefilled")
+  debug_assert(draft.merge_policy.get() == "auto" && draft.merge_method.get() == "rebase", "merge settings prefilled")
   let rows = draft.metrics.get()
   debug_assert(rows.length() == 3, "every existing metric is editable")
   for i = 0; i < rows.length(); i = i + 1 {
@@ -826,15 +832,18 @@ test "Edit saves a complete metric list in place and keeps the draft on rejectio
   added.field_baseline.set("7")
   added.field_target.set("3")
   draft.field_instructions.set("Use the cold-cache fixture.")
+  let manual = loop_core::LoopItem::{ ..item, merge_policy: "manual" }
+  app.on_event(ApiEvent::DetailLoaded(loop_core::LoopDetail::{ ..detail, loop_item: manual }))
   t.click(.Button, label="Save Changes")
   app.drain_ready(transport)
   let (method, path, body, _) = api_request_parts(sent.v[0])
   debug_assert(method == "PATCH" && path == "/api/v1/loops/loop_demo_conversion", "PATCH addresses the existing loop")
   match json::parse(body) {
     Ok(patch) => {
-      debug_assert(patch.get("base_branch") is None, "unchanged branch omitted during an active PR")
+      for field in ["merge_policy", "merge_method", "name", "cadence_seconds", "max_cycles", "base_branch"] {
+        debug_assert(patch.get(field) is None, "unchanged field omitted: \{field}")
+      }
       debug_assert(patch.get_str("instructions") == Some("Use the cold-cache fixture."), "instructions updated")
-      debug_assert(patch.get_i64("cadence_seconds") == Some(300L) && patch.get_i64("max_cycles") == Some(10L), "cadence and max cycles use API units")
       let metrics = match patch.get_array("metrics") { Some(value) => value None => panic("missing metrics") }
       debug_assert(metrics.length() == 3, "one removed, one added")
       debug_assert(metrics[0].get_str("name") == Some(item.metrics[0].name) && metrics[0].get_i64("target_value") == Some(475L), "same-name metric updated in place")
@@ -937,14 +946,17 @@ test "Edit respects terminal loops and only patches a changed, unlocked base bra
   let draft = match app.edit.get() { Some(value) => value None => panic("missing draft") }
   draft.field_branch.set("release/next")
   match draft.patch(idle) {
-    Ok(body) => debug_assert(body.contains("\"base_branch\":\"release/next\""), "changed branch sent when idle")
+    Ok(Some(body)) => debug_assert(body.contains("\"base_branch\":\"release/next\""), "changed branch sent when idle")
+    Ok(None) => panic("changed branch did not produce a patch")
     Err(e) => panic(e)
   }
   let paused_build = loop_core::LoopItem::{ ..idle, stage: loop_core::LoopStage::Paused, paused_from: Some(loop_core::LoopStage::Building) }
   debug_assert(draft.patch(paused_build) is Err(_), "paused active build locks branch changes")
   draft.field_branch.set(idle.base_branch)
+  draft.field_instructions.set("Keep the benchmark fixed.")
   match draft.patch(paused_build) {
-    Ok(body) => debug_assert(!body.contains("\"base_branch\""), "other updates remain available while build is paused")
+    Ok(Some(body)) => debug_assert(!body.contains("\"base_branch\""), "other updates remain available while build is paused")
+    Ok(None) => panic("changed instructions did not produce a patch")
     Err(e) => panic(e)
   }
   t.dispose()

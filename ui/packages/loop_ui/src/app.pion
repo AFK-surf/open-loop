@@ -506,7 +506,12 @@ pub fn Transport::poll(self : Transport) -> Bool {
                               (req.emit)(ApiEvent::WorkspaceError(msg))
                             }
                             PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
-                            PendingKind::ExpectEdit => (req.emit)(ApiEvent::EditFailed(msg))
+                            PendingKind::ExpectEdit =>
+                            if status == 401 {
+                              (req.emit)(ApiEvent::AuthExpired)
+                            } else {
+                              (req.emit)(ApiEvent::EditFailed(msg))
+                            }
                             PendingKind::ExpectAdvance | PendingKind::ExpectMutation(_, _) =>
                             if status == 401 {
                               (req.emit)(ApiEvent::AuthExpired)
@@ -563,6 +568,7 @@ pub struct App {
   pub stage_tab : signals::Signal[Int]
   pub selected_metric_idx : signals::Signal[Int]
   pub edit : signals::Signal[Option[EditLoopDraft]]
+  pub edit_revision : signals::Signal[Int]
   pub create_open : signals::Signal[Bool]
   pub workspace_repos : signals::Ref[Array[loop_core::GitHubRepoItem]]
   pub workspace_repos_rev : signals::Signal[Int]
@@ -669,6 +675,7 @@ pub fn App::new(
     stage_tab: signals::signal(0),
     selected_metric_idx: signals::signal(0),
     edit: signals::signal_ref(None),
+    edit_revision: signals::signal(0),
     create_open: signals::signal(false),
     workspace_repos: signals::ref_new([]),
     workspace_repos_rev: signals::signal(0),
@@ -1145,20 +1152,6 @@ pub fn App::remove_extra_metric(self : App, idx : Int) -> Unit {
   }
   self.extra_metrics.v = next
   self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
-}
-
-pub fn App::toggle_extra_metric_role(self : App, idx : Int) -> Unit {
-  if idx >= 0 && idx < self.extra_metrics.v.length() {
-    let cur = self.extra_metrics.v[idx].role.untracked()
-    self.extra_metrics.v[idx].role.set(if cur == "goal" { "guardrail" } else { "goal" })
-  }
-}
-
-pub fn App::toggle_extra_metric_direction(self : App, idx : Int) -> Unit {
-  if idx >= 0 && idx < self.extra_metrics.v.length() {
-    let cur = self.extra_metrics.v[idx].direction.untracked()
-    self.extra_metrics.v[idx].direction.set(if cur == "lower" { "higher" } else { "lower" })
-  }
 }
 
 pub fn App::open_workspace(self : App, tab : Int) -> Unit {
