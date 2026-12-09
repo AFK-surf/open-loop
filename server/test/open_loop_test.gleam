@@ -2607,6 +2607,16 @@ pub fn multi_dimensional_metrics_goals_and_guardrails_test() {
     )
   assert bad_mixed.status == 400
 
+  let bad_guardrail_no_dir =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops",
+      "{\"name\":\"Guardrail Missing Dir\",\"repo\":\"acme/api\",\"metrics\":[{\"name\":\"p95\",\"baseline_value\":300,\"target_value\":150},{\"name\":\"coverage_pct\",\"baseline_value\":90,\"target_value\":80,\"role\":\"guardrail\"}]}",
+      json_headers(),
+    )
+  assert bad_guardrail_no_dir.status == 400
+
   // Create a 3-dimensional loop: 2 goals (lower p95, higher rps) + 1 guardrail (error rate <= 10 bps)
   let create_body =
     "{\"name\":\"API Multi-Metric\",\"repo\":\"acme/api\",\"max_cycles\":4,\"metrics\":["
@@ -2691,6 +2701,24 @@ pub fn multi_dimensional_metrics_goals_and_guardrails_test() {
         json_headers(),
       )
     assert mg.status == 200
+    // Partial reflection omitting guardrail/secondary dimensions must be rejected (409) so guardrails cannot be bypassed with stale pre-merge values
+    case cycle_tag == "1" {
+      True -> {
+        let partial_ref =
+          http_req(
+            ctx,
+            ghttp.Post,
+            "/api/v1/loops/" <> loop_id <> "/reflections",
+            "{\"learning\":\"Partial\",\"next_action\":\"next\",\"metric_after\":190}",
+            json_headers(),
+          )
+        assert partial_ref.status == 409
+        let partial_body = simulate.read_body(partial_ref)
+        assert string.contains(partial_body, "throughput_rps")
+        assert string.contains(partial_body, "error_rate_bps")
+      }
+      False -> Nil
+    }
     let ref =
       http_req(
         ctx,

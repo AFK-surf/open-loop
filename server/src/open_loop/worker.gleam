@@ -732,11 +732,7 @@ fn do_ingest_signal(
   use loop <- result.try(load_loop(state))
   let now = now_ms()
   let merged_metrics = case metric_value {
-    Some(v) ->
-      case dict.has_key(metrics, loop.metric_name) {
-        True -> metrics
-        False -> dict.insert(metrics, loop.metric_name, v)
-      }
+    Some(v) -> dict.insert(metrics, loop.metric_name, v)
     None -> metrics
   }
   let effective_metric = case metric_value {
@@ -2651,10 +2647,12 @@ fn step_reflect_prompt(
     Error(e) -> #(state, Error(e))
     Ok(#(loop1, chat_ref, _)) -> {
       let sha = option.unwrap(loop1.pending_merge_sha, "merged")
-      let has_post =
-        dict.size(loop1.post_merge_metrics) > 0
-        || option.is_some(loop1.post_merge_metric)
-      let #(prompt_key, action) = case has_post {
+      let all_post_present =
+        loop1.metrics != []
+        && list.all(loop1.metrics, fn(m) {
+          dict.has_key(loop1.post_merge_metrics, m.name)
+        })
+      let #(prompt_key, action) = case all_post_present {
         True -> #(
           "reflecting:"
             <> int.to_string(loop1.cycle)
@@ -2713,11 +2711,19 @@ fn do_create_reflection(
   }
   let merged_after = dict.merge(loop.post_merge_metrics, with_primary_after)
   let defined_after = model.filter_defined_metrics(loop.metrics, merged_after)
-  use _ <- result.try(case dict.size(defined_after) > 0 {
-    True -> Ok(Nil)
-    False ->
+  let missing_metrics =
+    list.filter_map(loop.metrics, fn(m) {
+      case dict.has_key(defined_after, m.name) {
+        True -> Error(Nil)
+        False -> Ok(m.name)
+      }
+    })
+  use _ <- result.try(case missing_metrics {
+    [] -> Ok(Nil)
+    missing ->
       Error(WorkerConflict(
-        "fresh post-merge metric is required (pass metric_after / metrics_after or ingest a post-merge signal first)",
+        "fresh post-merge readings required for all metrics; missing: "
+        <> string.join(missing, ", "),
       ))
   })
   let now = now_ms()
@@ -2727,19 +2733,19 @@ fn do_create_reflection(
   )
   let cycle_run =
     runs |> list.filter(fn(r) { r.cycle == loop.cycle }) |> list.last
+  let baseline_map =
+    list.fold(loop.metrics, dict.new(), fn(acc, m) {
+      dict.insert(acc, m.name, m.baseline_value)
+    })
   let #(build_run_id, before_primary, before_map) = case cycle_run {
     Ok(r) -> {
       let bmap = case dict.size(r.metrics_before) > 0 {
         True -> r.metrics_before
-        False -> model.metrics_snapshot(loop.metrics)
+        False -> dict.insert(baseline_map, loop.metric_name, r.metric_before)
       }
       #(r.id, r.metric_before, bmap)
     }
-    Error(_) -> #(
-      "run_unknown",
-      loop.baseline_value,
-      model.metrics_snapshot(loop.metrics),
-    )
+    Error(_) -> #("run_unknown", loop.baseline_value, baseline_map)
   }
   let updated_metrics = model.apply_metric_updates(loop.metrics, defined_after)
   let after_map = model.metrics_snapshot(updated_metrics)

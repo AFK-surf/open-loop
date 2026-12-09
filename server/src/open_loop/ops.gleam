@@ -2327,6 +2327,8 @@ fn parse_create_metrics(
   let has_metrics = dict.has_key(args, "metrics")
   let has_shorthand =
     dict.has_key(args, "metric_name")
+    || dict.has_key(args, "metric_unit")
+    || dict.has_key(args, "metric_direction")
     || dict.has_key(args, "baseline_value")
     || dict.has_key(args, "target_value")
   case has_metrics, has_shorthand {
@@ -2366,17 +2368,23 @@ fn parse_create_metrics(
         list.try_map(raw_items, fn(item) {
           let #(name, unit, baseline_value, target_value, dir_raw, role_raw) =
             item
-          use direction <- result.try(case string.trim(dir_raw) {
-            "" ->
-              Ok(model.infer_direction(baseline_value, target_value, template))
-            raw ->
-              model.metric_direction_from_string(raw)
-              |> result.map_error(InvalidArgument)
-          })
           use role <- result.try(
             model.metric_role_from_string(role_raw)
             |> result.map_error(InvalidArgument),
           )
+          use direction <- result.try(case string.trim(dir_raw), role {
+            "", model.Guardrail ->
+              Error(InvalidArgument(
+                "guardrail metric '"
+                <> string.trim(name)
+                <> "' requires explicit direction ('lower' or 'higher')",
+              ))
+            "", model.Goal ->
+              Ok(model.infer_direction(baseline_value, target_value, template))
+            raw, _ ->
+              model.metric_direction_from_string(raw)
+              |> result.map_error(InvalidArgument)
+          })
           Ok(model.LoopMetric(
             name:,
             unit:,

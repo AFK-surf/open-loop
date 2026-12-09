@@ -4,7 +4,6 @@
 // - Mobile (< 820px): Mobile-native iOS HIG shell (lg::PageShell floating Liquid Glass top bar,
 //   lg::BackButton, lg::BarPillGroup, InsetGrouped 60pt touch rows with stage rings & ChevronRight).
 
-import "headless"
 import "lg"
 import "loop_core"
 import "signals"
@@ -656,112 +655,6 @@ fn build_desktop_two_col(parent : view::View, app : App, detail : loop_core::Loo
   />
 }
 
-fn build_metric_dimension_selector(
-  parent : view::View,
-  app : App,
-  metrics : Array[loop_core::LoopMetric],
-  active_idx : Int,
-  mobile : Bool,
-) -> Unit {
-  if metrics.length() <= 1 {
-    return
-  }
-  let sub_sz = if mobile { tm_sm } else { t_sm }
-  let row_h = if mobile { 36.0 } else { 28.0 }
-  let _ = parent.box(fn(box : view::View) -> Unit {
-    let _ = box
-    .radius(view::Live::Is(r_sm))
-    .clips(view::Live::Is(true))
-    .ground(view::Live::By(fn() { pal(app).bg_secondary }))
-    .edge(view::Live::By(fn() { (border_w, pal(app).border_primary) }))
-    let mut i = 0
-    while i < metrics.length() {
-      let idx = i
-      let m = metrics[idx]
-      let is_sel = idx == active_idx
-      let ok = loop_core::metric_satisfied(m)
-      let is_guard = m.role == "guardrail"
-      let role_txt = if is_guard { "Guardrail" } else { "Goal" }
-      let cur_txt = loop_core::format_metric(m.current_value, m.unit)
-      let tgt_op = if m.direction == "lower" { "≤" } else { "≥" }
-      let tgt_txt = "\{tgt_op}\{m.target_value}"
-      if idx > 0 {
-        HLine(box, app)
-      }
-      let _ = headless::button(
-        box,
-        fn() { "\{m.name} \{cur_txt}" },
-        fn(_v : view::View) -> Unit { app.selected_metric_idx.set(idx) },
-        fn(v : view::View, _b : headless::Button) -> Unit {
-          let _ = v
-          .row(view::Live::Is(true))
-          .height(view::Live::Is(Some(row_h)))
-          .padding(view::Live::Is((s10, s0, s10, s0)))
-          .gap(view::Live::Is(s8))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .ground(view::Live::By(fn() {
-            let p = pal(app)
-            if is_sel {
-              p.bg_primary
-            } else if v.pressed() || v.pointed() {
-              p.bg_hover
-            } else {
-              0L
-            }
-          }))
-          let _ = Words(
-            v,
-            text=fn() { role_txt },
-            size=sub_sz,
-            weight=500,
-            ink=fn() {
-              let p = pal(app)
-              if is_guard {
-                if ok { p.success } else { p.error }
-              } else if is_sel {
-                p.text_primary
-              } else {
-                p.text_quaternary
-              }
-            },
-          )
-          let _ = Words(
-            v,
-            text=fn() { m.name },
-            size=sub_sz,
-            weight=if is_sel { 500 } else { 400 },
-            ink=fn() {
-              let p = pal(app)
-              if is_sel { p.text_primary } else { p.text_secondary }
-            },
-            shrinks=true,
-          )
-          <ui::Spacer in={v} />
-          let _ = Words(
-            v,
-            text=fn() { cur_txt },
-            size=sub_sz,
-            weight=500,
-            ink=fn() {
-              let p = pal(app)
-              if is_guard && !ok { p.error } else if ok { p.success } else { p.text_primary }
-            },
-            tabular=true,
-          )
-          let _ = Words(
-            v,
-            text=fn() { tgt_txt },
-            size=sub_sz,
-            ink=fn() { pal(app).text_quaternary },
-            tabular=true,
-          )
-        },
-      )
-      i = i + 1
-    }
-  })
-}
-
 fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::LoopDetail) -> Unit {
   let item = detail.loop_item
 
@@ -819,7 +712,7 @@ fn build_desktop_canvas(parent : view::View, app : App, detail : loop_core::Loop
                     </ui::Row>
                   }}
                 />
-                build_metric_dimension_selector(mc, app, item.metrics, safe_idx, false)
+                DsMetricList(mc, app, item.metrics, safe_idx, mobile=false)
               }}
             />
           },
@@ -1235,7 +1128,7 @@ fn build_mobile_detail_body(parent : view::View, app : App, detail : loop_core::
                   <Words text=>{loop_core::metric_threshold_label(active)} size={tm_sm} ink=>{pal(app).success} tabular />
                   <Words text=>{"Current \{active.current_value}"} size={tm_sm} weight={500} ink=>{pal(app).text_secondary} tabular />
                 </ui::Row>
-                build_metric_dimension_selector(mc, app, item.metrics, safe_idx, true)
+                DsMetricList(mc, app, item.metrics, safe_idx, mobile=true)
               }}
             />
           },
@@ -1909,6 +1802,13 @@ fn build_create_dialog(root : view::View, app : App) -> Unit {
                         <ui::Row in={card} gap={s8} align={.Middle} rigid>
                           <Words text=>{"Dimension \{row_idx + 2}"} size={t_sm} weight={500} ink=>{pal(app).text_secondary} />
                           <ui::Spacer />
+                          <DsButton
+                            app={app}
+                            label=>{if draft.direction.get() == "lower" { "≤ Upper" } else { "≥ Lower" }}
+                            size={.Xs}
+                            tone={.Secondary}
+                            on_press=>{app.toggle_extra_metric_direction(row_idx)}
+                          />
                           <DsButton
                             app={app}
                             label=>{if draft.role.get() == "goal" { "Role: Goal" } else { "Role: Guardrail" }}

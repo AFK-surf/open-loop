@@ -14,6 +14,7 @@ pub struct CreateMetricSpec {
   pub unit : String
   pub baseline_value : Int64
   pub target_value : Int64
+  pub direction : String
   pub role : String
 }
 
@@ -22,6 +23,7 @@ pub struct CreateMetricDraft {
   pub field_unit : ui::Field
   pub field_baseline : ui::Field
   pub field_target : ui::Field
+  pub direction : signals::Signal[String]
   pub role : signals::Signal[String]
 }
 
@@ -236,10 +238,8 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     ApiCmd::CreateLoop(inp) => {
       let m_parts : Array[String] = []
       for m in inp.metrics {
-        let dir = if m.baseline_value > m.target_value { "lower" } else { "higher" }
-        let m_dir = if m.role == "guardrail" && m.baseline_value <= m.target_value { "lower" } else { dir }
         m_parts.push(
-          "{\"name\":\{json_quote(m.name)},\"unit\":\{json_quote(m.unit)},\"baseline_value\":\{m.baseline_value},\"target_value\":\{m.target_value},\"direction\":\{json_quote(m_dir)},\"role\":\{json_quote(m.role)}}",
+          "{\"name\":\{json_quote(m.name)},\"unit\":\{json_quote(m.unit)},\"baseline_value\":\{m.baseline_value},\"target_value\":\{m.target_value},\"direction\":\{json_quote(m.direction)},\"role\":\{json_quote(m.role)}}",
         )
       }
       let m_json = "[" + m_parts.join(",") + "]"
@@ -742,6 +742,8 @@ pub fn App::open_create(self : App) -> Unit {
 pub fn App::close_create(self : App) -> Unit {
   self.sheet_error.set("")
   self.create_open.set(false)
+  self.extra_metrics.v = []
+  self.extra_metrics_rev.set(self.extra_metrics_rev.untracked() + 1)
 }
 
 pub fn App::add_extra_metric(self : App) -> Unit {
@@ -753,6 +755,7 @@ pub fn App::add_extra_metric(self : App) -> Unit {
     field_unit: ui::Field::new(text=""),
     field_baseline: ui::Field::new(text="0"),
     field_target: ui::Field::new(text="0"),
+    direction: signals::signal("lower"),
     role: signals::signal("guardrail"),
   }
   self.extra_metrics.v.push(draft)
@@ -776,6 +779,13 @@ pub fn App::toggle_extra_metric_role(self : App, idx : Int) -> Unit {
   if idx >= 0 && idx < self.extra_metrics.v.length() {
     let cur = self.extra_metrics.v[idx].role.untracked()
     self.extra_metrics.v[idx].role.set(if cur == "goal" { "guardrail" } else { "goal" })
+  }
+}
+
+pub fn App::toggle_extra_metric_direction(self : App, idx : Int) -> Unit {
+  if idx >= 0 && idx < self.extra_metrics.v.length() {
+    let cur = self.extra_metrics.v[idx].direction.untracked()
+    self.extra_metrics.v[idx].direction.set(if cur == "lower" { "higher" } else { "lower" })
   }
 }
 
@@ -993,12 +1003,14 @@ pub fn App::submit_create(self : App) -> Unit {
     return
   }
   let unit = self.field_unit.text().trim()
+  let primary_dir = if baseline > target { "lower" } else { "higher" }
   let metrics : Array[CreateMetricSpec] = [
     CreateMetricSpec::{
       name: metric,
       unit: unit,
       baseline_value: baseline,
       target_value: target,
+      direction: primary_dir,
       role: "goal",
     },
   ]
@@ -1027,6 +1039,7 @@ pub fn App::submit_create(self : App) -> Unit {
       unit: extra.field_unit.text().trim(),
       baseline_value: ebase,
       target_value: etarget,
+      direction: extra.direction.untracked(),
       role: extra.role.untracked(),
     })
   }
