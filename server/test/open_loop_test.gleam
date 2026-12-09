@@ -1838,6 +1838,9 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   let assert Ok(connected_raw) = ws_recv_text_erl(sock, 3000)
   assert string.contains(connected_raw, "\"type\":\"connected\"")
   assert string.contains(connected_raw, "\"tenant_name\":\"Open Loop\"")
+  assert string.contains(connected_raw, "\"mcp\":{")
+  assert string.contains(connected_raw, "\"url\":\"/mcp\"")
+  assert string.contains(connected_raw, "\"workspace_id\":\"" <> ws.id <> "\"")
 
   // 3. Station sends metadata + task.hello (fetched=4); server replies {}
   let assert Ok(_) =
@@ -2346,6 +2349,184 @@ pub fn workspace_equal_members_isolation_and_tokens_test() {
       [#("cookie", bob_cookie)],
     )
   assert del_empty.status == 200
+
+  let _ = remove_dir_erl(data_dir)
+}
+
+pub fn mcp_scoped_filtering_connector_mcp_and_workspace_arg_test() {
+  let #(base_ctx, data_dir) = start_test_ctx(Some("global-mcp-secret"))
+  let auth_cfg =
+    auth.AuthConfig(
+      ..base_ctx.auth,
+      public_url: Some("https://loop.example.com"),
+    )
+  let ctx = ops.Context(..base_ctx, auth: auth_cfg)
+
+  let assert Ok(ws_a) = workspace.create(ctx.workspaces, "Alpha", "gh:1", "a")
+  let assert Ok(ws_b) = workspace.create(ctx.workspaces, "Beta", "gh:2", "b")
+
+  // Mint MCP token via API and verify mcp_url + auth_header fields
+  let mint_mcp_resp =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/workspaces/" <> ws_a.id <> "/tokens",
+      "{\"kind\":\"mcp\",\"label\":\"CLI\"}",
+      [
+        #("authorization", "Bearer global-mcp-secret"),
+        #("content-type", "application/json"),
+      ],
+    )
+  assert mint_mcp_resp.status == 201
+  let mint_mcp_body = simulate.read_body(mint_mcp_resp)
+  let assert Ok(mcp_tok) =
+    json.parse(mint_mcp_body, decode.at(["token"], decode.string))
+  let assert Ok(mcp_url) =
+    json.parse(mint_mcp_body, decode.at(["mcp_url"], decode.string))
+  let assert Ok(auth_hdr) =
+    json.parse(mint_mcp_body, decode.at(["auth_header"], decode.string))
+  assert mcp_url == "https://loop.example.com/mcp"
+  assert auth_hdr == "Authorization: Bearer " <> mcp_tok
+
+  // Mint connector token for ws_a
+  let assert Ok(#(conn_tok_meta, conn_tok)) =
+    workspace.create_token(
+      ctx.workspaces,
+      ws_a.id,
+      workspace.ConnectorToken,
+      "Station",
+      "gh:1",
+    )
+
+  // GlobalToken tools/list returns all 33 tools; ScopedMcp (ol_mcp_* and ol_conn_*) returns 24 filtered tools
+  let list_body =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+  let g_list_resp =
+    http_req(ctx, ghttp.Post, "/mcp", list_body, [
+      #("authorization", "Bearer global-mcp-secret"),
+      #("content-type", "application/json"),
+    ])
+  assert g_list_resp.status == 200
+  let assert Ok(g_tools) =
+    json.parse(
+      simulate.read_body(g_list_resp),
+      decode.at(
+        ["result", "tools"],
+        decode.list(decode.at(["name"], decode.string)),
+      ),
+    )
+  assert list.length(g_tools) == 33
+  assert list.contains(g_tools, "workspace_create")
+
+  let m_list_resp =
+    http_req(ctx, ghttp.Post, "/mcp", list_body, [
+      #("authorization", "Bearer " <> mcp_tok),
+      #("content-type", "application/json"),
+    ])
+  assert m_list_resp.status == 200
+  let assert Ok(m_tools) =
+    json.parse(
+      simulate.read_body(m_list_resp),
+      decode.at(
+        ["result", "tools"],
+        decode.list(decode.at(["name"], decode.string)),
+      ),
+    )
+  assert list.length(m_tools) == 24
+  assert !list.contains(m_tools, "workspace_create")
+  assert !list.contains(m_tools, "workspace_token_create")
+  assert list.contains(m_tools, "workspace_list")
+  assert list.contains(m_tools, "workspace_get")
+  assert list.contains(m_tools, "loop_list")
+
+  // Connector token (ol_conn_*) works on POST /mcp as ScopedMcp(ws_a), blocked on REST /api/v1/loops (401)
+  let c_list_resp =
+    http_req(ctx, ghttp.Post, "/mcp", list_body, [
+      #("authorization", "Bearer " <> conn_tok),
+      #("content-type", "application/json"),
+    ])
+  assert c_list_resp.status == 200
+  let assert Ok(c_tools) =
+    json.parse(
+      simulate.read_body(c_list_resp),
+      decode.at(
+        ["result", "tools"],
+        decode.list(decode.at(["name"], decode.string)),
+      ),
+    )
+  assert list.length(c_tools) == 24
+  let c_rest_denied =
+    http_req(ctx, ghttp.Get, "/api/v1/loops", "", [
+      #("authorization", "Bearer " <> conn_tok),
+    ])
+  assert c_rest_denied.status == 401
+
+  // GlobalToken can pass explicit `workspace_id` argument to loop_create, loop_list, monoid_status
+  let create_ws_b_mcp =
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_create\",\"arguments\":{\"workspace_id\":\""
+    <> ws_b.id
+    <> "\",\"name\":\"Beta Loop\",\"repo\":\"acme/beta\",\"metric_name\":\"p95\",\"target_value\":100,\"baseline_value\":250}}}"
+  let create_b_resp =
+    http_req(ctx, ghttp.Post, "/mcp", create_ws_b_mcp, [
+      #("authorization", "Bearer global-mcp-secret"),
+      #("content-type", "application/json"),
+    ])
+  assert create_b_resp.status == 200
+  assert string.contains(simulate.read_body(create_b_resp), "\"isError\":false")
+
+  let list_b_mcp =
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"loop_list\",\"arguments\":{\"workspace_id\":\""
+    <> ws_b.id
+    <> "\"}}}"
+  let list_b_resp =
+    http_req(ctx, ghttp.Post, "/mcp", list_b_mcp, [
+      #("authorization", "Bearer global-mcp-secret"),
+      #("content-type", "application/json"),
+    ])
+  assert list_b_resp.status == 200
+  assert string.contains(simulate.read_body(list_b_resp), "Beta Loop")
+
+  // REST query parameter `?workspace_id=...` parity
+  let rest_b_resp =
+    http_req(ctx, ghttp.Get, "/api/v1/loops?workspace_id=" <> ws_b.id, "", [
+      #("authorization", "Bearer global-mcp-secret"),
+    ])
+  assert rest_b_resp.status == 200
+  assert string.contains(simulate.read_body(rest_b_resp), "Beta Loop")
+
+  // Conflicting header + workspace_id argument fails closed
+  let conflict_resp =
+    http_req(ctx, ghttp.Post, "/mcp", list_b_mcp, [
+      #("authorization", "Bearer global-mcp-secret"),
+      #("x-open-loop-workspace", ws_a.id),
+      #("content-type", "application/json"),
+    ])
+  assert conflict_resp.status == 200
+  assert string.contains(simulate.read_body(conflict_resp), "\"isError\":true")
+  assert string.contains(simulate.read_body(conflict_resp), "invalid_argument")
+
+  // ScopedMcp (ol_conn_*) cannot pass another workspace_id -> isError:true forbidden
+  let conn_cross_resp =
+    http_req(ctx, ghttp.Post, "/mcp", list_b_mcp, [
+      #("authorization", "Bearer " <> conn_tok),
+      #("content-type", "application/json"),
+    ])
+  assert conn_cross_resp.status == 200
+  assert string.contains(
+    simulate.read_body(conn_cross_resp),
+    "\"isError\":true",
+  )
+  assert string.contains(simulate.read_body(conn_cross_resp), "forbidden")
+
+  // Revoking ol_conn_* immediately invalidates POST /mcp access (401)
+  let assert Ok(_) =
+    workspace.revoke_token(ctx.workspaces, ws_a.id, conn_tok_meta.id)
+  let c_revoked_resp =
+    http_req(ctx, ghttp.Post, "/mcp", list_body, [
+      #("authorization", "Bearer " <> conn_tok),
+      #("content-type", "application/json"),
+    ])
+  assert c_revoked_resp.status == 401
 
   let _ = remove_dir_erl(data_dir)
 }
