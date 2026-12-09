@@ -70,6 +70,32 @@ fn render_signin(path : String, dark : Bool) -> Unit {
   )
 }
 
+fn render_recommendation(path : String, w : Double, h : Double, dark : Bool, script~ : String = "") -> Unit {
+  let app = loop_ui::mock_app(seed=[])
+  app.dark.set(dark)
+  app.open_create()
+  app.field_repo.set("acme/demo")
+  app.field_goal.set("Reduce editor frame latency")
+  app.analysis_input.set(("acme/demo", app.field_goal.text()))
+  app.analyzing.set(true)
+  app.on_event(loop_ui::ApiEvent::RecommendationLoaded(app.analysis_epoch.v, false, {
+    id: "rec_demo", repo: "acme/demo", base_branch: "trunk",
+    goal: app.field_goal.text(), status: "ready", suggested_name: "Editor frame latency",
+    metrics: [
+      { name: "frame p95", unit: "us", baseline_value: 12000L, target_value: 9000L, current_value: 12000L, direction: "lower", role: "goal" },
+      { name: "build failures", unit: "count", baseline_value: 0L, target_value: 0L, current_value: 0L, direction: "lower", role: "guardrail" },
+      { name: "throughput", unit: "fps", baseline_value: 50L, target_value: 60L, current_value: 50L, direction: "higher", role: "goal" },
+    ],
+    cadence_seconds: Some(300L), merge_method: "rebase",
+    rationale: "Use the 200-block frame benchmark. Measure the same editor workload before and after each change so the baseline remains comparable. Capture a batch of independent runs after warmup to avoid startup noise.\n\n• Frame p95: load the same synthetic document, replay the same input sequence and record frame times in microseconds. Keep the original trace with the measurement.\n• Build failures: run the standard build on every proposed change. Keep this guardrail at zero and report failures alongside the performance result.\n• Throughput: repeat the workload with the same viewport and document size. Record frames per second over a fixed interval so regressions remain easy to spot.\n\nUse the trunk branch and rebase each accepted change. Keep the sample data and command line stable across cycles. A repeat measurement on the unchanged commit establishes how much noise to expect.\n\nReport the final trace.",
+    error: "", monoid_chat_url: "https://example.com/chats/demo",
+  }))
+  debug_assert(film::picture(
+    fn(root : view::View) -> Unit { loop_ui::build_app(root, app) },
+    path=path, w=w, h=h, scale=3.0, dark=dark, script=script, at=0.7, theme=lg::ui_theme,
+  ), "recommendation shot failed")
+}
+
 pub fn main() -> Unit {
   render_desktop("shots/desktop-light-3x.png", false, "", 0, "")
   render_desktop("shots/desktop-dark-3x.png", true, "", 0, "")
@@ -79,4 +105,11 @@ pub fn main() -> Unit {
   render_signin("shots/signin-dark-3x.png", true)
   render_mobile("shots/mobile-list-3x.png", false)
   render_mobile("shots/mobile-detail-3x.png", true)
+  render_recommendation("shots/recommendation-desktop-light.png", 1280.0, 820.0, false)
+  render_recommendation("shots/recommendation-desktop-dark.png", 1280.0, 820.0, true)
+  render_recommendation("shots/recommendation-mobile-light.png", 390.0, 844.0, false)
+  render_recommendation(
+    "shots/recommendation-mobile-scrolled.png", 390.0, 844.0, false,
+    script="wheelat 410 Station recommendation\nuntil Report the final trace.",
+  )
 }

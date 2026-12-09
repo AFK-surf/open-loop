@@ -71,7 +71,16 @@ test "error banner renders on desktop, empty state, and narrow mobile detail vie
 }
 
 test "loop switching clears stale detail immediately, tabs render cleanly, and create form preserves inputs on failure" {
-  let manual_worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
+  let create_payload = ui::ref_new("")
+  let manual_worker = ui::Worker::inline(fn(cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit {
+    match cmd {
+      ApiCmd::CreateLoop(_) => {
+        let (_, _, payload, _) = api_request_parts(cmd)
+        create_payload.v = payload
+      }
+      _ => ()
+    }
+  })
   let async_app = App::new(
     manual_worker,
     live_mode=false,
@@ -94,6 +103,7 @@ test "loop switching clears stale detail immediately, tabs render cleanly, and c
   async_app.field_target.set("200")
   async_app.submit_create()
   debug_assert(async_app.create_open.get(), "create dialog stays open until server confirms")
+  debug_assert(create_payload.v != "" && !create_payload.v.contains("\"instructions\""), "an empty goal omits instructions")
   async_app.on_event(ApiEvent::RequestFailed("400 invalid repo", true))
   debug_assert(async_app.create_open.get(), "server error keeps create dialog open")
   debug_assert(async_app.field_name.text() == "API Latency", "server error preserves user input")
@@ -260,7 +270,7 @@ test "multi-dimensional metrics switcher and create dialog extra dimensions pass
   t.frames(6)
   debug_assert(has_text(t, "Maximize"), "toggling direction switches guardrail to maximize")
   debug_assert(has_text(t, "Remove"), "expected remove control on extra dimension")
-  lg::assert_apple_ui(t, label="open_loop_create_multi_metric")
+  lg::assert_apple_ui(t, label="open_loop_create_multi_metric", allow_large_overlay=true)
   app.close_create()
   t.frames(12)
   app.open_create()
@@ -549,6 +559,21 @@ test "activity timeline renders newest-first with timestamps across all tabs on 
   mt.dispose()
 }
 
+let recommendation_rationale : String = "Use the 200-block frame benchmark. Measure the same editor workload before and after each change so the baseline remains comparable. Capture a batch of independent runs after warmup to avoid startup noise.\n\n• Frame p95: load the same synthetic document, replay the same input sequence and record frame times in microseconds. Keep the original trace with the measurement.\n• Build failures: run the standard build on every proposed change. Keep this guardrail at zero and report failures alongside the performance result.\n• Throughput: repeat the workload with the same viewport and document size. Record frames per second over a fixed interval so regressions remain easy to spot.\n\nUse the trunk branch and rebase each accepted change. Keep the sample data and command line stable across cycles. A repeat measurement on the unchanged commit establishes how much noise to expect.\n\nReport the final trace."
+
+fn recommendation_tail_is_drawn(t : ui::Tester, width : Double) -> Bool {
+  // Scroll the sheet body so the last paragraph has a chance to paint on
+  // narrow viewports as well as desktop.
+  for _ in 0..<9 {
+    if has_drawn_text(t, "Report the final trace.") {
+      return true
+    }
+    t.wheel(width * 0.5, 460.0, 105.0)
+    t.frames(8)
+  }
+  false
+}
+
 test "create loop recommends workspace metrics and passes desktop and mobile Apple UI audits" {
   let sizes = [(1280.0, 820.0), (390.0, 844.0)]
   for size in sizes {
@@ -585,7 +610,7 @@ test "create loop recommends workspace metrics and passes desktop and mobile App
                 { name: "frame p95", unit: "us", baseline_value: 12000L, target_value: 9000L, current_value: 12000L, direction: "lower", role: "goal" },
                 { name: "throughput", unit: "fps", baseline_value: 50L, target_value: 60L, current_value: 50L, direction: "higher", role: "goal" },
               ],
-              cadence_seconds: Some(300L), merge_method: "rebase", rationale: "Use the 200-block frame benchmark.",
+              cadence_seconds: Some(300L), merge_method: "rebase", rationale: recommendation_rationale,
               error: "", monoid_chat_url: "https://monoid.example.com/chats/demo",
             }))
           }
@@ -627,7 +652,7 @@ test "create loop recommends workspace metrics and passes desktop and mobile App
     t.frames(4)
     debug_assert(has_drawn_text(t, "acme/editor") && !has_drawn_text(t, "acme/docs"), "repo suggestions filter case-insensitively")
     t.click(.Button, label="acme/editor")
-    app.field_goal.set("Reduce frame latency")
+    app.field_goal.set("  Reduce frame latency  ")
     t.frames(4)
     debug_assert(app.field_repo.text() == "acme/editor", "repo chip fills the field")
     debug_assert(t.query(.Button, label="acme/editor").is_none(), "exact repository match hides the chip")
@@ -640,6 +665,20 @@ test "create loop recommends workspace metrics and passes desktop and mobile App
     t.frames(16)
     lg::assert_apple_ui(t, label="create_loop_pending_dark", allow_large_overlay=true)
 
+    let stale_epoch = epoch.v
+    t.click(.Button, label="Cancel", within=t.get(.Group, label="Station analysis"))
+    debug_assert(!app.analysis_running(), "Cancel exits analysis immediately")
+    app.on_event(ApiEvent::RecommendationLoaded(stale_epoch, false, {
+      id: "rec_stale", repo: "acme/editor", base_branch: "stale", goal: "Reduce frame latency", status: "ready",
+      suggested_name: "Stale recommendation", metrics: [], cadence_seconds: None, merge_method: "",
+      rationale: "A cancelled response", error: "", monoid_chat_url: "",
+    }))
+    debug_assert(app.recommendation.v.is_none() && app.sheet_error.get() == "", "cancelled response cannot refill the form or show an error")
+    t.frames(8)
+    lookups.v = 0
+    t.click(.Button, label="Analyze & Recommend")
+    t.frames(12)
+    debug_assert(epoch.v != stale_epoch, "retry uses a fresh epoch")
     app.on_event(ApiEvent::RecommendationReady("rec_other"))
     t.frames(4)
     debug_assert(lookups.v == 1, "unrelated readiness is ignored")
@@ -650,7 +689,24 @@ test "create loop recommends workspace metrics and passes desktop and mobile App
     debug_assert(app.create_primary_direction() == "lower" && app.field_cadence.text() == "300", "metric direction and cadence filled")
     debug_assert(app.extra_metrics.v.length() == 2 && app.extra_metrics.v[0].role.get() == "guardrail" && app.extra_metrics.v[1].role.get() == "goal", "extra metric roles retained")
     debug_assert(app.create_merge_method.get() == "rebase" && has_drawn_text(t, "Use the 200-block frame benchmark."), "merge method and rationale filled")
+    debug_assert(app.recommendation_expanded.get(), "new rationale starts expanded")
+    debug_assert(has_drawn_text(t, "Re-analyze"), "ready analysis can be rerun")
+    t.click(.Button, label="View session ↗")
     lg::assert_apple_ui(t, label="create_loop_ready_dark", allow_large_overlay=true)
+    debug_assert(recommendation_tail_is_drawn(t, size.0), "default expansion paints the final paragraph")
+    t.wheel(size.0 * 0.5, 460.0, -2500.0)
+    t.frames(16)
+    t.click(.Button, label="Collapse")
+    t.frames(12)
+    debug_assert(has_drawn_text(t, "Use the 200-block frame benchmark."), "collapsed state paints the opening preview")
+    debug_assert(!recommendation_tail_is_drawn(t, size.0), "collapsed state never paints the final paragraph")
+    t.wheel(size.0 * 0.5, 460.0, -2500.0)
+    t.frames(16)
+    t.click(.Button, label="Show full")
+    t.frames(12)
+    debug_assert(recommendation_tail_is_drawn(t, size.0), "reopening paints the final paragraph again")
+    t.wheel(size.0 * 0.5, 460.0, -2500.0)
+    t.frames(16)
     app.toggle_dark()
     t.frames(16)
     lg::assert_apple_ui(t, label="create_loop_ready_light", allow_large_overlay=true)
@@ -665,6 +721,9 @@ test "create loop recommends workspace metrics and passes desktop and mobile App
       Some(input) => {
         debug_assert(input.merge_method == "rebase" && input.base_branch == "trunk", "create sends chosen merge method and analyzed branch")
         debug_assert(input.metrics.length() == 3 && input.metrics[0].direction == "lower", "create sends all recommended metrics")
+        let (method, path, payload, _) = api_request_parts(ApiCmd::CreateLoop(input))
+        debug_assert(method == "POST" && path == "/api/v1/loops", "create uses the loops endpoint")
+        debug_assert(payload.contains("\"instructions\":\"Reduce frame latency\""), "create sends the trimmed goal as instructions")
       }
       None => panic("create command not submitted")
     }
