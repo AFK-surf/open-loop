@@ -3931,3 +3931,337 @@ pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
   assert prev2.already_member == True
   assert prev2.member_count == 2
 }
+
+pub fn github_app_install_without_code_chains_oauth_test() {
+  let raw_pem = generate_test_rsa_pem_erl()
+  let assert Ok(norm_pem) = github_app.normalize_private_key_pem(raw_pem)
+
+  // Mock GitHub API with:
+  // - org installation #777 (active, accessible to alice gh:1001, NOT bob gh:2002)
+  // - org installation #888 (suspended)
+  let gh_handler = fn(req: request.Request(mist.Connection)) {
+    case req.method, request.path_segments(req) {
+      ghttp.Get, ["app", "installations", "777"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"id\":777,\"account\":{\"id\":9001,\"login\":\"acme\",\"type\":\"Organization\"},\"suspended_at\":null}",
+          )),
+        )
+      ghttp.Get, ["app", "installations", "888"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"id\":888,\"account\":{\"id\":9002,\"login\":\"paused-org\",\"type\":\"Organization\"},\"suspended_at\":\"2026-12-01T00:00:00Z\"}",
+          )),
+        )
+      ghttp.Post, ["login", "oauth", "access_token"] -> {
+        let body_str = case mist.read_body(req, 4096) {
+          Ok(r) ->
+            case bit_array.to_string(r.body) {
+              Ok(s) -> s
+              Error(_) -> ""
+            }
+          Error(_) -> ""
+        }
+        let tok = case string.contains(body_str, "bob_code") {
+          True -> "ghu_bob"
+          False -> "ghu_alice"
+        }
+        response.new(200)
+        |> response.set_header("content-type", "application/json")
+        |> response.set_body(
+          mist.Bytes(bytes_tree.from_string(
+            "{\"access_token\":\"" <> tok <> "\"}",
+          )),
+        )
+      }
+      ghttp.Get, ["user"] ->
+        case request.get_header(req, "authorization") {
+          Ok("Bearer ghu_bob") ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"id\":2002,\"login\":\"bob\"}",
+              )),
+            )
+          _ ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"id\":1001,\"login\":\"alice\"}",
+              )),
+            )
+        }
+      ghttp.Get, ["user", "installations"] ->
+        case request.get_header(req, "authorization") {
+          Ok("Bearer ghu_bob") ->
+            // Bob has access to org #779 only, NOT #777
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"total_count\":1,\"installations\":[{\"id\":779,\"account\":{\"id\":9003,\"login\":\"other\",\"type\":\"Organization\"},\"suspended_at\":null}]}",
+              )),
+            )
+          _ ->
+            response.new(200)
+            |> response.set_header("content-type", "application/json")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string(
+                "{\"total_count\":2,\"installations\":[{\"id\":777,\"account\":{\"id\":9001,\"login\":\"acme\",\"type\":\"Organization\"},\"suspended_at\":null},{\"id\":778,\"account\":{\"id\":9004,\"login\":\"beta\",\"type\":\"Organization\"},\"suspended_at\":null}]}",
+              )),
+            )
+        }
+      _, _ ->
+        response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
+    }
+  }
+  let gh_port = free_port()
+  let assert Ok(_) =
+    mist.new(gh_handler)
+    |> mist.bind("127.0.0.1")
+    |> mist.port(gh_port)
+    |> mist.start
+  let gh_base = "http://127.0.0.1:" <> int.to_string(gh_port)
+
+  let app_cfg =
+    github_app.GitHubAppConfig(
+      app_id: "12345",
+      slug: "open-loop-test",
+      private_key_pem: norm_pem,
+      api_base: gh_base,
+      oauth_base: gh_base,
+      client_id: "Iv1.test",
+      client_secret: "secret_test",
+    )
+  let assert Ok(started_app) = github_app.start_actor(app_cfg)
+  let gh_app = started_app.data
+
+  let tmp_dir =
+    "/tmp/open_loop_gh_oauth_chain_test_" <> int.to_string(auth.now_ms())
+  let store_name = process.new_name("test_gh_chain_store")
+  let ws_name = process.new_name("test_gh_chain_ws")
+  let hub_name = process.new_name("test_gh_chain_hub")
+  let conn_name = process.new_name("test_gh_chain_conn")
+  let sup_name = process.new_name("test_gh_chain_sup")
+  let reg_name = process.new_name("test_gh_chain_reg")
+  let st = store.from_name(store_name)
+  let ws_store = workspace.from_name(ws_name)
+  let hub = events.from_name(hub_name)
+  let conn_hub = connector.from_name(conn_name)
+  let reg = registry.from_name(reg_name)
+  let vcs_prov = vcs.github_app_provider(gh_app, ws_store, gh_base, False)
+  let deps =
+    worker.RuntimeDeps(
+      store: st,
+      hub:,
+      monoid: monoid.local_client(),
+      vcs: vcs_prov,
+    )
+  let assert Ok(_) =
+    supervisor.new(supervisor.RestForOne)
+    |> supervisor.add(store.supervised(tmp_dir, store_name))
+    |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
+    |> supervisor.add(events.supervised(hub_name))
+    |> supervisor.add(connector.supervised(tmp_dir, conn_name))
+    |> supervisor.add(registry.supervised(deps, sup_name, reg_name))
+    |> supervisor.add(registry.worker_supervisor_spec(sup_name))
+    |> supervisor.start
+
+  let auth_cfg =
+    auth.AuthConfig(
+      token: None,
+      github_client_id: Some("Iv1.test"),
+      github_client_secret: Some("secret_test"),
+      github_allowed_users: ["alice", "bob"],
+      github_allow_any: False,
+      public_url: Some("https://loop.example.com"),
+      session_key: auth.derive_session_key(Some("test-key"), None, None),
+      github_oauth_base: gh_base,
+      github_api_base: gh_base,
+    )
+  let ctx =
+    ops.Context(
+      store: st,
+      hub:,
+      registry: reg,
+      connector: conn_hub,
+      workspaces: ws_store,
+      version: "0.2.0-test",
+      auth: auth_cfg,
+      allowed_hosts: [],
+      monoid_mode: "local",
+      vcs_mode: vcs_prov.name,
+      github_app: Some(gh_app),
+      can_merge_repo: vcs_prov.can_merge_repo,
+      actor: auth.LocalAdmin,
+      active_workspace: None,
+    )
+
+  let assert Ok(ws_a) =
+    workspace.create(ws_store, "Acme Team", "gh:1001", "alice")
+  let assert Ok(ws_b) =
+    workspace.create(ws_store, "Other Team", "gh:2002", "bob")
+  let alice_cookie =
+    auth.session_cookie_name
+    <> "="
+    <> auth.mint_session_cookie(
+      auth_cfg,
+      "gh:1001",
+      "alice",
+      "github",
+      auth.now_ms() / 1000,
+    )
+  let bob_cookie =
+    auth.session_cookie_name
+    <> "="
+    <> auth.mint_session_cookie(
+      auth_cfg,
+      "gh:2002",
+      "bob",
+      "github",
+      auth.now_ms() / 1000,
+    )
+
+  // 1. Alice starts Install GitHub App -> GitHub redirects back with installation_id=777 & NO code
+  let start_a =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/install?workspace=" <> ws_a.id,
+      )
+        |> request.set_header("cookie", alice_cookie),
+      ctx,
+    )
+  assert start_a.status == 302
+  let assert Ok(loc_a1) = response.get_header(start_a, "location")
+  let assert [_, state_a1] = string.split(loc_a1, "?state=")
+  let assert Ok(cookie_a1_hdr) = response.get_header(start_a, "set-cookie")
+  let assert Some(cookie_a1) =
+    list.first(string.split(cookie_a1_hdr, ";")) |> option.from_result
+
+  // Callback WITHOUT code -> server chains 302 into GitHub OAuth authorize with pending installation_id
+  let cb_a1 =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/callback?installation_id=777&setup_action=install&state="
+          <> state_a1,
+      )
+        |> request.set_header("cookie", alice_cookie <> "; " <> cookie_a1),
+      ctx,
+    )
+  assert cb_a1.status == 302
+  let assert Ok(loc_a2) = response.get_header(cb_a1, "location")
+  assert string.contains(loc_a2, "/login/oauth/authorize?")
+  assert string.contains(loc_a2, "&state=")
+  let assert [_, state_a2] = string.split(loc_a2, "&state=")
+  let assert Ok(cookie_a2_hdr) = response.get_header(cb_a1, "set-cookie")
+  let assert Some(cookie_a2) =
+    list.first(string.split(cookie_a2_hdr, ";")) |> option.from_result
+
+  // Anti-loop guard: replaying installation_id without code using chained cookie fails closed
+  let loop_guard =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/callback?installation_id=777&setup_action=install&state="
+          <> state_a2,
+      )
+        |> request.set_header("cookie", alice_cookie <> "; " <> cookie_a2),
+      ctx,
+    )
+  assert loop_guard.status == 302
+  let assert Ok(loop_guard_loc) = response.get_header(loop_guard, "location")
+  assert loop_guard_loc
+    == "/w/" <> ws_a.id <> "/settings/github?github_error=access_denied"
+
+  // Follow OAuth callback with code=alice_code (no installation_id in query) -> binds #777 directly!
+  let cb_a2 =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/callback?code=alice_code&state=" <> state_a2,
+      )
+        |> request.set_header("cookie", alice_cookie <> "; " <> cookie_a2),
+      ctx,
+    )
+  assert cb_a2.status == 302
+  let assert Ok(loc_a3) = response.get_header(cb_a2, "location")
+  assert loc_a3
+    == "/w/" <> ws_a.id <> "/settings/github?github_notice=connected"
+  let assert Ok(ws_a_after) = workspace.get(ws_store, ws_a.id)
+  assert list.any(ws_a_after.github_installations, fn(i) {
+    i.installation_id == 777 && i.account_login == "acme"
+  })
+
+  // 2. Security anti-hijack: Bob tries to bind #777 via install callback without code -> OAuth rejects!
+  let start_b =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/install?workspace=" <> ws_b.id,
+      )
+        |> request.set_header("cookie", bob_cookie),
+      ctx,
+    )
+  let assert Ok(loc_b1) = response.get_header(start_b, "location")
+  let assert [_, state_b1] = string.split(loc_b1, "?state=")
+  let assert Ok(cookie_b1_hdr) = response.get_header(start_b, "set-cookie")
+  let assert Some(cookie_b1) =
+    list.first(string.split(cookie_b1_hdr, ";")) |> option.from_result
+
+  let cb_b1 =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/callback?installation_id=777&setup_action=install&state="
+          <> state_b1,
+      )
+        |> request.set_header("cookie", bob_cookie <> "; " <> cookie_b1),
+      ctx,
+    )
+  assert cb_b1.status == 302
+  let assert Ok(loc_b2) = response.get_header(cb_b1, "location")
+  let assert [_, state_b2] = string.split(loc_b2, "&state=")
+  let assert Ok(cookie_b2_hdr) = response.get_header(cb_b1, "set-cookie")
+  let assert Some(cookie_b2) =
+    list.first(string.split(cookie_b2_hdr, ";")) |> option.from_result
+
+  let cb_b2 =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/callback?code=bob_code&state=" <> state_b2,
+      )
+        |> request.set_header("cookie", bob_cookie <> "; " <> cookie_b2),
+      ctx,
+    )
+  assert cb_b2.status == 302
+  let assert Ok(loc_b3) = response.get_header(cb_b2, "location")
+  assert loc_b3
+    == "/w/" <> ws_b.id <> "/settings/github?github_error=access_denied"
+  let assert Ok(ws_b_after) = workspace.get(ws_store, ws_b.id)
+  assert ws_b_after.github_installations == []
+
+  // 3. Suspended installation (#888) fails closed immediately without chaining OAuth
+  let cb_susp =
+    http.handle_wisp(
+      simulate.request(
+        ghttp.Get,
+        "/api/v1/auth/github-app/callback?installation_id=888&setup_action=install&state="
+          <> state_b1,
+      )
+        |> request.set_header("cookie", bob_cookie <> "; " <> cookie_b1),
+      ctx,
+    )
+  assert cb_susp.status == 302
+  let assert Ok(loc_susp) = response.get_header(cb_susp, "location")
+  assert loc_susp
+    == "/w/" <> ws_b.id <> "/settings/github?github_error=access_denied"
+}

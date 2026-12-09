@@ -18,6 +18,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import logging
 import mist
 import open_loop/auth.{type Principal, GlobalToken, LocalAdmin, ScopedMcp, User}
 import open_loop/connector
@@ -872,6 +873,7 @@ fn start_github_app_redirect(
                   state_tok,
                   ws_id,
                   user_id,
+                  None,
                   auth.now_ms() / 1000,
                 )
               let secure = auth.is_https_request(req, ctx.auth)
@@ -1131,7 +1133,7 @@ fn handle_github_app_callback(
                 )
               {
                 Error(_) -> redirect_err(None, "invalid_state")
-                Ok(ws_id) ->
+                Ok(#(ws_id, pending_inst_opt)) ->
                   case workspace.is_member(ctx.workspaces, ws_id, user_id) {
                     False -> redirect_err(None, "forbidden")
                     True ->
@@ -1148,37 +1150,125 @@ fn handle_github_app_callback(
                         _, False, Ok(inst_id), _ if inst_id > 0 -> {
                           let cfg = github_app.config(app)
                           case github_app.fetch_installation(cfg, inst_id) {
-                            Error(_) ->
+                            Error(reason) -> {
+                              logging.log(
+                                logging.Warning,
+                                "github app callback fetch_installation failed (ws="
+                                  <> ws_id
+                                  <> ", inst="
+                                  <> int.to_string(inst_id)
+                                  <> "): "
+                                  <> reason,
+                              )
                               redirect_err(Some(ws_id), "verify_failed")
+                            }
                             Ok(info) -> {
+                              let has_code = case code_opt {
+                                Some(c) if c != "" -> True
+                                _ -> False
+                              }
                               let redirect_uri =
                                 auth.public_origin(req, ctx.auth)
                                 <> "/api/v1/auth/github-app/callback"
                               case
-                                github_app.verify_user_installation_access(
-                                  cfg,
-                                  user_id,
-                                  info,
-                                  code_opt,
-                                  redirect_uri,
-                                )
+                                info.suspended,
+                                has_code,
+                                info.account_type,
+                                pending_inst_opt
                               {
-                                Error(_) ->
+                                True, _, _, _ -> {
+                                  logging.log(
+                                    logging.Warning,
+                                    "github app callback rejected suspended installation (ws="
+                                      <> ws_id
+                                      <> ", inst="
+                                      <> int.to_string(inst_id)
+                                      <> ")",
+                                  )
                                   redirect_err(Some(ws_id), "access_denied")
-                                Ok(_) ->
-                                  case
-                                    workspace.bind_github_installation(
-                                      ctx.workspaces,
+                                }
+                                // GitHub install callbacks omit `code` when "Request user authorization
+                                // during installation" is disabled or routed via Setup URL. Seamlessly
+                                // chain into GitHub OAuth to verify user access to this org installation
+                                // instead of forcing a manual "Connect Existing" retry.
+                                False, False, acct, None if acct != "User" -> {
+                                  let fresh_state = auth.random_hex(24)
+                                  let fresh_signed =
+                                    auth.mint_gh_install_state_cookie(
+                                      ctx.auth,
+                                      fresh_state,
                                       ws_id,
-                                      info.installation_id,
-                                      info.account_login,
-                                      info.account_type,
                                       user_id,
+                                      Some(inst_id),
+                                      auth.now_ms() / 1000,
+                                    )
+                                  let fresh_cookie =
+                                    auth.set_cookie_header(
+                                      auth.gh_install_state_cookie_name,
+                                      fresh_signed,
+                                      "/api/v1/auth/github-app/callback",
+                                      auth.oauth_state_ttl_seconds,
+                                      secure,
+                                    )
+                                  wisp.response(302)
+                                  |> response.set_header(
+                                    "location",
+                                    github_app.connect_oauth_url(
+                                      cfg,
+                                      redirect_uri,
+                                      fresh_state,
+                                    ),
+                                  )
+                                  |> response.set_header(
+                                    "cache-control",
+                                    "no-store",
+                                  )
+                                  |> response.prepend_header(
+                                    "set-cookie",
+                                    fresh_cookie,
+                                  )
+                                }
+                                _, _, _, _ ->
+                                  case
+                                    github_app.verify_user_installation_access(
+                                      cfg,
+                                      user_id,
+                                      info,
+                                      code_opt,
+                                      redirect_uri,
                                     )
                                   {
-                                    Ok(_) -> redirect_notice(ws_id, "connected")
-                                    Error(_) ->
-                                      redirect_err(Some(ws_id), "save_failed")
+                                    Error(reason) -> {
+                                      logging.log(
+                                        logging.Warning,
+                                        "github app callback verification denied (ws="
+                                          <> ws_id
+                                          <> ", inst="
+                                          <> int.to_string(inst_id)
+                                          <> "): "
+                                          <> reason,
+                                      )
+                                      redirect_err(Some(ws_id), "access_denied")
+                                    }
+                                    Ok(_) ->
+                                      case
+                                        workspace.bind_github_installation(
+                                          ctx.workspaces,
+                                          ws_id,
+                                          info.installation_id,
+                                          info.account_login,
+                                          info.account_type,
+                                          user_id,
+                                        )
+                                      {
+                                        Ok(_) ->
+                                          redirect_notice(ws_id, "connected")
+                                        Error(_) ->
+                                          redirect_err(
+                                            Some(ws_id),
+                                            "save_failed",
+                                          )
+                                      }
                                   }
                               }
                             }
@@ -1197,87 +1287,150 @@ fn handle_github_app_callback(
                               redirect_uri,
                             )
                           {
-                            Error(_) ->
+                            Error(reason) -> {
+                              logging.log(
+                                logging.Warning,
+                                "github app oauth callback failed (ws="
+                                  <> ws_id
+                                  <> "): "
+                                  <> reason,
+                              )
                               redirect_err(Some(ws_id), "access_denied")
-                            Ok([]) -> {
-                              // User has no installations of this GitHub App yet — send straight to install flow.
-                              let fresh_state = auth.random_hex(24)
-                              let fresh_signed =
-                                auth.mint_gh_install_state_cookie(
-                                  ctx.auth,
-                                  fresh_state,
-                                  ws_id,
-                                  user_id,
-                                  auth.now_ms() / 1000,
-                                )
-                              let fresh_cookie =
-                                auth.set_cookie_header(
-                                  auth.gh_install_state_cookie_name,
-                                  fresh_signed,
-                                  "/api/v1/auth/github-app/callback",
-                                  auth.oauth_state_ttl_seconds,
-                                  secure,
-                                )
-                              wisp.response(302)
-                              |> response.set_header(
-                                "location",
-                                github_app.install_url(cfg, fresh_state),
-                              )
-                              |> response.set_header(
-                                "cache-control",
-                                "no-store",
-                              )
-                              |> response.prepend_header(
-                                "set-cookie",
-                                fresh_cookie,
-                              )
                             }
-                            Ok(accessible) -> {
-                              let existing_ids = case
-                                workspace.get(ctx.workspaces, ws_id)
-                              {
-                                Ok(ws) ->
-                                  list.map(ws.github_installations, fn(i) {
-                                    i.installation_id
-                                  })
-                                Error(_) -> []
-                              }
-                              let unbound =
-                                list.filter(accessible, fn(i) {
-                                  !list.contains(
-                                    existing_ids,
-                                    i.installation_id,
-                                  )
-                                })
-                              case accessible, unbound {
-                                _, [] ->
-                                  redirect_notice(ws_id, "already_connected")
-                                [only], [_] ->
+                            Ok(accessible) ->
+                              case pending_inst_opt {
+                                Some(target_inst_id) ->
                                   case
-                                    workspace.bind_github_installation(
-                                      ctx.workspaces,
-                                      ws_id,
-                                      only.installation_id,
-                                      only.account_login,
-                                      only.account_type,
-                                      user_id,
-                                    )
+                                    list.find(accessible, fn(i) {
+                                      i.installation_id == target_inst_id
+                                    })
                                   {
-                                    Ok(_) -> redirect_notice(ws_id, "connected")
-                                    Error(_) ->
-                                      redirect_err(Some(ws_id), "save_failed")
+                                    Ok(info) ->
+                                      case
+                                        workspace.bind_github_installation(
+                                          ctx.workspaces,
+                                          ws_id,
+                                          info.installation_id,
+                                          info.account_login,
+                                          info.account_type,
+                                          user_id,
+                                        )
+                                      {
+                                        Ok(_) ->
+                                          redirect_notice(ws_id, "connected")
+                                        Error(_) ->
+                                          redirect_err(
+                                            Some(ws_id),
+                                            "save_failed",
+                                          )
+                                      }
+                                    Error(_) -> {
+                                      logging.log(
+                                        logging.Warning,
+                                        "github app chained oauth denied: user lacks access to installation "
+                                          <> int.to_string(target_inst_id)
+                                          <> " (ws="
+                                          <> ws_id
+                                          <> ")",
+                                      )
+                                      redirect_err(Some(ws_id), "access_denied")
+                                    }
                                   }
-                                _, _ -> {
-                                  github_app.put_connect_candidates(
-                                    app,
-                                    ws_id,
-                                    user_id,
-                                    unbound,
-                                  )
-                                  redirect_notice(ws_id, "pick_account")
-                                }
+                                None ->
+                                  case accessible {
+                                    [] -> {
+                                      // User has no installations of this GitHub App yet — send straight to install flow.
+                                      let fresh_state = auth.random_hex(24)
+                                      let fresh_signed =
+                                        auth.mint_gh_install_state_cookie(
+                                          ctx.auth,
+                                          fresh_state,
+                                          ws_id,
+                                          user_id,
+                                          None,
+                                          auth.now_ms() / 1000,
+                                        )
+                                      let fresh_cookie =
+                                        auth.set_cookie_header(
+                                          auth.gh_install_state_cookie_name,
+                                          fresh_signed,
+                                          "/api/v1/auth/github-app/callback",
+                                          auth.oauth_state_ttl_seconds,
+                                          secure,
+                                        )
+                                      wisp.response(302)
+                                      |> response.set_header(
+                                        "location",
+                                        github_app.install_url(cfg, fresh_state),
+                                      )
+                                      |> response.set_header(
+                                        "cache-control",
+                                        "no-store",
+                                      )
+                                      |> response.prepend_header(
+                                        "set-cookie",
+                                        fresh_cookie,
+                                      )
+                                    }
+                                    _ -> {
+                                      let existing_ids = case
+                                        workspace.get(ctx.workspaces, ws_id)
+                                      {
+                                        Ok(ws) ->
+                                          list.map(
+                                            ws.github_installations,
+                                            fn(i) { i.installation_id },
+                                          )
+                                        Error(_) -> []
+                                      }
+                                      let unbound =
+                                        list.filter(accessible, fn(i) {
+                                          !list.contains(
+                                            existing_ids,
+                                            i.installation_id,
+                                          )
+                                        })
+                                      case accessible, unbound {
+                                        _, [] ->
+                                          redirect_notice(
+                                            ws_id,
+                                            "already_connected",
+                                          )
+                                        [only], [_] ->
+                                          case
+                                            workspace.bind_github_installation(
+                                              ctx.workspaces,
+                                              ws_id,
+                                              only.installation_id,
+                                              only.account_login,
+                                              only.account_type,
+                                              user_id,
+                                            )
+                                          {
+                                            Ok(_) ->
+                                              redirect_notice(
+                                                ws_id,
+                                                "connected",
+                                              )
+                                            Error(_) ->
+                                              redirect_err(
+                                                Some(ws_id),
+                                                "save_failed",
+                                              )
+                                          }
+                                        _, _ -> {
+                                          github_app.put_connect_candidates(
+                                            app,
+                                            ws_id,
+                                            user_id,
+                                            unbound,
+                                          )
+                                          redirect_notice(ws_id, "pick_account")
+                                        }
+                                      }
+                                    }
+                                  }
                               }
-                            }
                           }
                         }
                         _, _, _, _ -> redirect_err(Some(ws_id), "invalid_state")
