@@ -1005,6 +1005,11 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         if self.live_mode {
           hostapi::app_tell("open_loop.set_workspace", st.active_workspace)
         }
+      } else {
+        self.active_workspace_id.set("")
+        if self.live_mode {
+          hostapi::app_tell("open_loop.set_workspace", "")
+        }
       }
       if !st.auth_required || st.authenticated {
         self.error_banner.set("")
@@ -1041,13 +1046,21 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       }
       if !found && items.length() > 0 {
         self.switch_workspace(items[0].id)
+      } else if found && self.workspace_open.untracked() && cur != "" {
+        self.worker.send(ApiCmd::FetchWorkspaceDetail(cur))
       }
     }
     ApiEvent::WorkspaceDetailLoaded(detail) => {
       if detail.id == self.active_workspace_id.untracked() || self.active_workspace_id.untracked() == "" {
+        let prev_id = match self.workspace_detail_data.v {
+          Some(d) => d.id
+          None => ""
+        }
         self.workspace_detail_data.v = Some(detail)
         self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
-        self.field_ws_rename.set(detail.name)
+        if prev_id != detail.id || self.field_ws_rename.text().trim() == "" {
+          self.field_ws_rename.set(detail.name)
+        }
       }
     }
     ApiEvent::WorkspaceCreated(detail) => {
@@ -1087,7 +1100,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.worker.send(ApiCmd::FetchWorkspaces)
       self.worker.send(ApiCmd::FetchMonoidStatus)
       let ws_id = self.active_workspace_id.untracked()
-      if ws_id != "" {
+      if ws_id != "" && msg != "Member removed" {
         self.worker.send(ApiCmd::FetchWorkspaceDetail(ws_id))
       }
     }
@@ -1123,6 +1136,9 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.workspaces_data.v = []
       self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
       self.active_workspace_id.set("")
+      if self.live_mode {
+        hostapi::app_tell("open_loop.set_workspace", "")
+      }
       self.workspace_detail_data.v = None
       self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
       self.loops_data.v = []

@@ -1807,7 +1807,9 @@ fn build_workspace_dialog(root : view::View, app : App) -> Unit {
                 let ws_rev = app.workspaces_rev.get()
                 let det_rev = app.workspace_detail_rev.get()
                 let cur = app.active_workspace_id.get()
-                let mkey = "\{app.monoid_mode.get()}|\{app.monoid_station.get()}|\{app.monoid_station_count.get()}"
+                let mkey = "\{app.monoid_mode.get()}|"
+                + (if app.monoid_connected.get() { "1" } else { "0" })
+                + "|\{app.monoid_station.get()}|\{app.monoid_station_count.get()}|\{app.monoid_public_url.get()}"
                 "\{tab}|\{ws_rev}|\{det_rev}|\{cur}|\{mkey}"
               },
               fn(tv : view::View, _k : String) -> Unit {

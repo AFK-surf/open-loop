@@ -161,15 +161,7 @@
     }
   };
 
-  const copyText = (raw) => {
-    const text = String(raw || '');
-    if (!text) return;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).catch(() => {});
-        return;
-      }
-    } catch (_) {}
+  const copyFallback = (text) => {
     try {
       const ta = document.createElement('textarea');
       ta.value = text;
@@ -181,6 +173,18 @@
       document.execCommand('copy');
       document.body.removeChild(ta);
     } catch (_) {}
+  };
+
+  const copyText = (raw) => {
+    const text = String(raw || '');
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => copyFallback(text));
+        return;
+      }
+    } catch (_) {}
+    copyFallback(text);
   };
 
   const request = ({ id, method, path, body }) => {
