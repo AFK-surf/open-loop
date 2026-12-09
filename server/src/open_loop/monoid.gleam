@@ -303,7 +303,9 @@ pub fn observe_prompt(loop: Loop) -> String {
   <> loop.base_branch
   <> ")\nMetrics:\n"
   <> dims_block
-  <> "\n\n1. Measure every metric dimension above directly and report via Open Loop MCP tool `signal_ingest` (pass `metrics: { \"<name>\": <int>, ... }`).\n2. Analyze root causes (plus any prior Loop Memory via `reflection_list`) and submit a concrete proposal via `suggestion_create`."
+  <> "\n\n1. Measure every metric dimension above directly and report via Open Loop MCP tool `signal_ingest` (pass `metrics: { \"<name>\": <int>, ... }`)."
+  <> measurement_evidence
+  <> "\n2. Analyze root causes (plus any prior Loop Memory via `reflection_list`) and submit a concrete proposal via `suggestion_create`."
   <> instructions_block(loop)
 }
 
@@ -321,7 +323,7 @@ pub fn plan_prompt(loop: Loop, suggestion: Suggestion) -> String {
   <> suggestion.rationale
   <> "\nExpected impact: "
   <> suggestion.expected_impact
-  <> "\n\nDesign the concrete engineering plan (scope, tradeoffs, verification plan) and submit it via Open Loop MCP tool `solution_create`."
+  <> "\n\nDesign the concrete engineering plan (scope, tradeoffs, verification plan) and submit it via Open Loop MCP tool `solution_create`. If the change affects UI or interaction, plan rendering and interaction checks for the affected states and flows."
   <> instructions_block(loop)
 }
 
@@ -356,6 +358,7 @@ pub fn build_prompt(loop: Loop, sol: Solution, run: BuildRun) -> String {
   <> "`, run verification tests, open a PR against `"
   <> loop.base_branch
   <> "`, and report `pr_url`, `pr_number`, and verified `head_sha` via Open Loop MCP tool `run_report_pr`."
+  <> "\nFor UI or interaction changes, verify the affected states with real rendering or interaction checks for clipping, contrast, and interaction regressions. Include the evidence in the PR."
   <> instructions_block(loop)
 }
 
@@ -443,9 +446,13 @@ pub fn reflect_prompt(
   <> ")\nMetrics:\n"
   <> format_metrics_block(loop)
   <> observed
+  <> measurement_evidence
   <> "\nEvaluate the post-merge delta across all goals and guardrails, then record your learning, next_action, and `metrics_after` via Open Loop MCP tool `reflection_create`."
   <> instructions_block(loop)
 }
+
+const measurement_evidence =
+  "\nBase every metric on actual execution or rendering. Do not use static code constants or unmeasured estimates. For UI, visual, or interaction metrics, record rendered screenshots or executed flow results as evidence, and reuse the baseline procedure and scoring criteria."
 
 fn instructions_block(loop: Loop) -> String {
   case loop.instructions {

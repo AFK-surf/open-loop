@@ -1649,6 +1649,14 @@ pub fn loop_update_in_place_and_auto_merge_wake_test() {
   let assert 200 = post("/advance", "").status
   let assert Ok(observe) = process.receive(prompts, 1000)
   assert string.contains(observe, "OBSERVE")
+  assert string.contains(
+    observe,
+    "Base every metric on actual execution or rendering",
+  )
+  assert string.contains(
+    observe,
+    "rendered screenshots or executed flow results",
+  )
   assert string.contains(observe, "Instructions:\n" <> initial.instructions)
   let assert 201 =
     post("/signals", "{\"summary\":\"Baseline verified\",\"metric_value\":180}").status
@@ -1666,6 +1674,7 @@ pub fn loop_update_in_place_and_auto_merge_wake_test() {
   let assert 200 = post("/suggestions/" <> sid <> "/select", "").status
   let assert Ok(plan) = process.receive(prompts, 1000)
   assert string.contains(plan, "PLAN")
+  assert string.contains(plan, "plan rendering and interaction checks")
   assert string.contains(plan, "Instructions:\n" <> initial.instructions)
   let assert 201 =
     post(
@@ -1681,6 +1690,11 @@ pub fn loop_update_in_place_and_auto_merge_wake_test() {
     )
   let assert Ok(build_prompt) = process.receive(prompts, 1000)
   assert string.contains(build_prompt, "BUILD")
+  assert string.contains(build_prompt, "real rendering or interaction checks")
+  assert string.contains(
+    build_prompt,
+    "clipping, contrast, and interaction regressions",
+  )
   assert string.contains(
     build_prompt,
     "Instructions:\n" <> initial.instructions,
@@ -1867,6 +1881,18 @@ pub fn loop_update_in_place_and_auto_merge_wake_test() {
   assert merged_run.merge_commit_sha == Some(merge_sha)
   let assert Ok(reflect) = process.receive(prompts, 1000)
   assert string.contains(reflect, "REFLECT")
+  assert string.contains(
+    reflect,
+    "Base every metric on actual execution or rendering",
+  )
+  assert string.contains(
+    reflect,
+    "rendered screenshots or executed flow results",
+  )
+  assert string.contains(
+    reflect,
+    "reuse the baseline procedure and scoring criteria",
+  )
   assert string.contains(reflect, "Instructions:\n" <> updated_instructions)
   let assert 200 = post("/rebind", "").status
   let assert Ok(rebound) = process.receive(prompts, 1000)
@@ -5671,6 +5697,17 @@ pub fn agent_metric_recommendation_roundtrip_test() {
   let assert Ok(put) = ws_recv_text_erl(sock, 3000)
   assert string.contains(put, "\"method\":\"task.put\"")
   assert string.contains(put, "loop_recommendation_submit")
+  assert string.contains(put, "read-only analysis")
+  assert string.contains(put, "measure integer baselines")
+  assert string.contains(put, "anti-Goodhart check")
+  assert string.contains(
+    put,
+    "For UI, UX, design, visual, or interaction goals only",
+  )
+  assert string.contains(put, "real rendered screenshots")
+  assert string.contains(put, "real end-to-end interaction flows")
+  assert string.contains(put, "fixed design rubric")
+  assert string.contains(put, "supported merge_method")
   assert string.contains(put, rec_id)
   assert string.contains(put, "acme/editor")
   assert string.contains(put, "trunk")
