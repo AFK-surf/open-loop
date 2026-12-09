@@ -45,7 +45,7 @@ pub type Invite {
     created_at_ms: Int,
     expires_at_ms: Int,
     revoked_at_ms: Option(Int),
-    use_count: Int,
+    used_by: List(String),
   )
 }
 
@@ -459,7 +459,8 @@ pub fn invite_to_json(inv: Invite) -> Json {
     #("created_by", json.string(inv.created_by)),
     #("created_at_ms", json.int(inv.created_at_ms)),
     #("expires_at_ms", json.int(inv.expires_at_ms)),
-    #("use_count", json.int(inv.use_count)),
+    #("use_count", json.int(list.length(inv.used_by))),
+    #("used_by", json.array(inv.used_by, json.string)),
   ])
 }
 
@@ -732,7 +733,10 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
                   let next_invites =
                     list.map(w.invites, fn(i) {
                       case
-                        i.created_by == target_user_id
+                        {
+                          i.created_by == target_user_id
+                          || list.contains(i.used_by, target_user_id)
+                        }
                         && option.is_none(i.revoked_at_ms)
                       {
                         True -> Invite(..i, revoked_at_ms: Some(now))
@@ -801,7 +805,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
               created_at_ms: now,
               expires_at_ms: now + invite_ttl_ms,
               revoked_at_ms: None,
-              use_count: 0,
+              used_by: [],
             )
           let updated =
             Workspace(
@@ -840,7 +844,12 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
             False ->
               list.map(w.invites, fn(i) {
                 case i.id == inv.id {
-                  True -> Invite(..i, use_count: i.use_count + 1)
+                  True ->
+                    case list.contains(i.used_by, user_id) {
+                      True -> i
+                      False ->
+                        Invite(..i, used_by: list.append(i.used_by, [user_id]))
+                    }
                   False -> i
                 }
               })
@@ -1144,7 +1153,7 @@ fn invite_storage_json(inv: Invite) -> Json {
     #("created_at_ms", json.int(inv.created_at_ms)),
     #("expires_at_ms", json.int(inv.expires_at_ms)),
     #("revoked_at_ms", json.nullable(inv.revoked_at_ms, json.int)),
-    #("use_count", json.int(inv.use_count)),
+    #("used_by", json.array(inv.used_by, json.string)),
   ])
 }
 
@@ -1181,20 +1190,28 @@ fn invite_decoder() -> Decoder(Invite) {
     None,
     decode.optional(decode.int),
   )
-  use use_count_raw <- decode.optional_field(
-    "use_count",
-    None,
-    decode.optional(decode.int),
-  )
-  use legacy_used_by <- decode.optional_field(
+  use used_by_decoded <- decode.optional_field(
     "used_by",
-    None,
-    decode.optional(decode.string),
+    #(False, []),
+    decode.one_of(
+      decode.list(decode.string) |> decode.map(fn(xs) { #(False, xs) }),
+      or: [
+        decode.optional(decode.string)
+        |> decode.map(fn(opt) {
+          case opt {
+            // Legacy single-use invite that was already consumed before upgrade:
+            // keep it permanently revoked so it never resurrects as reusable.
+            Some(uid) -> #(True, [uid])
+            None -> #(False, [])
+          }
+        }),
+      ],
+    ),
   )
-  let use_count = case use_count_raw, legacy_used_by {
-    Some(n), _ if n >= 0 -> n
-    _, Some(_) -> 1
-    _, None -> 0
+  let #(legacy_consumed, used_by) = used_by_decoded
+  let eff_revoked = case legacy_consumed, revoked_at_ms {
+    True, None -> Some(created_at_ms)
+    _, existing -> existing
   }
   decode.success(Invite(
     id:,
@@ -1203,8 +1220,8 @@ fn invite_decoder() -> Decoder(Invite) {
     created_by:,
     created_at_ms:,
     expires_at_ms:,
-    revoked_at_ms:,
-    use_count:,
+    revoked_at_ms: eff_revoked,
+    used_by:,
   ))
 }
 

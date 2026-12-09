@@ -2129,9 +2129,11 @@ fn build_ws_tab_members(parent : view::View, app : App) -> Unit {
             <SectionLabel in={col} app={app} text="Active Invites" />
             for inv in detail.invites {
               let inv_id = inv.id
-              let inv_txt = if inv.use_count > 0L { "\{inv_id} · \{inv.use_count} joined" } else { inv_id }
               <ui::Row in={col} pad_y={s4} gap={s8} align={.Middle} rigid>
-                <Words text=>{inv_txt} size={t_sm} ink=>{pal(app).text_secondary} shrinks />
+                <Words text=>{inv_id} size={t_sm} ink=>{pal(app).text_secondary} shrinks />
+                if inv.use_count > 0L {
+                  <Words text=>{"\{inv.use_count} joined"} size={t_sm} ink=>{pal(app).text_quaternary} tabular />
+                }
                 <ui::Spacer />
                 <DsButton app={app} label=>{"Revoke"} size={.Xs} tone={.Secondary} on_press=>{app.revoke_workspace_invite(inv_id)} />
               </ui::Row>
