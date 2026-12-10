@@ -1,5 +1,6 @@
 -module(storage_s3_transport_test).
 -export([warmed_s3_connections_are_reused_test/0, dead_caller_retires_connection_test/0,
+         stale_idle_connections_are_replaced_test/0,
          response_framing_and_limits_test/0, tls_verifies_peer_and_hostname_test/0]).
 -include_lib("public_key/include/public_key.hrl").
 
@@ -41,6 +42,33 @@ dead_caller_retires_connection_test() ->
         receive {'DOWN', Ref, process, Writer, normal} -> ok end,
         2 = atomics:get(Counters, 1)
     end).
+
+stale_idle_connections_are_replaced_test() ->
+    lists:foreach(fun(Action) ->
+        with_keep_alive(fun(Url, Counters) ->
+            Old = run_conditional_put(Url, any),
+            Old ! {invalidate_idle, Action},
+            receive {invalidated, Old} -> ok after 2000 -> error(socket_not_invalidated) end,
+            _ = run_conditional_put(Url, Old),
+            2 = atomics:get(Counters, 1),
+            2 = atomics:get(Counters, 2)
+        end)
+    end, [fin, trailing_bytes]).
+
+run_conditional_put(Url, Previous) ->
+    Parent = self(),
+    Ref = make_ref(),
+    spawn_link(fun() -> Parent ! {Ref, put_object(Url)} end),
+    Client = receive
+                 {in_flight, Previous} -> error(stale_socket_reused);
+                 {in_flight, Pid} -> Pid;
+                 {Ref, Error} -> error({conditional_put_failed, Error})
+             after 2000 -> error(put_not_received)
+             end,
+    Client ! respond,
+    receive {Ref, {ok, {200, _, <<>>}}} -> Client
+    after 2000 -> error(conditional_put_failed)
+    end.
 
 with_keep_alive(Test) ->
     Counters = atomics:new(2, []),
@@ -120,14 +148,17 @@ accept(Listener, Counters, Test) ->
 serve(Socket, Counters, Test) ->
     case gen_tcp:recv(Socket, 0) of
         {ok, {http_request, 'PUT', _, {1, 1}}} ->
-            Size = content_length(Socket, 0),
-            ok = inet:setopts(Socket, [{packet, raw}]),
-            {ok, <<"data">>} = gen_tcp:recv(Socket, Size),
-            atomics:add(Counters, 2, 1),
-            Test ! {in_flight, self()},
-            respond(Socket, Counters, Test);
+            read_put(Socket, Counters, Test);
         {error, closed} -> ok
     end.
+
+read_put(Socket, Counters, Test) ->
+    Size = content_length(Socket, 0),
+    ok = inet:setopts(Socket, [{packet, raw}]),
+    {ok, <<"data">>} = gen_tcp:recv(Socket, Size),
+    atomics:add(Counters, 2, 1),
+    Test ! {in_flight, self()},
+    respond(Socket, Counters, Test).
 
 respond(Socket, Counters, Test) ->
     receive
@@ -135,7 +166,7 @@ respond(Socket, Counters, Test) ->
             ok = gen_tcp:send(Socket, <<"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
                                          "Connection: keep-alive\r\n\r\n">>),
             ok = inet:setopts(Socket, [{packet, http_bin}]),
-            serve(Socket, Counters, Test);
+            idle(Socket, Counters, Test);
         drop -> gen_tcp:close(Socket);
         send_partial ->
             ok = gen_tcp:send(Socket, <<"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\npa">>),
@@ -144,6 +175,21 @@ respond(Socket, Counters, Test) ->
         await_close ->
             {error, closed} = gen_tcp:recv(Socket, 0, 2000),
             Test ! {closed, self()}
+    end.
+
+idle(Socket, Counters, Test) ->
+    ok = inet:setopts(Socket, [{active, once}]),
+    receive
+        {http, Socket, {http_request, 'PUT', _, {1, 1}}} ->
+            read_put(Socket, Counters, Test);
+        {tcp_closed, Socket} -> ok;
+        {invalidate_idle, fin} ->
+            ok = gen_tcp:close(Socket),
+            Test ! {invalidated, self()};
+        {invalidate_idle, trailing_bytes} ->
+            ok = gen_tcp:send(Socket, <<"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n">>),
+            Test ! {invalidated, self()},
+            idle(Socket, Counters, Test)
     end.
 
 content_length(Socket, Size) ->
@@ -225,13 +271,19 @@ tls_verifies_peer_and_hostname_test() ->
     ok = file:write_file(File, Pem, [exclusive]),
     {ok, Listener} = ssl:listen(0, [{log_level, none} | tcp_options()] ++ Config),
     {ok, {_, Port}} = ssl:sockname(Listener),
-    Server = spawn_link(fun() -> serve_tls(Listener) end),
+    Accepted = atomics:new(1, []),
+    Server = spawn_link(fun() -> serve_tls(Listener, Accepted) end),
     Target = url(<<"https">>, <<"localhost">>, Port),
     try
         {error, nil} = request(get, Target),
         _ = public_key:cacerts_clear(),
         ok = public_key:cacerts_load(File),
         {ok, {200, _, <<"ok">>}} = request(get, Target),
+        {ok, {200, _, <<"ok">>}} = request(get, Target),
+        1 = atomics:get(Accepted, 1),
+        {error, nil} = request(get, <<Target/binary, "?unframed">>),
+        {ok, {200, _, <<"ok">>}} = request(get, Target),
+        2 = atomics:get(Accepted, 1),
         {error, nil} = request(get, url(<<"https">>, <<"127.0.0.1">>, Port))
     after
         ssl:close(Listener),
@@ -241,19 +293,29 @@ tls_verifies_peer_and_hostname_test() ->
         file:delete(File)
     end.
 
-serve_tls(Listener) ->
+serve_tls(Listener, Accepted) ->
     case ssl:transport_accept(Listener) of
         {ok, Pending} ->
             case ssl:handshake(Pending, 2000) of
                 {ok, Socket} ->
-                    {ok, {http_request, 'GET', _, {1, 1}}} = ssl:recv(Socket, 0, 2000),
-                    tls_headers(Socket),
-                    ssl:send(Socket, <<"HTTP/1.1 200 OK\r\nConnection: close\r\n",
-                                       "Content-Length: 2\r\n\r\nok">>),
-                    ssl:close(Socket);
+                    atomics:add(Accepted, 1, 1),
+                    tls_session(Socket);
                 {error, _} -> ok
             end,
-            serve_tls(Listener);
+            serve_tls(Listener, Accepted);
+        {error, closed} -> ok
+    end.
+
+tls_session(Socket) ->
+    case ssl:recv(Socket, 0, 2000) of
+        {ok, {http_request, 'GET', {abs_path, <<"/bucket/key?unframed">>}, {1, 1}}} ->
+            tls_headers(Socket),
+            ok = ssl:send(Socket, <<"HTTP/1.1 200 OK\r\n\r\ntruncated">>),
+            ssl:close(Socket);
+        {ok, {http_request, 'GET', _, {1, 1}}} ->
+            tls_headers(Socket),
+            ok = ssl:send(Socket, <<"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok">>),
+            tls_session(Socket);
         {error, closed} -> ok
     end.
 

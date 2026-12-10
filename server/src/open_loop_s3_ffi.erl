@@ -3,7 +3,7 @@
 -export([amz_date/0, request/6, start/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--define(IDLE_MS, 30000).
+-define(IDLE_MS, 10000).
 
 -record(pool, {idle, waiting = queue:new(), leased = #{}}).
 
@@ -24,6 +24,10 @@ request(Method, Url, Headers, Body, ConnectMs, RequestMs) ->
         gen_server:cast(Pool, {checkin, Owner, Ticket, keep}),
         Result
     catch
+        exit:{timeout, _} ->
+            logger:warning("S3 transport failure: timeout"),
+            gen_server:cast(Pool, {checkin, Owner, Ticket, discard}),
+            {error, nil};
         _:_ ->
             gen_server:cast(Pool, {checkin, Owner, Ticket, discard}),
             {error, nil}

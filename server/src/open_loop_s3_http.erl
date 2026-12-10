@@ -23,7 +23,7 @@ exchange(Connection, Method, Url, Headers, Body, ConnectMs, Deadline) ->
         Socket = connection(Connection, Origin, ConnectDeadline),
         transmit(Socket, Origin, Method, Request, Deadline)
     catch
-        _:_ -> close(Connection), {{error, nil}, none}
+        _:Reason -> close(Connection), failure(Reason)
     end.
 
 request(Method, Origin, Target, Headers, Body) ->
@@ -58,7 +58,14 @@ authority({Scheme, Host, Port}) ->
 default_port(<<"http">>) -> 80;
 default_port(<<"https">>) -> 443.
 
-connection({Origin, Socket}, Origin, _) -> Socket;
+connection({Origin, Socket}, Origin, Deadline) ->
+    %% Pending bytes cannot belong to a request we have yet to send.
+    case recv(Socket, 0, 0) of
+        {error, timeout} -> Socket;
+        _ ->
+            close_socket(Socket),
+            connect(Origin, Deadline)
+    end;
 connection(Old, Origin, Deadline) ->
     close(Old),
     connect(Origin, Deadline).
@@ -104,7 +111,7 @@ transmit(Socket, Origin, Method, Request, Deadline) ->
         end,
         {{ok, {Status, Headers, Body}}, Next}
     catch
-        _:_ -> close_socket(Socket), {{error, nil}, none}
+        _:Reason -> close_socket(Socket), failure(Reason)
     end.
 
 response_headers(Reader) ->
@@ -128,12 +135,21 @@ header_packet(Type, #reader{header_bytes = Budget} = Reader) ->
     {Packet, Tail#reader{header_bytes = Budget - Consumed}}.
 
 packet(Type, #reader{buffer = Buffer, socket = Socket, deadline = Deadline} = Reader, Limit) ->
-    case erlang:decode_packet(Type, Buffer, [{packet_size, Limit}]) of
-        {ok, Packet, Rest} when byte_size(Buffer) - byte_size(Rest) =< Limit ->
-            {Packet, Reader#reader{buffer = Rest}, byte_size(Buffer) - byte_size(Rest)};
-        {more, _} when byte_size(Buffer) < Limit ->
+    %% Allow a lookahead byte for the parser without counting it as header data.
+    Prefix = binary:part(Buffer, 0, min(byte_size(Buffer), Limit + 1)),
+    case erlang:decode_packet(Type, Prefix, []) of
+        {ok, Packet, Rest} ->
+            Consumed = byte_size(Prefix) - byte_size(Rest),
+            case Consumed =< Limit of
+                true ->
+                    <<_:Consumed/binary, Tail/binary>> = Buffer,
+                    {Packet, Reader#reader{buffer = Tail}, Consumed};
+                false -> error(headers_too_large)
+            end;
+        {more, _} when byte_size(Buffer) =< Limit ->
             {ok, Data} = recv(Socket, 0, time_left(Deadline)),
             packet(Type, Reader#reader{buffer = <<Buffer/binary, Data/binary>>}, Limit);
+        {more, _} -> error(headers_too_large);
         _ -> error(invalid_http_packet)
     end.
 
@@ -144,10 +160,10 @@ response_body(_, _, Headers, Reader) ->
     Lengths = values(<<"content-length">>, Headers),
     case {tokens(<<"transfer-encoding">>, Headers), Lengths} of
         {[<<"chunked">>], []} -> chunks(Reader, 0, []);
-        {[], []} -> {until_close(Reader, [], 0), false};
+        {[], []} -> close_delimited(Reader);
         {[], [Length | _]} ->
             Size = unsigned(Length, 10),
-            true = Size =< ?BODY_LIMIT,
+            check_body_size(Size),
             true = lists:all(fun(Value) -> unsigned(Value, 10) =:= Size end, Lengths),
             {Body, Tail} = take(Reader, Size),
             {Body, Tail#reader.buffer =:= <<>>};
@@ -184,13 +200,32 @@ take(#reader{socket = Socket, deadline = Deadline, buffer = Buffer} = Reader, Si
     {ok, Data} = recv(Socket, Size - byte_size(Buffer), time_left(Deadline)),
     {<<Buffer/binary, Data/binary>>, Reader#reader{buffer = <<>>}}.
 
+close_delimited(#reader{socket = {tls, _}}) -> error(invalid_http_framing);
+close_delimited(Reader) -> {until_close(Reader, [], 0), false}.
+
 until_close(#reader{socket = Socket, deadline = Deadline, buffer = Buffer} = Reader, Acc, Total) ->
     Size = Total + byte_size(Buffer),
-    true = Size =< ?BODY_LIMIT,
+    check_body_size(Size),
     case recv(Socket, 0, time_left(Deadline)) of
         {ok, Data} -> until_close(Reader#reader{buffer = Data}, [Buffer | Acc], Size);
-        {error, closed} -> iolist_to_binary(lists:reverse([Buffer | Acc]))
+        {error, closed} -> iolist_to_binary(lists:reverse([Buffer | Acc]));
+        {error, Reason} -> error({network, Reason})
     end.
+
+check_body_size(Size) when Size =< ?BODY_LIMIT -> ok;
+check_body_size(_) -> error(body_too_large).
+
+failure(Reason) ->
+    logger:warning("S3 transport failure: ~p", [failure_category(Reason)]),
+    {{error, nil}, none}.
+
+failure_category(headers_too_large) -> headers_too_large;
+failure_category(body_too_large) -> body_too_large;
+failure_category(timeout) -> timeout;
+failure_category({badmatch, {error, Reason}}) -> failure_category({network, Reason});
+failure_category({network, timeout}) -> timeout;
+failure_category({network, _}) -> network_error;
+failure_category(_) -> protocol_error.
 
 values(Name, Headers) -> [Value || {Key, Value} <- Headers, Key =:= Name].
 
