@@ -23,7 +23,7 @@ const health_probe_ttl_ms = 5000
 // Keep contention retries within the shortest worker request budget.
 const child_write_budget_ms = 3000
 
-const child_directories = [
+pub const child_directories = [
   "signals",
   "suggestions",
   "solutions",
@@ -230,17 +230,24 @@ fn upgrade_loop(
   case root.legacy_children_imported && !migrated {
     True -> Ok(False)
     False -> {
-      use root <- result.try(import_legacy_children(storage, path, root))
+      let deadline = loop_fence.publication_deadline()
+      use root <- result.try(import_legacy_children(
+        storage,
+        path,
+        root,
+        deadline,
+      ))
       let upgraded = case migrated {
         True -> Loop(..loop, schema_version: model.current_schema_version)
         False -> loop
       }
       use _ <- result.map(
-        loop_fence.write(
+        loop_fence.write_before(
           storage,
           path,
           object.etag,
           loop_fence.Root(..root, loop: upgraded),
+          deadline,
         )
         |> result.map_error(storage_error),
       )
@@ -253,6 +260,7 @@ fn import_legacy_children(
   storage: Storage,
   path: String,
   root: loop_fence.Root,
+  deadline_ms: Int,
 ) -> Result(loop_fence.Root, StoreError) {
   use expected_path <- result.try(loop_path(root.loop.id))
   use _ <- result.try(case expected_path == path {
@@ -276,7 +284,12 @@ fn import_legacy_children(
                   storage.read_listed(entry) |> result.map_error(storage_error),
                 )
                 use version <- result.map(
-                  loop_fence.stage_version(storage, root.loop.id, object.bytes)
+                  loop_fence.stage_version(
+                    storage,
+                    root.loop.id,
+                    object.bytes,
+                    deadline_ms,
+                  )
                   |> result.map_error(storage_error),
                 )
                 dict.insert(children, entry.path, version)
@@ -458,6 +471,7 @@ pub fn replace_loop(
     True if storage.mode == "local" && previous == next && children == [] ->
       Ok(next)
     True -> {
+      let deadline = loop_fence.publication_deadline()
       use root <- result.try(
         list.try_fold(children, root, fn(root, child) {
           use id <- result.try(check_id(child.id))
@@ -472,11 +486,18 @@ pub fn replace_loop(
             root,
             key,
             json.to_string(child.payload),
+            deadline,
           )
           |> result.map_error(storage_error)
         }),
       )
-      loop_fence.write(storage, path, etag, loop_fence.update_loop(root, next))
+      loop_fence.write_before(
+        storage,
+        path,
+        etag,
+        loop_fence.update_loop(root, next),
+        deadline,
+      )
       |> result.map_error(storage_error)
       |> result.replace(next)
     }
@@ -602,24 +623,25 @@ fn list_paths(
   case paths {
     Error(error) -> #(Error(error), 0)
     Ok(paths) -> {
-      let #(items, skipped) =
+      let #(items, skipped, missing_version) =
         paths
         |> port.map_reads(fn(target) {
-          let #(path, object) = case target {
-            Listed(entry) -> #(entry.path, storage.read_listed(entry))
-            Version(path) -> #(path, storage.read_object(path))
+          let #(path, object, version) = case target {
+            Listed(entry) -> #(entry.path, storage.read_listed(entry), False)
+            Version(path) -> #(path, storage.read_object(path), True)
           }
           let decoded =
             object
             |> result.map_error(storage_error)
             |> result.try(fn(object) { decode_object(object.bytes, decoder) })
-          #(path, decoded)
+          #(path, decoded, version)
         })
-        |> list.fold(#([], 0), fn(acc, item) {
+        |> list.fold(#([], 0, False), fn(acc, item) {
           case item {
-            #(_, Ok(item)) -> #([item, ..acc.0], acc.1)
-            #(_, Error(NotFound)) -> acc
-            #(path, Error(error)) -> {
+            #(_, Ok(item), _) -> #([item, ..acc.0], acc.1, acc.2)
+            #(_, Error(NotFound), False) -> acc
+            #(_, Error(NotFound), True) -> #(acc.0, acc.1, True)
+            #(path, Error(error), _) -> {
               logging.log(
                 logging.Warning,
                 "skipping unreadable store file "
@@ -627,11 +649,17 @@ fn list_paths(
                   <> ": "
                   <> string.inspect(error),
               )
-              #(acc.0, acc.1 + 1)
+              #(acc.0, acc.1 + 1, acc.2)
             }
           }
         })
-      #(Ok(list.reverse(items)), skipped)
+      case missing_version {
+        True -> #(
+          Error(IoError("Loop snapshot version is unavailable")),
+          skipped,
+        )
+        False -> #(Ok(list.reverse(items)), skipped)
+      }
     }
   }
 }

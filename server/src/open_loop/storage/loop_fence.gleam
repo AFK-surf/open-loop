@@ -21,11 +21,12 @@ pub type Root {
     children: Dict(String, String),
     effects: Dict(String, Int),
     legacy_children_imported: Bool,
+    version_fence: Option(String),
   )
 }
 
 pub fn new(loop: Loop) -> Root {
-  Root(loop, None, dict.new(), dict.new(), True)
+  Root(loop, None, dict.new(), dict.new(), True, None)
 }
 
 pub fn read(
@@ -69,6 +70,11 @@ pub fn decoder_for(loop_decoder: decode.Decoder(Loop)) -> decode.Decoder(Root) {
     False,
     decode.bool,
   )
+  use version_fence <- decode.optional_field(
+    "_version_fence",
+    None,
+    decode.optional(decode.string),
+  )
   use loop <- decode.then(loop_decoder)
   decode.success(Root(
     loop:,
@@ -76,6 +82,7 @@ pub fn decoder_for(loop_decoder: decode.Decoder(Loop)) -> decode.Decoder(Root) {
     children:,
     effects:,
     legacy_children_imported:,
+    version_fence:,
   ))
 }
 
@@ -88,11 +95,24 @@ pub fn write(
   storage.put_if_match(path, etag, encode(root)) |> result.replace(Nil)
 }
 
+pub fn write_before(
+  storage: Storage,
+  path: String,
+  etag: String,
+  root: Root,
+  deadline_ms: Int,
+) -> Result(Nil, StorageError) {
+  let bytes = encode(root)
+  use _ <- result.try(within_deadline(deadline_ms))
+  storage.put_if_match(path, etag, bytes) |> result.replace(Nil)
+}
+
 pub fn encode(root: Root) -> BitArray {
   let payload =
     json.object([
       #("_lease_owner", json.nullable(root.owner, json.string)),
       #("_legacy_children_imported", json.bool(root.legacy_children_imported)),
+      #("_version_fence", json.nullable(root.version_fence, json.string)),
       #(
         "_child_versions",
         json.dict(root.children, fn(key) { key }, json.string),
@@ -137,9 +157,12 @@ pub fn write_child(
   let payload = json.to_string(value)
   use #(root, etag) <- result.try(read(storage, loop_path))
   use _ <- result.try(check_owner(root, owner))
-  use version <- result.try(
-    stage_version(storage, root.loop.id, <<payload:utf8>>),
-  )
+  use version <- result.try(stage_version(
+    storage,
+    root.loop.id,
+    <<payload:utf8>>,
+    deadline_ms,
+  ))
   publish_child(
     storage,
     loop_path,
@@ -164,9 +187,8 @@ fn publish_child(
   deadline_ms: Int,
   backoff_ms: Int,
 ) -> Result(Nil, StorageError) {
-  use _ <- result.try(within_deadline(deadline_ms))
   let updated = Root(..root, children: dict.insert(root.children, key, version))
-  case write(storage, path, etag, updated) {
+  case write_before(storage, path, etag, updated, deadline_ms) {
     Error(port.PreconditionFailed) -> {
       let remaining = deadline_ms - monotonic_ms()
       use _ <- result.try(case remaining > 0 {
@@ -178,7 +200,10 @@ fn publish_child(
       use _ <- result.try(check_owner(current, owner))
       // Changes elsewhere in the root can be preserved. A concurrent
       // version of this child must not be overwritten by a stale retry.
-      case dict.get(current.children, key) == dict.get(root.children, key) {
+      case
+        current.version_fence == root.version_fence
+        && dict.get(current.children, key) == dict.get(root.children, key)
+      {
         True ->
           publish_child(
             storage,
@@ -205,6 +230,30 @@ fn within_deadline(deadline_ms: Int) -> Result(Nil, StorageError) {
   }
 }
 
+pub fn publication_deadline() -> Int {
+  monotonic_ms() + port.operation_timeout_ms
+}
+
+/// Publication may start one final CAS before its deadline. Reserve another
+/// full storage operation for that CAS and two more for timestamp margin.
+pub fn reclamation_grace_ms() -> Int {
+  4 * port.operation_timeout_ms
+}
+
+/// Break the ETag of any publisher that could still introduce an old version.
+pub fn fence_reclamation(
+  storage: Storage,
+  path: String,
+  root: Root,
+  etag: String,
+) -> Result(String, StorageError) {
+  storage.put_if_match(
+    path,
+    etag,
+    encode(Root(..root, version_fence: Some(random_hex(16)))),
+  )
+}
+
 fn check_owner(root: Root, owner: Option(String)) -> Result(Nil, StorageError) {
   case owner {
     Some(token) -> check(root, token)
@@ -218,10 +267,14 @@ pub fn stage_child(
   root: Root,
   key: String,
   payload: String,
+  deadline_ms: Int,
 ) -> Result(Root, StorageError) {
-  use version <- result.map(
-    stage_version(storage, root.loop.id, <<payload:utf8>>),
-  )
+  use version <- result.map(stage_version(
+    storage,
+    root.loop.id,
+    <<payload:utf8>>,
+    deadline_ms,
+  ))
   Root(..root, children: dict.insert(root.children, key, version))
 }
 
@@ -229,10 +282,16 @@ pub fn stage_version(
   storage: Storage,
   loop_id: String,
   payload: BitArray,
+  deadline_ms: Int,
 ) -> Result(String, StorageError) {
-  let version = "loop_versions/" <> loop_id <> "/" <> random_hex(16) <> ".json"
+  use _ <- result.try(within_deadline(deadline_ms))
+  let version = version_directory(loop_id) <> "/" <> random_hex(16) <> ".json"
   use _ <- result.map(storage.put_if_none_match(version, payload))
   version
+}
+
+pub fn version_directory(loop_id: String) -> String {
+  "loop_versions/" <> loop_id
 }
 
 /// Reserve the attempt before calling a provider. An ambiguous delivery can

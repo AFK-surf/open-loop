@@ -39,6 +39,7 @@ import open_loop/registry
 import open_loop/storage/local_fs
 import open_loop/storage/loop_fence
 import open_loop/storage/port as storage_port
+import open_loop/storage/reclaimer
 import open_loop/storage/s3
 import open_loop/store
 import open_loop/vcs
@@ -84,6 +85,54 @@ pub fn exhausted_child_cas_returns_http_conflict_test() {
     )
   assert response.status == 409
   assert store.list_suggestions(ctx.store, loop.id) == Ok([])
+  let _ = remove_dir_erl(root)
+}
+
+pub fn loop_api_responses_are_identical_after_reclamation_test() {
+  let #(ctx, root) = start_test_ctx(None)
+  let storage = local_fs.new(root)
+  let loop = sample_loop()
+  assert store.put_loop(ctx.store, loop) == Ok(loop)
+  let old =
+    model.Signal(
+      "signal_gc",
+      loop.id,
+      "manual",
+      "Observed",
+      Some(1),
+      dict.new(),
+      "info",
+      1,
+    )
+  let current = model.Signal(..old, metric_value: Some(2))
+  assert store.put_signal(ctx.store, old) == Ok(old)
+  let assert Ok(reader) = store.start_with_storage(storage, None)
+  let assert Ok(snapshot) = store.get_loop_snapshot(reader, loop.id)
+  assert store.put_signal(ctx.store, current) == Ok(current)
+
+  let path = "/api/v1/loops/" <> loop.id
+  let read = fn() {
+    list.map(
+      ["", "/signals", "/suggestions", "/solutions", "/runs", "/reflections"],
+      fn(suffix) {
+        let response = http_req(ctx, ghttp.Get, path <> suffix, "", [])
+        assert response.status == 200
+        simulate.read_body(response)
+      },
+    )
+  }
+  let before = read()
+  let assert Ok([first, second]) =
+    storage.list(loop_fence.version_directory(loop.id))
+  let now =
+    int.max(first.mtime_ms, second.mtime_ms)
+    + loop_fence.reclamation_grace_ms()
+    + 1
+  let assert Ok(Some(plan)) = reclaimer.plan_loop(storage, loop.id, now)
+  let assert Ok(#(_, 1)) = reclaimer.delete_batch(storage, plan)
+  assert read() == before
+  assert store.snapshot_children(reader, snapshot)
+    == Error(store.IoError("Loop snapshot version is unavailable"))
   let _ = remove_dir_erl(root)
 }
 
