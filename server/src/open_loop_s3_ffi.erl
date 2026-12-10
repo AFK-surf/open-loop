@@ -1,53 +1,121 @@
 -module(open_loop_s3_ffi).
--export([amz_date/0, request/7]).
+-behaviour(gen_server).
+-export([amz_date/0, request/6, start/1]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+
+-define(IDLE_MS, 10000).
+
+-record(pool, {idle, waiting = queue:new(), leased = #{}}).
 
 amz_date() ->
     {{Y, M, D}, {H, Min, S}} = calendar:universal_time(),
     iolist_to_binary(io_lib:format("~4..0B~2..0B~2..0BT~2..0B~2..0B~2..0BZ",
                                   [Y, M, D, H, Min, S])).
 
-request(Method, Url, SignedHeaders, Body, ConnectMs, RequestMs, MaxSessions) ->
+request(Method, Url, Headers, Body, ConnectMs, RequestMs) ->
+    Deadline = now_ms() + RequestMs,
+    Pool = whereis(?MODULE),
+    Owner = self(),
+    Ticket = make_ref(),
     try
-        ok = ensure_profile(MaxSessions),
-        Address = binary_to_list(Url),
-        Headers = [{binary_to_list(K), binary_to_list(V)} || {K, V} <- SignedHeaders],
-        Request = case Method of
-            put -> {Address, Headers, "application/octet-stream", Body};
-            _ -> {Address, Headers}
-        end,
-        Options = [{timeout, RequestMs}, {connect_timeout, ConnectMs}, {autoredirect, false}]
-            ++ tls(Url),
-        case httpc:request(Method, Request, Options, [{body_format, binary}], open_loop_s3) of
-            {ok, {{_, Status, _}, ResponseHeaders, ResponseBody}} ->
-                {ok, {Status, [{list_to_binary(string:lowercase(K)), list_to_binary(V)}
-                               || {K, V} <- ResponseHeaders], ResponseBody}};
-            {error, _Reason} -> {error, nil}
-        end
+        {ok, Slot} = gen_server:call(Pool, {checkout, Ticket, Deadline}, RequestMs),
+        Result = gen_server:call(Slot, {exchange, Method, Url, Headers, Body, ConnectMs, Deadline},
+                                 max(0, Deadline - now_ms())),
+        gen_server:cast(Pool, {checkin, Owner, Ticket, keep}),
+        Result
     catch
-        %% OTP errors can contain the entire original request.
-        _:_ -> {error, nil}
+        exit:{timeout, _} ->
+            logger:warning("S3 transport failure: timeout"),
+            gen_server:cast(Pool, {checkin, Owner, Ticket, discard}),
+            {error, nil};
+        _:_ ->
+            gen_server:cast(Pool, {checkin, Owner, Ticket, discard}),
+            {error, nil}
     end.
 
-ensure_profile(MaxSessions) ->
-    case whereis(httpc_open_loop_s3) of
-        undefined ->
-            {ok, _} = application:ensure_all_started(inets),
-            case inets:start(httpc, [{profile, open_loop_s3}]) of
-                {ok, _} -> ok;
-                {error, {already_started, _}} -> ok
+start(Size) ->
+    case gen_server:start_link({local, ?MODULE}, ?MODULE, {pool, Size}, []) of
+        {ok, Pid} -> {ok, {started, Pid, nil}};
+        {error, Reason} ->
+            {error, {init_failed, iolist_to_binary(io_lib:format("~p", [Reason]))}}
+    end.
+
+init({pool, Size}) ->
+    process_flag(trap_exit, true),
+    {ok, #pool{idle = lists:duplicate(Size, unstarted)}};
+init(slot) ->
+    {ok, none}.
+
+handle_call({checkout, Ticket, Deadline}, From, #pool{idle = [Slot | Idle]} = State) ->
+    {noreply, lend(Slot, {From, Ticket, Deadline}, State#pool{idle = Idle})};
+handle_call({checkout, Ticket, Deadline}, From, #pool{waiting = Waiting} = State) ->
+    {noreply, State#pool{waiting = queue:in({From, Ticket, Deadline}, Waiting)}};
+handle_call({exchange, Method, Url, Headers, Body, ConnectMs, Deadline}, _, Connection) ->
+    {Result, Next} = open_loop_s3_http:exchange(Connection, Method, Url, Headers, Body,
+                                               ConnectMs, Deadline),
+    {reply, Result, Next, idle_timeout(Next)}.
+
+handle_cast({checkin, Owner, Ticket, Disposition}, #pool{leased = Leased} = State) ->
+    case maps:find(Owner, Leased) of
+        {ok, {Ticket, Monitor, Slot}} ->
+            demonitor(Monitor, [flush]),
+            Next = State#pool{leased = maps:remove(Owner, Leased)},
+            case Disposition of
+                keep -> {noreply, return_slot(Slot, Next)};
+                discard ->
+                    exit(Slot, kill),
+                    {noreply, Next}
+            end;
+        _ -> {noreply, State}
+    end.
+
+handle_info({'DOWN', Monitor, process, Owner, _}, #pool{leased = Leased} = State) ->
+    case maps:find(Owner, Leased) of
+        {ok, {_, Monitor, Slot}} ->
+            %% This process owns the socket. Never give the next caller a
+            %% connection on which the previous caller may still have a reply.
+            exit(Slot, kill),
+            {noreply, State#pool{leased = maps:remove(Owner, Leased)}};
+        _ -> {noreply, State}
+    end;
+handle_info({'EXIT', Slot, _}, #pool{idle = Idle, leased = Leased} = State) ->
+    Remaining = maps:filter(fun
+        (_, {_, Monitor, Pid}) when Pid =:= Slot -> demonitor(Monitor, [flush]), false;
+        (_, _) -> true
+    end, Leased),
+    Next = State#pool{idle = lists:delete(Slot, Idle), leased = Remaining},
+    {noreply, return_slot(unstarted, Next)};
+handle_info(timeout, Connection) ->
+    open_loop_s3_http:close(Connection),
+    {noreply, none}.
+
+terminate(_, #pool{}) -> ok;
+terminate(_, Connection) -> open_loop_s3_http:close(Connection).
+
+lend(Slot, {{Owner, _} = From, Ticket, Deadline}, #pool{leased = Leased} = State) ->
+    case Deadline > now_ms() andalso is_process_alive(Owner) of
+        true ->
+            Pid = case Slot of
+                unstarted ->
+                    {ok, Started} = gen_server:start_link(?MODULE, slot, []),
+                    Started;
+                _ -> Slot
             end,
-            httpc:set_options([{max_sessions, MaxSessions}, {max_keep_alive_length, 16},
-                               {keep_alive_timeout, 30000}], open_loop_s3);
-        _ -> ok
+            Monitor = monitor(process, Owner),
+            gen_server:reply(From, {ok, Pid}),
+            State#pool{leased = Leased#{Owner => {Ticket, Monitor, Pid}}};
+        false ->
+            gen_server:reply(From, {error, timeout}),
+            return_slot(Slot, State)
     end.
 
-tls(<<"https://", _/binary>> = Url) ->
-    {ok, _} = application:ensure_all_started(ssl),
-    #{host := Host} = uri_string:parse(binary_to_list(Url)),
-    [{ssl, [{verify, verify_peer},
-            {cacerts, public_key:cacerts_get()},
-            {server_name_indication, Host},
-            {customize_hostname_check,
-             [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]},
-            {depth, 10}]}];
-tls(_) -> [].
+return_slot(Slot, #pool{idle = Idle, waiting = Waiting} = State) ->
+    case queue:out(Waiting) of
+        {empty, _} -> State#pool{idle = [Slot | Idle]};
+        {{value, Next}, Rest} -> lend(Slot, Next, State#pool{waiting = Rest})
+    end.
+
+idle_timeout(none) -> infinity;
+idle_timeout(_) -> ?IDLE_MS.
+
+now_ms() -> erlang:monotonic_time(millisecond).

@@ -30,6 +30,7 @@ import open_loop/registry
 import open_loop/smoke
 import open_loop/storage/config as storage_config
 import open_loop/storage/port as storage_port
+import open_loop/storage/s3
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
@@ -140,18 +141,11 @@ fn start_server() -> Nil {
     Ok(storage) -> storage
     Error(error) -> fail("invalid storage configuration: " <> error)
   }
-  case storage.mode {
-    "s3" ->
-      case storage.test_connection() {
-        Ok(_) -> Nil
-        Error(error) ->
-          fail("S3 storage startup check failed: " <> string.inspect(error))
-      }
-    _ -> Nil
-  }
-
   let application =
     supervision.supervisor(fn() {
+      // This root child is temporary. Its startup check runs once per server,
+      // before its own supervised children can start or restart.
+      check_storage_at_startup(storage)
       start_application(
         bind,
         port,
@@ -169,6 +163,7 @@ fn start_server() -> Nil {
     // The application's migration reads can fill the cache immediately.
     // Restarting the cache leaves the application subtree running.
     |> supervisor.add(storage_port.cache_supervised())
+    |> supervisor.add(s3.transport_supervised())
     |> supervisor.add(application)
     |> supervisor.start
   {
@@ -185,6 +180,18 @@ fn start_server() -> Nil {
       halt(1)
     }
     Error(err) -> fail("cannot start supervision tree: " <> string.inspect(err))
+  }
+}
+
+fn check_storage_at_startup(storage: storage_port.Storage) -> Nil {
+  case storage.mode {
+    "s3" ->
+      case storage.test_connection() {
+        Ok(_) -> Nil
+        Error(error) ->
+          fail("S3 storage startup check failed: " <> string.inspect(error))
+      }
+    _ -> Nil
   }
 }
 

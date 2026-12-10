@@ -1,6 +1,7 @@
 import gleam/bit_array
 import gleam/dict
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -231,6 +232,68 @@ pub fn s3_cached_reads_revalidate_and_reuse_list_etags_test() {
   let raw = json.to_string(model.loop_to_json(latest))
   let assert Ok(_) = other.write_atomic(path, <<raw:utf8>>)
   assert store.get_loop(st, loop.id) == Ok(latest)
+  s3_loopback.stop(server)
+}
+
+pub fn s3_distinct_loop_writes_keep_request_count_test() {
+  let #(server, endpoint) = s3_loopback.start(1000)
+  let storage = s3_loopback.storage(endpoint, "concurrent-writes")
+  let assert Ok(st) = store.start_with_storage(storage, None)
+  let loops =
+    list.repeat(Nil, 16)
+    |> list.index_map(fn(_, i) {
+      let loop = sample_loop("ws_local")
+      let loop = model.Loop(..loop, id: "loop_" <> int.to_string(i))
+      assert store.put_loop(st, loop) == Ok(loop)
+      loop.id
+    })
+  let write = fn(id, signal_id, value) {
+    let assert Ok(previous) = store.get_loop(st, id)
+    let next = model.Loop(..previous, current_value: value)
+    let child =
+      model.Signal(
+        signal_id,
+        id,
+        "manual",
+        "Observed",
+        Some(value),
+        dict.new(),
+        "info",
+        1,
+      )
+    store.replace_loop(st, previous, next, [store.signal_write(child)])
+  }
+
+  let before = s3_loopback.requests(server)
+  list.each(loops, fn(id) {
+    assert result.is_ok(write(id, "serial", 12))
+  })
+  let serial_requests = s3_loopback.requests(server) - before
+  assert serial_requests == 4 * list.length(loops)
+
+  let ready = process.new_subject()
+  let results = process.new_subject()
+  list.each(loops, fn(id) {
+    let _ =
+      process.spawn(fn() {
+        let gate = process.new_subject()
+        process.send(ready, gate)
+        let assert Ok(Nil) = process.receive(gate, 5000)
+        process.send(results, write(id, "parallel", 13))
+      })
+    Nil
+  })
+  let gates =
+    list.map(loops, fn(_) {
+      let assert Ok(gate) = process.receive(ready, 5000)
+      gate
+    })
+  let before = s3_loopback.requests(server)
+  list.each(gates, fn(gate) { process.send(gate, Nil) })
+  list.each(loops, fn(_) {
+    let assert Ok(Ok(_)) = process.receive(results, 5000)
+  })
+  assert s3_loopback.requests(server) - before == serial_requests
   s3_loopback.stop(server)
 }
 
