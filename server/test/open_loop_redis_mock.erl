@@ -2,7 +2,7 @@
 -module(open_loop_redis_mock).
 -behaviour(gen_server).
 -include_lib("public_key/include/public_key.hrl").
--export([start/1, stop/1, drop_clients/1, available/2, advance/2, flush_all/1, command_status_redacted/2, verify_resp/0, verify_tls/0]).
+-export([start/1, stop/1, drop_clients/1, available/2, advance/2, flush_all/1, lease_requests/1, command_status_redacted/2, verify_resp/0, verify_tls/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 start(Auth) ->
@@ -73,12 +73,15 @@ init(Auth) ->
     {ok, Port} = inet:port(Listen),
     init_listener({tcp, Listen}, Port, Auth).
 
+lease_requests(Mock) -> gen_server:call(Mock, lease_requests).
+
 init_listener(Listen, Port, Auth) ->
     Server = self(),
     spawn_link(fun() -> accept(Listen, Server) end),
     {ok, #{listen => Listen, port => Port, auth => Auth, available => true,
-           clients => #{}, keys => #{}, offset => 0}}.
+           clients => #{}, keys => #{}, offset => 0, lease_requests => {0, 0}}}.
 
+handle_call(lease_requests, _, #{lease_requests := Counts} = State) -> {reply, Counts, State};
 handle_call(port, _, #{port := Port} = State) -> {reply, Port, State};
 handle_call({available, Value}, _, State) -> {reply, nil, State#{available := Value}};
 handle_call({advance, Ms}, _, #{offset := Offset} = State) ->
@@ -97,10 +100,22 @@ handle_call({command, _, _}, _, #{available := false} = State) ->
 handle_call({command, Pid, Parts}, _, #{clients := Clients} = State) ->
     case maps:find(Pid, Clients) of
         {ok, Client} ->
-            {Response, Next} = command(Parts, Pid, Client, State),
+            {Response, Next} = command(Parts, Pid, Client, count_lease_request(Parts, State)),
             {reply, Response, Next};
         error -> {reply, disconnect, State}
     end.
+
+count_lease_request([Command, Key | Args], #{lease_requests := {Scans, Attempts}} = State) ->
+    case {Command, binary:match(Key, <<":lease:loop:">>)} of
+        {<<"MGET">>, {_, _}} -> State#{lease_requests := {Scans + 1, Attempts}};
+        {<<"SET">>, {_, _}} ->
+            case lists:member(<<"NX">>, Args) of
+                true -> State#{lease_requests := {Scans, Attempts + 1}};
+                false -> State
+            end;
+        _ -> State
+    end;
+count_lease_request(_, State) -> State.
 
 handle_cast(_, State) -> {noreply, State}.
 handle_info({'DOWN', _, process, Pid, _}, #{clients := Clients} = State) ->

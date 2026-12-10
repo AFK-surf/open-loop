@@ -109,6 +109,7 @@ pub type Failure {
   Conflict(String)
   InternalError(String)
   Unavailable(String)
+  OutcomeUnknown(String)
 }
 
 pub type OpResult {
@@ -2094,7 +2095,15 @@ fn run_loop_create(
     )
     |> model.sync_primary_fields
   use saved <- result.try(
-    store.put_loop(ctx.store, loop) |> result.map_error(map_store_error),
+    store.put_loop(ctx.store, loop)
+    |> result.map_error(fn(error) {
+      case error {
+        store.IoError("storage permission denied") -> map_store_error(error)
+        store.IoError(_) ->
+          OutcomeUnknown("storage did not confirm Loop creation")
+        _ -> map_store_error(error)
+      }
+    }),
   )
   case saved.cadence_ms > 0 {
     True -> registry.discover(ctx.registry, saved.id)
@@ -2258,12 +2267,7 @@ fn run_loop_update(
       monoid_model:,
       monoid_preset:,
     )
-  use w <- result.try(
-    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
-  )
-  use saved <- result.try(
-    worker.update_loop(w, patch) |> result.map_error(map_worker_error),
-  )
+  use saved <- result.try(run_on_worker(ctx, id, worker.update_loop(_, patch)))
   Ok(OpResult(
     status: 200,
     body: json.object([#("loop", model.loop_to_json(saved))]),
@@ -2319,10 +2323,7 @@ fn run_loop_pause(
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, id))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
-  )
-  use saved <- result.try(worker.pause(w) |> result.map_error(map_worker_error))
+  use saved <- result.try(run_on_worker(ctx, id, worker.pause))
   Ok(OpResult(
     status: 200,
     body: json.object([#("loop", model.loop_to_json(saved))]),
@@ -2335,12 +2336,7 @@ fn run_loop_resume(
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, id))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
-  )
-  use saved <- result.try(
-    worker.resume(w) |> result.map_error(map_worker_error),
-  )
+  use saved <- result.try(run_on_worker(ctx, id, worker.resume))
   Ok(OpResult(
     status: 200,
     body: json.object([#("loop", model.loop_to_json(saved))]),
@@ -2353,12 +2349,7 @@ fn run_loop_advance(
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, id))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
-  )
-  use outcome <- result.try(
-    worker.advance(w) |> result.map_error(map_worker_error),
-  )
+  use outcome <- result.try(run_on_worker(ctx, id, worker.advance))
   Ok(OpResult(
     status: 200,
     body: json.object([
@@ -2385,12 +2376,7 @@ fn run_loop_rebind_chat(
   use _ <- result.try(require_not_scoped_mcp(ctx))
   use id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, id))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, id) |> result.map_error(map_worker_error),
-  )
-  use saved <- result.try(
-    worker.rebind_chat(w) |> result.map_error(map_worker_error),
-  )
+  use saved <- result.try(run_on_worker(ctx, id, worker.rebind_chat))
   Ok(OpResult(
     status: 200,
     body: json.object([#("loop", model.loop_to_json(saved))]),
@@ -2429,13 +2415,15 @@ fn run_signal_ingest(
         "invalid severity '" <> other <> "'; expected info|warn|critical",
       ))
   })
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use #(saved_signal, updated_loop) <- result.try(
-    worker.ingest_signal(w, source, summary, metric_value, metrics, severity)
-    |> result.map_error(map_worker_error),
+    run_on_worker(ctx, loop_id, worker.ingest_signal(
+      _,
+      source,
+      summary,
+      metric_value,
+      metrics,
+      severity,
+    )),
   )
   Ok(OpResult(
     status: 201,
@@ -2500,20 +2488,15 @@ fn run_suggestion_create(
   use confidence_opt <- result.try(opt_int(args, "confidence_pct"))
   let confidence_pct = confidence_opt |> option.unwrap(80)
   use signal_ids <- result.try(opt_string_list(args, "signal_ids"))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use #(loop, sug) <- result.try(
-    worker.create_suggestion(
-      w,
+    run_on_worker(ctx, loop_id, worker.create_suggestion(
+      _,
       title,
       rationale,
       expected_impact,
       confidence_pct,
       signal_ids,
-    )
-    |> result.map_error(map_worker_error),
+    )),
   )
   Ok(OpResult(
     status: 201,
@@ -2531,13 +2514,8 @@ fn run_suggestion_select(
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, loop_id))
   use suggestion_id <- result.try(req_string_bounded(args, "suggestion_id", 96))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use #(loop, sug) <- result.try(
-    worker.select_suggestion(w, suggestion_id)
-    |> result.map_error(map_worker_error),
+    run_on_worker(ctx, loop_id, worker.select_suggestion(_, suggestion_id)),
   )
   Ok(OpResult(
     status: 200,
@@ -2573,21 +2551,16 @@ fn run_solution_create(
     "verification_plan",
     narrative_max_length,
   ))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use #(loop, sol) <- result.try(
-    worker.create_solution(
-      w,
+    run_on_worker(ctx, loop_id, worker.create_solution(
+      _,
       suggestion_id,
       title,
       summary,
       tradeoffs,
       files_scope,
       verification_plan,
-    )
-    |> result.map_error(map_worker_error),
+    )),
   )
   Ok(OpResult(
     status: 201,
@@ -2623,13 +2596,8 @@ fn run_solution_approve(
   use loop_id <- result.try(req_string_bounded(args, "id", 96))
   use _ <- result.try(authorize_loop(ctx, loop_id))
   use solution_id <- result.try(req_string_bounded(args, "solution_id", 96))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use #(loop, run) <- result.try(
-    worker.approve_solution(w, solution_id)
-    |> result.map_error(map_worker_error),
+    run_on_worker(ctx, loop_id, worker.approve_solution(_, solution_id)),
   )
   Ok(OpResult(
     status: 202,
@@ -2677,21 +2645,16 @@ fn run_report_pr(
     narrative_max_length,
   ))
   let log_excerpt = log_excerpt_opt |> option.unwrap("")
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use #(loop, run) <- result.try(
-    worker.report_pr(
-      w,
+    run_on_worker(ctx, loop_id, worker.report_pr(
+      _,
       run_id,
       pr_url,
       pr_number,
       head_sha,
       test_summary,
       log_excerpt,
-    )
-    |> result.map_error(map_worker_error),
+    )),
   )
   Ok(OpResult(
     status: 200,
@@ -2717,13 +2680,8 @@ fn run_record_merge(
   })
   use run_id <- result.try(req_string_bounded(args, "run_id", 96))
   use commit_sha <- result.try(opt_string(args, "commit_sha"))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use loop <- result.try(
-    worker.record_merge(w, run_id, commit_sha)
-    |> result.map_error(map_worker_error),
+    run_on_worker(ctx, loop_id, worker.record_merge(_, run_id, commit_sha)),
   )
   Ok(OpResult(
     status: 200,
@@ -2767,19 +2725,14 @@ fn run_reflection_create(
   ))
   use metric_after <- result.try(opt_int(args, "metric_after"))
   use metrics_after <- result.try(opt_int_dict(args, "metrics_after"))
-  use w <- result.try(
-    registry.worker_for(ctx.registry, loop_id)
-    |> result.map_error(map_worker_error),
-  )
   use #(loop, reflection) <- result.try(
-    worker.create_reflection(
-      w,
+    run_on_worker(ctx, loop_id, worker.create_reflection(
+      _,
       learning,
       next_action,
       metric_after,
       metrics_after,
-    )
-    |> result.map_error(map_worker_error),
+    )),
   )
   Ok(OpResult(
     status: 201,
@@ -2844,6 +2797,27 @@ fn op_openapi(op: Op) -> Json {
       ])
     })
   let body_params = list.filter(op.params, fn(p) { p.location == Body })
+  let failures = case
+    op.method != Get
+    && {
+      op.path == "/api/v1/loops"
+      || string.starts_with(op.path, "/api/v1/loops/{id}")
+    }
+  {
+    True ->
+      list.map(
+        [
+          Unavailable(
+            "The Loop or a required service is temporarily unavailable.",
+          ),
+          OutcomeUnknown(
+            "The operation may have committed. Check the Loop before retrying.",
+          ),
+        ],
+        worker_failure_response,
+      )
+    False -> []
+  }
   let base = [
     #("operationId", json.string(op.id)),
     #("summary", json.string(op.summary)),
@@ -2855,6 +2829,7 @@ fn op_openapi(op: Op) -> Json {
           int.to_string(op.success_status),
           json.object([#("description", json.string("OK"))]),
         ),
+        ..failures
       ]),
     ),
   ]
@@ -3164,7 +3139,70 @@ pub fn failure_info(f: Failure) -> #(Int, String, String) {
     Conflict(m) -> #(409, "conflict", m)
     InternalError(m) -> #(500, "internal_error", m)
     Unavailable(m) -> #(503, "unavailable", m)
+    OutcomeUnknown(m) -> #(504, "outcome_unknown", m)
   }
+}
+
+pub fn retry_after(failure: Failure) -> Option(Int) {
+  case failure {
+    Unavailable(_) -> Some(1)
+    _ -> None
+  }
+}
+
+fn worker_failure_response(failure: Failure) -> #(String, Json) {
+  let #(status, code, description) = failure_info(failure)
+  let headers = case retry_after(failure) {
+    Some(_) -> [
+      #(
+        "headers",
+        json.object([
+          #(
+            "Retry-After",
+            json.object([
+              #("description", json.string("Seconds to wait before retrying")),
+              #("schema", json.object([#("type", json.string("integer"))])),
+            ]),
+          ),
+        ]),
+      ),
+    ]
+    None -> []
+  }
+  #(
+    int.to_string(status),
+    json.object([
+      #("description", json.string(description)),
+      #(
+        "content",
+        json.object([
+          #(
+            "application/json",
+            json.object([
+              #(
+                "schema",
+                json.object([
+                  #("type", json.string("object")),
+                  #("required", json.array(["code", "message"], json.string)),
+                  #(
+                    "properties",
+                    json.object([
+                      #("code", json.object([#("const", json.string(code))])),
+                      #(
+                        "message",
+                        json.object([#("type", json.string("string"))]),
+                      ),
+                    ]),
+                  ),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+      ..headers
+    ]),
+  )
 }
 
 fn map_ws_error(e: WorkspaceError) -> Failure {
@@ -3184,7 +3222,7 @@ fn map_store_error(e: store.StoreError) -> Failure {
     store.Conflict(msg) -> Conflict(msg)
     store.IoError(msg) -> {
       logging.log(logging.Warning, "storage io error: " <> msg)
-      InternalError("Temporary storage error; please try again")
+      Unavailable("storage is temporarily unavailable; retry the request")
     }
     store.DecodeError(msg) -> {
       logging.log(logging.Warning, "storage decode error: " <> msg)
@@ -3193,10 +3231,21 @@ fn map_store_error(e: store.StoreError) -> Failure {
   }
 }
 
+fn run_on_worker(
+  ctx: Context,
+  loop_id: String,
+  run: fn(worker.Worker) -> Result(a, WorkerError),
+) -> Result(a, Failure) {
+  registry.with_worker(ctx.registry, loop_id, run)
+  |> result.map_error(map_worker_error)
+}
+
 fn map_worker_error(e: WorkerError) -> Failure {
   case e {
     worker.WorkerBusy ->
-      Unavailable("loop ownership changed; retry the request")
+      Unavailable("loop is busy or changing owners; retry the request")
+    worker.WorkerUnavailable(message) -> Unavailable(message)
+    worker.WorkerOutcomeUnknown(message) -> OutcomeUnknown(message)
     WorkerNotFound(m) -> NotFound(m)
     WorkerInvalid(m) -> InvalidArgument(m)
     WorkerConflict(m) -> Conflict(m)

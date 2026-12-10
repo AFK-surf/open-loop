@@ -26,6 +26,7 @@ import open_loop/connector
 import open_loop/events
 import open_loop/github_app
 import open_loop/ops.{type Context, Context, McpAccepted, McpJson}
+import open_loop/registry
 import open_loop/store
 import open_loop/workspace
 import wisp
@@ -162,8 +163,12 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
     Get, ["readyz"] -> {
       let st = store.health(ctx.store)
       let broker_healthy = result.is_ok(broker.health(ctx.broker))
+      let registry_responsive = registry.responsive(ctx.registry)
       let ready =
-        st.writable && st.active_skipped_records == 0 && broker_healthy
+        st.writable
+        && st.active_skipped_records == 0
+        && broker_healthy
+        && registry_responsive
       let status = case ready {
         True -> 200
         False -> 503
@@ -180,6 +185,7 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
             #("storage_mode", json.string(st.storage_mode)),
             #("broker_mode", json.string(ctx.broker.mode)),
             #("broker_healthy", json.bool(broker_healthy)),
+            #("registry_responsive", json.bool(registry_responsive)),
             #("active_skipped_records", json.int(st.active_skipped_records)),
             #("quarantined_records", json.int(st.quarantined_records)),
             #("migrated_records", json.int(st.migrated_records)),
@@ -316,7 +322,12 @@ fn run_matched_op(
     Ok(res) -> wisp.json_response(json.to_string(res.body), res.status)
     Error(err) -> {
       let #(status, code, msg) = ops.failure_info(err)
-      json_error(status, code, msg)
+      let reply = json_error(status, code, msg)
+      case ops.retry_after(err) {
+        Some(seconds) ->
+          response.set_header(reply, "retry-after", int.to_string(seconds))
+        None -> reply
+      }
     }
   }
 }

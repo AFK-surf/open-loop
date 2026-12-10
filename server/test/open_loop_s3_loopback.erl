@@ -1,5 +1,5 @@
 -module(open_loop_s3_loopback).
--export([start/1, stop/1, fail_next/3, requests/1, native_smoke/2, native_broker_smoke/2]).
+-export([start/1, stop/1, fail_next/3, requests/1, loop_requests/1, native_smoke/2, native_broker_smoke/2]).
 
 -define(ID, <<"fixture-access-key">>).
 -define(SECRET, <<"fixture-secret-key">>).
@@ -13,7 +13,7 @@ start(PageSize) ->
                                             {ip, {127, 0, 0, 1}}, {reuseaddr, true}]),
         {ok, Port} = inet:port(Listener),
         Parent ! {self(), Port},
-        loop(Listener, PageSize, #{}, [], 0)
+        loop(Listener, PageSize, #{}, [], {0, 0, 0, 0, 0})
     end),
     receive
         {Pid, Port} -> {Pid, <<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>}
@@ -30,26 +30,31 @@ fail_next(Server, Count, Status) ->
 
 requests(Server) -> call(Server, requests).
 
+loop_requests(Server) -> call(Server, loop_requests).
+
 call(Server, Request) ->
     Ref = make_ref(),
     Server ! {self(), Ref, Request},
     receive {Ref, Value} -> Value after 2000 -> error(loopback_call_timeout) end.
 
-loop(Listener, PageSize, Objects, Faults, Count) ->
+loop(Listener, PageSize, Objects, Faults, {Count, Lists, Gets, Puts, Claims} = Counts) ->
     receive
         {Caller, Ref, {fail_next, Statuses}} ->
             Caller ! {Ref, nil},
-            loop(Listener, PageSize, Objects, Statuses, Count);
+            loop(Listener, PageSize, Objects, Statuses, Counts);
         {Caller, Ref, requests} ->
             Caller ! {Ref, Count},
-            loop(Listener, PageSize, Objects, Faults, Count)
+            loop(Listener, PageSize, Objects, Faults, Counts);
+        {Caller, Ref, loop_requests} ->
+            Caller ! {Ref, {Lists, Gets, Puts, Claims}},
+            loop(Listener, PageSize, Objects, Faults, Counts)
     after 0 ->
         case gen_tcp:accept(Listener, 20) of
             {ok, Socket} ->
-                {Next, Rest} = handle(Socket, PageSize, Objects, Faults),
+                {Next, Rest, Kind} = handle(Socket, PageSize, Objects, Faults),
                 gen_tcp:close(Socket),
-                loop(Listener, PageSize, Next, Rest, Count + 1);
-            {error, timeout} -> loop(Listener, PageSize, Objects, Faults, Count)
+                loop(Listener, PageSize, Next, Rest, count_request(Kind, Counts));
+            {error, timeout} -> loop(Listener, PageSize, Objects, Faults, Counts)
         end
     end.
 
@@ -60,17 +65,60 @@ handle(Socket, PageSize, Objects, Faults) ->
         case Faults of
             [Status | Rest] ->
                 reply(Socket, Method, Status, [], <<>>),
-                {Objects, Rest};
+                {Objects, Rest, other};
             [] ->
                 {Status, ResponseHeaders, ResponseBody, Next} =
                     route(Method, Path, Query, Headers, Body, PageSize, Objects),
                 reply(Socket, Method, Status, ResponseHeaders, ResponseBody),
-                {Next, []}
+                {Next, [], request_kind(Method, Path, Query, Objects, Next)}
         end
     catch
         _:_ ->
             reply(Socket, <<"GET">>, 403, [], error_xml(<<"SignatureDoesNotMatch">>)),
-            {Objects, Faults}
+            {Objects, Faults, other}
+    end.
+
+request_kind(<<"GET">>, <<"/test-bucket">>, #{<<"list-type">> := <<"2">>, <<"prefix">> := Prefix}, _, _) ->
+    case string:find(Prefix, <<"/loops/">>) of
+        nomatch -> other;
+        _ -> list_loops
+    end;
+request_kind(Method, Path, _, Before, After) ->
+    case binary:match(Path, <<"/loops/">>) of
+        nomatch -> other;
+        _ when Method =:= <<"GET">> -> get_loop;
+        _ when Method =:= <<"PUT">> ->
+            case owner_only_change(Path, Before, After) of
+                true -> claim_loop;
+                false -> put_loop
+            end;
+        _ -> other
+    end.
+
+owner_only_change(<<"/test-bucket/", Key/binary>>, Before, After) ->
+    case {maps:find(Key, Before), maps:find(Key, After)} of
+        {{ok, {OldBody, _}}, {ok, {NewBody, _}}} when OldBody =/= NewBody ->
+            try
+                Old = json:decode(OldBody),
+                New = json:decode(NewBody),
+                maps:is_key(<<"_lease_owner">>, New)
+                    andalso without_owner(Old) =:= without_owner(New)
+            catch _:_ -> false
+            end;
+        _ -> false
+    end.
+
+without_owner(Root) ->
+    Defaults = #{<<"_child_versions">> => #{}, <<"_effect_reservations">> => #{}},
+    maps:merge(Defaults, maps:remove(<<"_lease_owner">>, Root)).
+
+count_request(Kind, {Count, Lists, Gets, Puts, Claims}) ->
+    case Kind of
+        list_loops -> {Count + 1, Lists + 1, Gets, Puts, Claims};
+        get_loop -> {Count + 1, Lists, Gets + 1, Puts, Claims};
+        put_loop -> {Count + 1, Lists, Gets, Puts + 1, Claims};
+        claim_loop -> {Count + 1, Lists, Gets, Puts + 1, Claims + 1};
+        other -> {Count + 1, Lists, Gets, Puts, Claims}
     end.
 
 request(Socket) ->

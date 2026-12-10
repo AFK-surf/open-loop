@@ -20,6 +20,7 @@ import gleam/otp/actor
 import gleam/result
 import gleam/string
 import logging
+import open_loop/actor_call
 import open_loop/broker/lease
 import open_loop/broker/port as broker
 import open_loop/events.{type Hub, Event}
@@ -33,6 +34,7 @@ import open_loop/model.{
   SolutionApproved, Suggesting, Suggestion, SuggestionSelected,
 }
 import open_loop/monoid.{type MonoidClient}
+import open_loop/storage/port as storage
 import open_loop/store.{type Store}
 import open_loop/vcs.{
   type VcsProvider, ChecksFailed, ChecksPassed, ChecksPending, MergePending,
@@ -44,11 +46,13 @@ pub type RuntimeDeps {
 }
 
 pub type StartArgs {
-  StartArgs(String, RuntimeDeps, Option(#(broker.Broker, lease.Lease)))
+  StartArgs(Loop, RuntimeDeps, Option(#(broker.Broker, lease.Lease)))
 }
 
 pub type WorkerError {
   WorkerBusy
+  WorkerUnavailable(String)
+  WorkerOutcomeUnknown(String)
   WorkerNotFound(String)
   WorkerConflict(String)
   WorkerInvalid(String)
@@ -56,7 +60,7 @@ pub type WorkerError {
 }
 
 pub opaque type Worker {
-  Worker(subject: Subject(Message))
+  Worker(subject: Subject(Message), deadline: Option(Int))
 }
 
 pub type LoopPatch {
@@ -88,6 +92,7 @@ pub type AdvanceOutcome {
 }
 
 type Message {
+  Request(deadline: Int, message: Message)
   IngestSignal(
     source: String,
     summary: String,
@@ -201,7 +206,7 @@ type State {
 pub fn start_supervised(
   arg: StartArgs,
 ) -> Result(actor.Started(Worker), actor.StartError) {
-  let StartArgs(loop_id, deps, coordination) = arg
+  let StartArgs(loop, deps, coordination) = arg
   actor.new_with_initialiser(2000, fn(self) {
     case coordination {
       Some(#(broker, held)) ->
@@ -210,15 +215,9 @@ pub fn start_supervised(
         })
       None -> Nil
     }
-    let cadence_ms = case store.get_loop(deps.store, loop_id) {
-      Ok(loop) -> {
-        schedule_if_autonomous(self, deps, loop, 1, 0)
-        loop.cadence_ms
-      }
-      Error(_) -> 0
-    }
+    schedule_if_autonomous(self, deps, loop, 1, 0)
     actor.initialised(State(
-      loop_id:,
+      loop_id: loop.id,
       deps:,
       coordination:,
       self:,
@@ -232,9 +231,9 @@ pub fn start_supervised(
       chat_rebind_attempts: 0,
       yield_requested: False,
       tick_epoch: 1,
-      cadence_ms:,
+      cadence_ms: loop.cadence_ms,
     ))
-    |> actor.returning(Worker(subject: self))
+    |> actor.returning(Worker(subject: self, deadline: None))
     |> Ok
   })
   |> actor.on_message(handle)
@@ -270,6 +269,47 @@ fn schedule_if_autonomous(
   }
 }
 
+/// A caller can supply an earlier end-to-end deadline.
+pub fn with_deadline(worker: Worker, deadline: Int) -> Worker {
+  Worker(..worker, deadline: Some(deadline))
+}
+
+fn call_operation(
+  worker: Worker,
+  storage_calls: Int,
+  other_io_ms: Int,
+  message: fn(Subject(Result(a, WorkerError))) -> Message,
+) -> Result(a, WorkerError) {
+  let now = broker.monotonic_ms()
+  let deadline =
+    now + storage_calls * storage.operation_timeout_ms + other_io_ms
+  let deadline = case worker.deadline {
+    Some(caller_deadline) -> int.min(deadline, caller_deadline)
+    None -> deadline
+  }
+  case deadline <= now {
+    True -> Error(WorkerBusy)
+    False ->
+      case
+        actor_call.call(worker.subject, deadline - now, fn(reply) {
+          Request(deadline, message(reply))
+        })
+      {
+        Ok(outcome) -> outcome
+        Error(actor_call.Unavailable)
+        | Error(actor_call.Exited(process.Normal)) -> Error(WorkerBusy)
+        Error(actor_call.TimedOut) ->
+          Error(WorkerOutcomeUnknown(
+            "timed out waiting for the loop worker; check the loop before retrying",
+          ))
+        Error(actor_call.Exited(_)) ->
+          Error(WorkerOutcomeUnknown(
+            "the loop worker exited before reporting the outcome; check the loop before retrying",
+          ))
+      }
+  }
+}
+
 pub fn ingest_signal(
   worker: Worker,
   source: String,
@@ -278,7 +318,7 @@ pub fn ingest_signal(
   metrics: Dict(String, Int),
   severity: String,
 ) -> Result(#(Signal, Loop), WorkerError) {
-  process.call(worker.subject, 10_000, IngestSignal(
+  call_operation(worker, 2, 4000, IngestSignal(
     source:,
     summary:,
     metric_value:,
@@ -296,7 +336,7 @@ pub fn create_suggestion(
   confidence_pct: Int,
   signal_ids: List(String),
 ) -> Result(#(Loop, Suggestion), WorkerError) {
-  process.call(worker.subject, 15_000, CreateSuggestion(
+  call_operation(worker, 4, 4000, CreateSuggestion(
     title:,
     rationale:,
     expected_impact:,
@@ -310,10 +350,7 @@ pub fn select_suggestion(
   worker: Worker,
   suggestion_id: String,
 ) -> Result(#(Loop, Suggestion), WorkerError) {
-  process.call(worker.subject, 15_000, SelectSuggestion(
-    suggestion_id:,
-    reply: _,
-  ))
+  call_operation(worker, 6, 25_000, SelectSuggestion(suggestion_id:, reply: _))
 }
 
 pub fn create_solution(
@@ -325,7 +362,7 @@ pub fn create_solution(
   files_scope: List(String),
   verification_plan: String,
 ) -> Result(#(Loop, Solution), WorkerError) {
-  process.call(worker.subject, 15_000, CreateSolution(
+  call_operation(worker, 5, 4000, CreateSolution(
     suggestion_id:,
     title:,
     summary:,
@@ -340,7 +377,7 @@ pub fn approve_solution(
   worker: Worker,
   solution_id: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
-  process.call(worker.subject, 20_000, ApproveSolution(solution_id:, reply: _))
+  call_operation(worker, 8, 25_000, ApproveSolution(solution_id:, reply: _))
 }
 
 pub fn report_pr(
@@ -352,7 +389,7 @@ pub fn report_pr(
   test_summary: String,
   log_excerpt: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
-  process.call(worker.subject, 15_000, ReportPr(
+  call_operation(worker, 8, 60_000, ReportPr(
     run_id:,
     pr_url:,
     pr_number:,
@@ -368,15 +405,7 @@ pub fn record_merge(
   run_id: String,
   commit_sha: Option(String),
 ) -> Result(Loop, WorkerError) {
-  let reply = process.new_subject()
-  process.send(worker.subject, RecordMerge(run_id:, commit_sha:, reply:))
-  case process.receive(reply, 90_000) {
-    Ok(res) -> res
-    Error(_) ->
-      Error(WorkerConflict(
-        "merge request timed out waiting for GitHub; poll loop status to confirm whether merge completed",
-      ))
-  }
+  call_operation(worker, 12, 90_000, RecordMerge(run_id:, commit_sha:, reply: _))
 }
 
 pub fn create_reflection(
@@ -386,7 +415,7 @@ pub fn create_reflection(
   metric_after: Option(Int),
   metrics_after: Dict(String, Int),
 ) -> Result(#(Loop, Reflection), WorkerError) {
-  process.call(worker.subject, 15_000, CreateReflection(
+  call_operation(worker, 4, 4000, CreateReflection(
     learning:,
     next_action:,
     metric_after:,
@@ -399,11 +428,11 @@ pub fn update_loop(
   worker: Worker,
   patch: LoopPatch,
 ) -> Result(Loop, WorkerError) {
-  process.call(worker.subject, 10_000, UpdateLoop(patch:, reply: _))
+  call_operation(worker, 2, 4000, UpdateLoop(patch:, reply: _))
 }
 
 pub fn pause(worker: Worker) -> Result(Loop, WorkerError) {
-  process.call(worker.subject, 10_000, Pause(reply: _))
+  call_operation(worker, 2, 4000, Pause(reply: _))
 }
 
 pub fn owner_pid(worker: Worker) -> Result(Pid, Nil) {
@@ -411,15 +440,15 @@ pub fn owner_pid(worker: Worker) -> Result(Pid, Nil) {
 }
 
 pub fn resume(worker: Worker) -> Result(Loop, WorkerError) {
-  process.call(worker.subject, 10_000, Resume(reply: _))
+  call_operation(worker, 2, 4000, Resume(reply: _))
 }
 
 pub fn advance(worker: Worker) -> Result(AdvanceOutcome, WorkerError) {
-  process.call(worker.subject, 60_000, Advance(reply: _))
+  call_operation(worker, 15, 90_000, Advance(reply: _))
 }
 
 pub fn rebind_chat(worker: Worker) -> Result(Loop, WorkerError) {
-  process.call(worker.subject, 30_000, RebindChat(reply: _))
+  call_operation(worker, 6, 45_000, RebindChat(reply: _))
 }
 
 pub fn yield_lease(worker: Worker) -> Nil {
@@ -445,6 +474,14 @@ fn release_lease(state: State) -> actor.Next(State, Message) {
 
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg, state.coordination {
+    Request(deadline, message), _ ->
+      case broker.monotonic_ms() < deadline {
+        True -> handle(state, message)
+        False -> {
+          reject_without_lease(message)
+          actor.continue(state)
+        }
+      }
     LeaseLost, _ -> release_lease(state)
     YieldLease, _ ->
       case state.prompt_in_flight {
@@ -702,7 +739,7 @@ fn handle_operation(state: State, msg: Message) -> actor.Next(State, Message) {
     ChatUrlResolved(expected_ref, outcome) ->
       actor.continue(on_chat_url_resolved(state, expected_ref, outcome))
     Tick(epoch) -> actor.continue(on_tick(state, epoch))
-    YieldLease | LeaseLost -> actor.continue(state)
+    YieldLease | LeaseLost | Request(..) -> actor.continue(state)
   }
 }
 
@@ -1601,7 +1638,7 @@ fn do_create_suggestion(
         model.transition(loop, SignalsReady, now)
         |> result.map_error(WorkerConflict),
       )
-      save_loop(state, loop, next)
+      save_loop(state, loop, next) |> result.map_error(after_commit)
     }
     _ -> Ok(loop)
   })
@@ -1633,7 +1670,7 @@ fn do_select_suggestion(
     })
     use suggestions <- result.try(
       store.list_suggestions(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_err),
+      |> result.map_error(map_store_read_err),
     )
     use sug <- result.try(
       list.find(suggestions, fn(s) { s.id == suggestion_id })
@@ -1708,7 +1745,7 @@ fn do_create_solution(
   })
   use suggestions <- result.try(
     store.list_suggestions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
+    |> result.map_error(map_store_read_err),
   )
   let resolved_sug = case suggestion_id_opt {
     Some(sid) ->
@@ -1762,7 +1799,7 @@ fn do_create_solution(
         model.transition(loop, SuggestionSelected, now)
         |> result.map_error(WorkerConflict),
       )
-      save_loop(state, loop, next)
+      save_loop(state, loop, next) |> result.map_error(after_commit)
     }
     _ -> Ok(loop)
   })
@@ -2256,7 +2293,7 @@ fn step_suggest_prompt(
   case
     ensure_monoid_chat(state, loop, now),
     store.list_suggestions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err)
+    |> result.map_error(map_store_read_err)
   {
     Error(e), _ -> #(state, Error(e))
     _, Error(e) -> #(state, Error(e))
@@ -2375,7 +2412,7 @@ fn step_building_check(
   let now = now_ms()
   case
     store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err)
+    |> result.map_error(map_store_read_err)
   {
     Error(e) -> #(state, Error(e))
     Ok(runs) -> {
@@ -2551,7 +2588,7 @@ fn step_building_check(
                     True ->
                       case
                         store.list_solutions(state.deps.store, state.loop_id)
-                        |> result.map_error(map_store_err)
+                        |> result.map_error(map_store_read_err)
                       {
                         Error(e) -> #(state, Error(e))
                         Ok(solutions) -> {
@@ -2647,9 +2684,9 @@ fn step_approve_top_solution(
 ) -> #(State, Result(AdvanceOutcome, WorkerError)) {
   case
     store.list_solutions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
+    |> result.map_error(map_store_read_err),
     store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err)
+    |> result.map_error(map_store_read_err)
   {
     Error(e), _ | _, Error(e) -> #(state, Error(e))
     Ok(solutions), Ok(runs) -> {
@@ -2715,11 +2752,11 @@ fn do_approve_solution(
     use #(loop, chat_ref, _) <- result.try(ensure_monoid_chat(state, loop0, now))
     use solutions <- result.try(
       store.list_solutions(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_err),
+      |> result.map_error(map_store_read_err),
     )
     use existing_runs <- result.try(
       store.list_runs(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_err),
+      |> result.map_error(map_store_read_err),
     )
     use sol <- result.try(
       list.find(solutions, fn(s) { s.id == solution_id })
@@ -2792,7 +2829,9 @@ fn do_approve_solution(
         |> result.map_error(map_store_err)
       }
     })
-    use saved_loop <- result.try(save_loop(state, loop, building_loop))
+    use saved_loop <- result.try(
+      save_loop(state, loop, building_loop) |> result.map_error(after_commit),
+    )
     Ok(#(saved_loop, saved_run, approved_sol, chat_ref))
   }
   case prep {
@@ -2883,7 +2922,7 @@ fn do_report_pr(
   })
   use runs <- result.try(
     store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
+    |> result.map_error(map_store_read_err),
   )
   use run <- result.try(
     list.find(runs, fn(r) { r.id == run_id })
@@ -3287,7 +3326,7 @@ fn mark_active_run_merged(
 ) -> Result(Option(BuildRun), WorkerError) {
   use runs <- result.try(
     store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
+    |> result.map_error(map_store_read_err),
   )
   case
     list.find(list.reverse(runs), fn(r) {
@@ -3354,7 +3393,9 @@ fn finish_pr_merge(
       |> result.map_error(WorkerConflict),
     )
     use merged_run <- result.try(mark_active_run_merged(state, loop, sha, now))
-    use saved <- result.try(save_loop(state, loop, next))
+    use saved <- result.try(
+      save_loop(state, loop, next) |> result.map_error(after_commit),
+    )
     publish_loop(state, "loop.pr_merged", saved, now)
     Ok(#(saved, merged_run))
   }
@@ -3661,7 +3702,7 @@ fn find_active_pr_run(
 ) -> Result(BuildRun, WorkerError) {
   use runs <- result.try(
     store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
+    |> result.map_error(map_store_read_err),
   )
   // Include `"merged"` and `"closed"` so a crash between `put_run` and `save_loop` recovers cleanly (P1-2 & P1-3).
   runs
@@ -3712,7 +3753,9 @@ fn complete_pr_close(
       model.transition(loop, PrClosedWithoutMerge, now)
       |> result.map_error(WorkerConflict),
     )
-    use saved <- result.try(save_loop(state, loop, next))
+    use saved <- result.try(
+      save_loop(state, loop, next) |> result.map_error(after_commit),
+    )
     publish_loop(state, "loop.pr_closed", saved, now)
     Ok(AdvanceOutcome(
       loop: saved,
@@ -4079,7 +4122,7 @@ fn do_record_merge(
     use loop <- result.try(load_loop(state))
     use runs <- result.try(
       store.list_runs(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_err),
+      |> result.map_error(map_store_read_err),
     )
     use run <- result.try(
       list.find(runs, fn(r) { r.id == run_id })
@@ -4288,7 +4331,9 @@ fn do_record_merge(
       store.put_run(state.deps.store, merged_run)
       |> result.map_error(map_store_err),
     )
-    use saved <- result.try(save_loop(state, loop, next))
+    use saved <- result.try(
+      save_loop(state, loop, next) |> result.map_error(after_commit),
+    )
     publish_loop(state, "loop.pr_merged", saved, now)
     Ok(#(saved, verified_sha))
   }
@@ -4469,7 +4514,7 @@ fn do_create_reflection(
   let now = now_ms()
   use runs <- result.try(
     store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_err),
+    |> result.map_error(map_store_read_err),
   )
   let cycle_run =
     runs |> list.filter(fn(r) { r.cycle == loop.cycle }) |> list.last
@@ -4595,7 +4640,8 @@ fn reserve_effect(
         |> result.map_error(map_store_err),
       )
       case reserved && !lease_is_current(state) {
-        True -> Error(WorkerBusy)
+        True ->
+          Error(WorkerOutcomeUnknown("lease changed after reserving an effect"))
         False -> Ok(reserved)
       }
     }
@@ -4604,7 +4650,7 @@ fn reserve_effect(
 
 fn load_loop(state: State) -> Result(Loop, WorkerError) {
   store.get_loop(state.deps.store, state.loop_id)
-  |> result.map_error(map_store_err)
+  |> result.map_error(map_store_read_err)
 }
 
 fn save_loop(
@@ -4658,12 +4704,35 @@ fn publish_loop(state: State, kind: String, loop: Loop, now: Int) -> Nil {
   )
 }
 
+fn after_commit(error: WorkerError) -> WorkerError {
+  case error {
+    WorkerBusy | WorkerUnavailable(_) ->
+      WorkerOutcomeUnknown(
+        "the lease changed during the operation; check the loop before retrying",
+      )
+    _ -> error
+  }
+}
+
+fn map_store_read_err(error: store.StoreError) -> WorkerError {
+  case error {
+    store.IoError(_) ->
+      WorkerUnavailable("storage is temporarily unavailable; retry the request")
+    _ -> map_store_err(error)
+  }
+}
+
 fn map_store_err(e: store.StoreError) -> WorkerError {
   case e {
     store.NotFound -> WorkerNotFound("loop not found")
     store.InvalidId(id) -> WorkerInvalid("invalid identifier: " <> id)
     store.Conflict(m) -> WorkerConflict(m)
-    store.IoError(m) -> WorkerInternal("storage error: " <> m)
+    store.IoError("storage permission denied") ->
+      WorkerUnavailable("storage is temporarily unavailable; retry the request")
+    store.IoError(_) ->
+      WorkerOutcomeUnknown(
+        "storage did not confirm the operation; check the loop before retrying",
+      )
     store.DecodeError(m) -> WorkerInternal("corrupt record: " <> m)
   }
 }
