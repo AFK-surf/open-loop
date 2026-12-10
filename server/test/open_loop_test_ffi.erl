@@ -1,5 +1,5 @@
 -module(open_loop_test_ffi).
--export([free_port/0, ws_connect/3, ws_send_text/2, ws_recv_text/2, ws_close/1, generate_test_rsa_pem/0, trace_receive/1, await_worker_yield/2]).
+-export([free_port/0, ws_connect/3, ws_send_text/2, ws_recv_text/2, ws_close/1, generate_test_rsa_pem/0, trace_receive/1, await_worker_yield/2, exit_noproc/0, exit_on_second_loop_read/0, partial_post/4]).
 
 free_port() ->
     case gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]) of
@@ -147,3 +147,27 @@ await_worker_yield(Worker, Timeout) ->
     end,
     erlang:trace(Worker, false, ['receive']),
     Received.
+
+exit_noproc() -> exit(noproc).
+
+partial_post(Port, Path, Body, Complete) ->
+    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 2000),
+    try
+        <<First, Rest/binary>> = Body,
+        ok = gen_tcp:send(Socket, ["POST ", Path, " HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+                                    "Content-Type: application/json\r\nContent-Length: ",
+                                    integer_to_binary(byte_size(Body)), "\r\n\r\n", <<First>>]),
+        case Complete of
+            true -> timer:sleep(30), ok = gen_tcp:send(Socket, Rest);
+            false -> ok
+        end,
+        {ok, Headers, _} = recv_http_headers(Socket, <<>>, 2000),
+        Headers
+    after gen_tcp:close(Socket)
+    end.
+
+exit_on_second_loop_read() ->
+    case put(open_loop_client_read, seen) of
+        seen -> exit_noproc();
+        undefined -> nil
+    end.

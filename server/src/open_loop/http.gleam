@@ -4,6 +4,7 @@
 ////   2. Same-origin Origin + Sec-Fetch-Site check + JSON Content-Type guard.
 ////   3. Strict workspace-scoped /api/v1/*, /mcp, and /api/v1/events dispatch.
 
+import gleam/bit_array
 import gleam/bytes_tree
 import gleam/dict
 import gleam/dynamic
@@ -134,7 +135,7 @@ pub fn handle_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
   use <- wisp.rescue_crashes
   let resp = case check_host(req, ctx) {
     Error(r) -> r
-    Ok(_) -> route_wisp(req, ctx)
+    Ok(_) -> route_wisp(req, ops.begin_request(ctx))
   }
   with_security_headers(resp)
 }
@@ -215,7 +216,7 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
       handle_github_app_callback(req, ctx)
     Post, ["mcp"] -> {
       use principal <- guard_mcp_mutation(req, ctx)
-      use body <- wisp.require_string_body(req)
+      use body <- require_request_body(req, ctx)
       let req_ctx =
         Context(
           ..ctx,
@@ -251,7 +252,10 @@ fn dispatch_op(
     Some(#(op, path_params)) -> {
       let auth_needed = op.id != "health.get"
       let check = case auth_needed {
-        True -> check_auth(req, ctx)
+        True ->
+          ops.before_dispatch(ctx, fn() { check_auth(req, ctx) })
+          |> result.map_error(op_error)
+          |> result.flatten
         False -> Ok(LocalAdmin)
       }
       case check {
@@ -275,7 +279,7 @@ fn dispatch_op(
             }
             _ -> {
               use _ <- guard_same_origin(req)
-              use body_str <- wisp.require_string_body(req)
+              use body_str <- require_request_body(req, ctx)
               // Only exact 0-byte empty body is exempt from JSON Content-Type.
               case body_str {
                 "" -> run_matched_op(op, req_ctx, path_params, dict.new())
@@ -318,17 +322,37 @@ fn run_matched_op(
     dict.fold(path_params, body_args, fn(acc, k, v) {
       dict.insert(acc, k, dynamic.string(v))
     })
-  case op.run(ctx, merged) {
+  case ops.execute(ctx, op, merged) {
     Ok(res) -> wisp.json_response(json.to_string(res.body), res.status)
-    Error(err) -> {
-      let #(status, code, msg) = ops.failure_info(err)
-      let reply = json_error(status, code, msg)
-      case ops.retry_after(err) {
-        Some(seconds) ->
-          response.set_header(reply, "retry-after", int.to_string(seconds))
-        None -> reply
+    Error(err) -> op_error(err)
+  }
+}
+
+fn require_request_body(
+  req: wisp.Request,
+  ctx: Context,
+  next: fn(String) -> wisp.Response,
+) -> wisp.Response {
+  case ops.before_dispatch(ctx, fn() { wisp.read_body_bits(req) }) {
+    Error(failure) ->
+      // The client may still be uploading. Do not reuse this HTTP connection.
+      op_error(failure) |> response.set_header("connection", "close")
+    Ok(Error(_)) -> wisp.content_too_large()
+    Ok(Ok(bits)) ->
+      case bit_array.to_string(bits) {
+        Ok(body) -> next(body)
+        Error(_) -> wisp.bad_request("Invalid UTF-8 in request body")
       }
-    }
+  }
+}
+
+fn op_error(err: ops.Failure) -> wisp.Response {
+  let #(status, code, msg) = ops.failure_info(err)
+  let reply = json_error(status, code, msg)
+  case ops.retry_after(err) {
+    Some(seconds) ->
+      response.set_header(reply, "retry-after", int.to_string(seconds))
+    None -> reply
   }
 }
 
@@ -337,9 +361,10 @@ fn guard_mcp_mutation(
   ctx: Context,
   next: fn(Principal) -> wisp.Response,
 ) -> wisp.Response {
-  case authenticate_mcp_req(req, ctx) {
-    Error(error) -> auth_error_response(error)
-    Ok(principal) -> guard_origin_and_json(req, fn(_) { next(principal) })
+  case ops.before_dispatch(ctx, fn() { authenticate_mcp_req(req, ctx) }) {
+    Error(error) -> op_error(error)
+    Ok(Error(error)) -> auth_error_response(error)
+    Ok(Ok(principal)) -> guard_origin_and_json(req, fn(_) { next(principal) })
   }
 }
 

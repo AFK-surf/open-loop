@@ -52,14 +52,36 @@ pub fn acquire(
   loop_id: String,
   duration_ms: Int,
 ) -> Result(Acquire, String) {
-  let key = loop_key_prefix <> loop_id
-  let token = broker.instance_id <> ":" <> random_hex(16)
-  let deadline_ms = broker.monotonic_ms() + duration_ms
-  use acquired <- result.try(broker.kv_set_nx(broker, key, token, duration_ms))
+  acquire_prepared(broker, prepare(broker, loop_id, duration_ms))
+}
+
+/// Generate the token before sending SET so its owner can arrange cleanup.
+pub fn prepare(
+  broker: broker.Broker,
+  loop_id: String,
+  duration_ms: Int,
+) -> Lease {
+  Lease(
+    key: loop_key_prefix <> loop_id,
+    token: broker.instance_id <> ":" <> random_hex(16),
+    duration_ms:,
+    deadline_ms: broker.monotonic_ms() + duration_ms,
+  )
+}
+
+pub fn acquire_prepared(
+  broker: broker.Broker,
+  lease: Lease,
+) -> Result(Acquire, String) {
+  use acquired <- result.try(broker.kv_set_nx(
+    broker,
+    lease.key,
+    lease.token,
+    lease.duration_ms,
+  ))
   case acquired {
     False -> Ok(Busy)
     True -> {
-      let lease = Lease(key:, token:, duration_ms:, deadline_ms:)
       case valid(lease) {
         True -> Ok(Acquired(lease))
         False -> {
@@ -86,8 +108,12 @@ pub fn owns(broker: broker.Broker, lease: Lease) -> Bool {
   && valid(lease)
 }
 
-pub fn has_token(broker: broker.Broker, lease: Lease) -> Bool {
-  broker.kv_get(broker, lease.key) == Ok(option.Some(lease.token))
+pub fn token_status(
+  broker: broker.Broker,
+  lease: Lease,
+) -> Result(Bool, String) {
+  broker.kv_get(broker, lease.key)
+  |> result.map(fn(value) { value == option.Some(lease.token) })
 }
 
 /// The heartbeat keeps running while the worker waits on S3 or a provider.

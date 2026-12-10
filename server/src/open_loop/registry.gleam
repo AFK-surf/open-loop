@@ -16,6 +16,7 @@ import open_loop/broker/lease
 import open_loop/broker/port as broker
 import open_loop/events
 import open_loop/model
+import open_loop/request_budget.{type Budget}
 import open_loop/storage/port as storage
 import open_loop/store
 import open_loop/worker.{type RuntimeDeps, type Worker, type WorkerError}
@@ -24,13 +25,18 @@ pub type WorkerSupName =
   process.Name(factory_supervisor.Message(worker.StartArgs, Worker))
 
 pub opaque type Registry {
-  Registry(subject: Subject(Message), deadline: Option(Int))
+  Registry(
+    subject: Subject(Message),
+    deadline: Option(Int),
+    budget: Option(Budget),
+  )
 }
 
 pub opaque type Message {
   GetOrStart(loop_id: String, demand: Bool, reply: Option(Reply))
   StartComplete(loop_id: String, pid: Pid, result: StartResult)
   StartExpired(loop_id: String, pid: Pid)
+  TrackLease(loop_id: String, pid: Pid, held: lease.Lease, reply: Subject(Nil))
   BootAutonomous
   YieldLease(loop_id: String)
   ProcessDown(process.Down)
@@ -43,11 +49,19 @@ type Reply =
 type StartResult {
   Started(Pid, Worker)
   Skipped
+  ForeignLease
   Failed(WorkerError)
 }
 
 type Entry {
-  Starting(Pid, timer: process.Timer, demand: Bool, waiters: List(Reply))
+  Starting(
+    Pid,
+    timer: process.Timer,
+    demand: Bool,
+    waiters: List(Reply),
+    held: Option(lease.Lease),
+    expired: Bool,
+  )
   Running(Pid, Worker, yield_requested: Bool)
 }
 
@@ -70,9 +84,23 @@ const retry_delay_ms = 125
 // CAS. The scan's directory reads use the Storage port's own concurrency limit.
 const discovery_parallelism = 8
 
-// Lookup, fence and load the claimed snapshot, including the Redis round trips.
+type StartupStep {
+  ReadSnapshot
+  FenceOwnership
+}
+
+const leased_startup = [ReadSnapshot, FenceOwnership, ReadSnapshot]
+
 fn start_timeout_ms() -> Int {
-  3 * storage.operation_timeout_ms + 8000
+  let round_trips =
+    list.fold(leased_startup, 0, fn(total, step) {
+      case step {
+        ReadSnapshot -> total + 1
+        // Store.claim_loop reads the root before its conditional PUT.
+        FenceOwnership -> total + 2
+      }
+    })
+  round_trips * storage.operation_timeout_ms + 8000
 }
 
 pub fn from_name(name: process.Name(Message)) -> Registry {
@@ -83,7 +111,7 @@ pub fn from_name_with_broker(
   name: process.Name(Message),
   _broker: broker.Broker,
 ) -> Registry {
-  Registry(subject: process.named_subject(name), deadline: None)
+  Registry(subject: process.named_subject(name), deadline: None, budget: None)
 }
 
 pub fn worker_supervisor_spec(
@@ -135,7 +163,7 @@ fn start_with_name(
         |> process.select_monitors(ProcessDown)
       let handle = case name {
         Some(n) -> from_name_with_broker(n, broker)
-        None -> Registry(subject: self, deadline: None)
+        None -> Registry(subject: self, deadline: None, budget: None)
       }
       actor.initialised(State(
         deps:,
@@ -194,6 +222,14 @@ pub fn with_deadline(registry: Registry, deadline: Int) -> Registry {
   Registry(..registry, deadline: Some(deadline))
 }
 
+pub fn deadline(registry: Registry) -> Option(Int) {
+  registry.deadline
+}
+
+pub fn with_budget(registry: Registry, budget: Budget) -> Registry {
+  Registry(..registry, budget: Some(budget))
+}
+
 pub fn responsive(registry: Registry) -> Bool {
   actor_call.call(registry.subject, 250, Ping) == Ok(Nil)
 }
@@ -241,6 +277,10 @@ fn request_worker(
             Some(deadline) -> worker.with_deadline(worker, deadline)
             None -> worker
           }
+          let worker = case registry.budget {
+            Some(budget) -> worker.with_budget(worker, budget)
+            None -> worker
+          }
           run(worker)
         }
         Ok(_), False -> Error(worker.WorkerBusy)
@@ -286,19 +326,42 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     GetOrStart(loop_id, demand, reply) ->
       actor.continue(route(state, loop_id, demand, reply))
     StartComplete(loop_id, pid, outcome) ->
-      actor.continue(finish_start(state, loop_id, pid, outcome))
+      case dict.get(state.workers, loop_id) {
+        Ok(Starting(starter, expired: True, ..)) if starter == pid -> {
+          stop_unclaimed(outcome)
+          actor.continue(state)
+        }
+        _ -> actor.continue(finish_start(state, loop_id, pid, outcome))
+      }
+    TrackLease(loop_id, pid, held, reply) ->
+      case dict.get(state.workers, loop_id) {
+        Ok(Starting(starter, timer, demand, waiters, _, False))
+          if starter == pid
+        -> {
+          process.send(reply, Nil)
+          let entry =
+            Starting(starter, timer, demand, waiters, Some(held), False)
+          actor.continue(
+            State(..state, workers: dict.insert(state.workers, loop_id, entry)),
+          )
+        }
+        _ -> actor.continue(state)
+      }
     StartExpired(loop_id, pid) ->
       case dict.get(state.workers, loop_id) {
-        Ok(Starting(starter, ..)) if starter == pid -> {
+        Ok(Starting(starter, expired: False, ..) as entry) if starter == pid -> {
+          // Finish on DOWN, after the starter can no longer issue SET.
           process.kill(pid)
-          actor.continue(finish_start(
-            state,
-            loop_id,
-            pid,
-            Failed(worker.WorkerUnavailable(
-              "loop startup timed out; retry the request",
-            )),
-          ))
+          actor.continue(
+            State(
+              ..state,
+              workers: dict.insert(
+                state.workers,
+                loop_id,
+                Starting(..entry, expired: True),
+              ),
+            ),
+          )
         }
         _ -> actor.continue(state)
       }
@@ -402,9 +465,25 @@ fn route(
       send_reply(reply, Ok(w))
       state
     }
-    Ok(Starting(pid, timer, wanted, waiters)) -> {
+    Ok(Starting(expired: True, ..)) -> {
+      send_reply(
+        reply,
+        Error(worker.WorkerUnavailable(
+          "loop startup timed out; retry the request",
+        )),
+      )
+      state
+    }
+    Ok(Starting(pid, timer, wanted, waiters, held, False)) -> {
       let entry =
-        Starting(pid, timer, wanted || demand, add_waiter(waiters, reply))
+        Starting(
+          pid,
+          timer,
+          wanted || demand,
+          add_waiter(waiters, reply),
+          held,
+          False,
+        )
       State(..state, workers: dict.insert(state.workers, loop_id, entry))
     }
     Error(_) -> {
@@ -462,6 +541,7 @@ fn launch(
               broker,
               worker_sup,
               registry_pid,
+              self,
               loop_id,
               demand,
             )
@@ -480,7 +560,7 @@ fn launch(
     workers: dict.insert(
       state.workers,
       loop_id,
-      Starting(pid, timer, demand, waiters),
+      Starting(pid, timer, demand, waiters, None, False),
     ),
     by_pid: dict.insert(state.by_pid, pid, loop_id),
   )
@@ -493,7 +573,7 @@ fn finish_start(
   outcome: StartResult,
 ) -> State {
   case dict.get(state.workers, loop_id) {
-    Ok(Starting(starter, timer, demand, waiters)) if starter == pid -> {
+    Ok(Starting(starter, timer, demand, waiters, held, _)) if starter == pid -> {
       let _ = process.cancel_timer(timer)
       let state = remove_entry(state, loop_id, pid)
       case outcome {
@@ -511,33 +591,46 @@ fn finish_start(
             by_pid: dict.insert(state.by_pid, pid, loop_id),
           )
         }
-        Skipped if demand -> launch(state, loop_id, True, waiters)
+        Skipped if demand -> {
+          release_async(state.broker, held)
+          launch(state, loop_id, True, waiters)
+        }
         Skipped -> {
+          release_async(state.broker, held)
           reply_all(waiters, Error(worker.WorkerBusy))
           state
         }
-        Failed(error) -> {
-          case error, demand {
-            worker.WorkerBusy, True ->
+        ForeignLease -> {
+          case demand {
+            True ->
               broker.publish_async(
                 state.broker,
                 "loop.lease.yield",
                 state.broker.instance_id <> ":" <> loop_id,
               )
-            _, _ -> Nil
+            False -> Nil
           }
+          reply_all(waiters, Error(worker.WorkerBusy))
+          state
+        }
+        Failed(error) -> {
+          release_async(state.broker, held)
           reply_all(waiters, Error(error))
           state
         }
       }
     }
     _ -> {
-      case outcome {
-        Started(_, worker) -> worker.stop_unclaimed(worker)
-        _ -> Nil
-      }
+      stop_unclaimed(outcome)
       state
     }
+  }
+}
+
+fn stop_unclaimed(outcome: StartResult) -> Nil {
+  case outcome {
+    Started(_, worker) -> worker.stop_unclaimed(worker)
+    _ -> Nil
   }
 }
 
@@ -561,15 +654,20 @@ fn process_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
     Error(_) -> state
     Ok(loop_id) ->
       case dict.get(state.workers, loop_id) {
-        Ok(Starting(..)) ->
+        Ok(Starting(..)) -> {
+          logging.log(
+            logging.Warning,
+            "loop starter exited: " <> string.inspect(reason),
+          )
           finish_start(
             state,
             loop_id,
             pid,
-            Failed(worker.WorkerInternal(
-              "loop worker starter exited: " <> string.inspect(reason),
+            Failed(worker.WorkerUnavailable(
+              "loop startup was interrupted; retry the request",
             )),
           )
+        }
         Ok(Running(_, _, True)) -> {
           let cleaned = remove_entry(state, loop_id, pid)
           let until = broker.monotonic_ms() + int.max(state.scan_ms, 1000)
@@ -605,53 +703,72 @@ fn process_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
   }
 }
 
+fn release_async(broker: broker.Broker, held: Option(lease.Lease)) -> Nil {
+  case held {
+    None -> Nil
+    Some(held) -> {
+      let _ = process.spawn_unlinked(fn() { lease.release(broker, held) })
+      Nil
+    }
+  }
+}
+
 fn start_worker(
   deps: RuntimeDeps,
   broker: broker.Broker,
   worker_sup: WorkerSupName,
   registry_pid: Pid,
+  registry_subject: Subject(Message),
   loop_id: String,
   demand: Bool,
 ) -> StartResult {
   let acquired = case store.valid_id(loop_id), broker.mode {
     False, _ -> Error(worker.WorkerInvalid("invalid identifier: " <> loop_id))
-    True, "redis" ->
-      case lease.acquire(broker, loop_id, lease.ttl_ms) {
-        Ok(lease.Acquired(held)) -> Ok(Some(held))
-        Ok(lease.Busy) -> Error(worker.WorkerBusy)
-        Error(_) -> Error(worker.WorkerUnavailable("Redis broker unavailable"))
-      }
+    True, "redis" -> {
+      let held = lease.prepare(broker, loop_id, lease.ttl_ms)
+      let starter = process.self()
+      use _ <- result.try(
+        actor_call.call(registry_subject, 2000, fn(reply) {
+          TrackLease(loop_id, starter, held, reply)
+        })
+        |> result.replace_error(worker.WorkerUnavailable(
+          "loop registry unavailable",
+        )),
+      )
+      dependency_call(
+        fn() {
+          case lease.acquire_prepared(broker, held) {
+            Ok(lease.Acquired(held)) -> Ok(Some(held))
+            Ok(lease.Busy) -> Error(worker.WorkerBusy)
+            Error(_) ->
+              Error(worker.WorkerUnavailable("Redis broker unavailable"))
+          }
+        },
+        fn() { Error(worker.WorkerUnavailable("Redis broker unavailable")) },
+      )
+    }
     True, _ -> Ok(None)
   }
   case acquired {
+    Error(worker.WorkerBusy) -> ForeignLease
     Error(error) -> Failed(error)
-    Ok(held) -> {
-      let outcome =
-        safe_call(
-          fn() {
-            start_claimed(
-              deps,
-              broker,
-              worker_sup,
-              registry_pid,
-              loop_id,
-              demand,
-              held,
-            )
-          },
-          fn(err) {
-            Failed(worker.WorkerInternal("failed to start loop worker: " <> err))
-          },
-        )
-      case outcome {
-        Started(..) -> Nil
-        _ -> {
-          let _ = option.map(held, lease.release(broker, _))
-          Nil
-        }
-      }
-      outcome
-    }
+    Ok(held) ->
+      dependency_call(
+        fn() {
+          start_claimed(
+            deps,
+            broker,
+            worker_sup,
+            registry_pid,
+            loop_id,
+            demand,
+            held,
+          )
+        },
+        fn() {
+          Failed(worker.WorkerUnavailable("loop startup dependency unavailable"))
+        },
+      )
   }
 }
 
@@ -665,59 +782,67 @@ fn start_claimed(
   held: Option(lease.Lease),
 ) -> StartResult {
   let outcome = {
-    use loop <- result.try(
-      store.get_loop(deps.store, loop_id) |> result.map_error(start_error),
-    )
-    case demand || model.is_autonomous_active(loop) {
-      False -> Ok(Skipped)
-      True -> {
-        let coordination = option.map(held, fn(held) { #(broker, held) })
-        use #(snapshot, scoped) <- result.try(case held {
-          None -> Ok(#(loop, deps.store))
-          Some(held) -> {
-            use scoped <- result.try(
-              store.claim_loop(deps.store, loop_id, lease.token(held), fn() {
+    let steps = case held {
+      Some(_) -> leased_startup
+      None -> [ReadSnapshot]
+    }
+    use #(snapshot, scoped) <- result.try(
+      list.try_fold(steps, #(None, deps.store), fn(current, step) {
+        let #(snapshot, scoped) = current
+        case step, held {
+          ReadSnapshot, _ -> {
+            use loop <- result.try(
+              store.get_loop(scoped, loop_id)
+              |> result.map_error(fn(error) { Failed(start_error(error)) }),
+            )
+            case demand || model.is_autonomous_active(loop) {
+              True -> Ok(#(Some(loop), scoped))
+              False -> Error(Skipped)
+            }
+          }
+          FenceOwnership, Some(held) -> {
+            use scoped <- result.map(
+              store.claim_loop(scoped, loop_id, lease.token(held), fn() {
                 lease.owns(broker, held)
               })
-              |> result.map_error(start_error),
-            )
-            use snapshot <- result.map(
-              store.get_loop(scoped, loop_id) |> result.map_error(start_error),
+              |> result.map_error(fn(error) { Failed(start_error(error)) }),
             )
             #(snapshot, scoped)
           }
-        })
-        use _ <- result.try(
-          case
-            process.is_alive(registry_pid)
-            && option.map(held, lease.valid) != Some(False)
-          {
-            True -> Ok(Nil)
-            False -> Error(worker.WorkerBusy)
-          },
-        )
-        use started <- result.map(
-          factory_supervisor.start_child(
-            factory_supervisor.get_by_name(worker_sup),
-            worker.StartArgs(
-              snapshot,
-              worker.RuntimeDeps(..deps, store: scoped),
-              coordination,
-            ),
-          )
-          |> result.map_error(fn(err) {
-            worker.WorkerInternal(
-              "failed to start loop worker: " <> string.inspect(err),
-            )
-          }),
-        )
-        Started(started.pid, started.data)
-      }
-    }
+          FenceOwnership, None -> Ok(current)
+        }
+      }),
+    )
+    let assert Some(snapshot) = snapshot
+    use _ <- result.try(
+      case
+        process.is_alive(registry_pid)
+        && option.map(held, lease.valid) != Some(False)
+      {
+        True -> Ok(Nil)
+        False -> Error(Failed(worker.WorkerBusy))
+      },
+    )
+    let coordination = option.map(held, fn(held) { #(broker, held) })
+    use started <- result.map(
+      factory_supervisor.start_child(
+        factory_supervisor.get_by_name(worker_sup),
+        worker.StartArgs(
+          snapshot,
+          worker.RuntimeDeps(..deps, store: scoped),
+          coordination,
+        ),
+      )
+      |> result.map_error(fn(error) {
+        Failed(worker.WorkerInternal(
+          "failed to start loop worker: " <> string.inspect(error),
+        ))
+      }),
+    )
+    Started(started.pid, started.data)
   }
   case outcome {
-    Ok(outcome) -> outcome
-    Error(error) -> Failed(error)
+    Ok(started) | Error(started) -> started
   }
 }
 
@@ -736,3 +861,6 @@ fn start_error(error: store.StoreError) -> WorkerError {
 
 @external(erlang, "open_loop_ffi", "safe_call")
 fn safe_call(fun: fn() -> a, on_err: fn(String) -> a) -> a
+
+@external(erlang, "open_loop_ffi", "dependency_call")
+fn dependency_call(fun: fn() -> a, on_exit: fn() -> a) -> a

@@ -16,6 +16,7 @@ import gleam/result
 import gleam/string
 import logging
 import open_loop/model
+import open_loop/serial_io
 import open_loop/storage/port.{type Storage, type StorageError}
 import open_loop/store
 
@@ -82,6 +83,8 @@ pub opaque type Message {
   ChatArchived(String)
   ArchiveJobCompleted(String)
   ArchiveDetachedChat(String)
+  IoCompleted(drafts: Dict(String, StoredDraft))
+  IoFailed(Message)
 }
 
 type StoredDraft {
@@ -92,6 +95,7 @@ type State {
   State(
     drafts: Dict(String, StoredDraft),
     storage: Storage,
+    io: serial_io.Queue(Message),
     self: Subject(Message),
     archive_chat: fn(String) -> Result(Nil, String),
   )
@@ -114,12 +118,10 @@ pub fn supervised(
       let selector =
         process.new_selector() |> process.select(named) |> process.select(self)
       use drafts <- result.try(load_drafts(storage))
-      let state = State(drafts:, storage:, self:, archive_chat:)
-      retry_archive_jobs(state)
-      let state = expire(state)
-      // Resume cleanup if the previous process stopped after persisting Ready.
-      archive_ready_chats(state)
-      let _ = process.send_after(self, sweep_interval_ms, Sweep)
+      let state =
+        State(drafts:, storage:, self:, archive_chat:, io: serial_io.new())
+      // Resume cleanup after startup without blocking admission to the actor.
+      process.send(self, Sweep)
       Ok(
         actor.initialised(state)
         |> actor.selecting(selector)
@@ -176,23 +178,88 @@ pub fn archive_detached_chat(store: RecommendationsStore, chat: String) -> Nil {
 }
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
+  let next = case message {
+    IoCompleted(drafts) -> {
+      let state = State(..state, drafts:)
+      let #(io, next) = serial_io.complete(state.io)
+      return_next(state, io, next)
+    }
+    IoFailed(job) -> {
+      case job {
+        Insert(_, reply) -> process.send(reply, Error(StorageUnavailable))
+        Edit(_, _, reply) -> process.send(reply, Error(StorageUnavailable))
+        _ -> Nil
+      }
+      let #(io, next) = serial_io.complete(state.io)
+      return_next(state, io, next)
+    }
+    _ -> {
+      let #(io, next) = serial_io.enqueue(state.io, message)
+      return_next(state, io, next)
+    }
+  }
+  actor.continue(next)
+}
+
+fn return_next(
+  state: State,
+  io: serial_io.Queue(Message),
+  next: Option(Message),
+) -> State {
+  case next {
+    None -> Nil
+    Some(job) -> {
+      let self = state.self
+      let snapshot = State(..state, io: serial_io.new())
+      let _ =
+        process.spawn_unlinked(fn() {
+          safe_call(
+            fn() {
+              let result = perform(snapshot, job)
+              process.send(self, IoCompleted(result.drafts))
+            },
+            fn(error) {
+              logging.log(
+                logging.Warning,
+                "recommendation storage task exited: " <> error,
+              )
+              process.send(self, IoFailed(job))
+            },
+          )
+          case job {
+            Sweep -> {
+              let _ = process.send_after(self, sweep_interval_ms, Sweep)
+              Nil
+            }
+            _ -> Nil
+          }
+        })
+      Nil
+    }
+  }
+  State(..state, io:)
+}
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn safe_call(fun: fn() -> a, on_error: fn(String) -> a) -> a
+
+fn perform(state: State, message: Message) -> State {
   case message {
     Insert(draft, reply) -> {
       let #(state, outcome) = admit(expire(state), draft)
       process.send(reply, outcome)
-      actor.continue(state)
+      state
     }
     Edit(id, update, reply) -> {
       let #(state, outcome) = edit_draft(state, id, update, 3)
       process.send(reply, outcome)
-      actor.continue(state)
+      state
     }
     Sweep -> {
-      let _ = process.send_after(state.self, sweep_interval_ms, Sweep)
       retry_archive_jobs(state)
       let state = expire(state)
       archive_ready_chats(state)
-      actor.continue(state)
+      state
     }
     ChatArchived(id) -> {
       let #(state, _) =
@@ -202,15 +269,16 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
           fn(rec) { Some(Recommendation(..rec, chat_archived: True)) },
           3,
         )
-      actor.continue(state)
+      state
     }
     ArchiveJobCompleted(path) -> {
       let _ = delete_object(state.storage, path)
-      actor.continue(state)
+      state
     }
+    IoCompleted(_) | IoFailed(_) -> state
     ArchiveDetachedChat(chat) -> {
       archive_chat_async(state, None, chat)
-      actor.continue(state)
+      state
     }
   }
 }

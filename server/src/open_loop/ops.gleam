@@ -6,6 +6,7 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/http.{type Method, Get, Patch, Post}
 import gleam/int
 import gleam/json.{type Json}
@@ -25,6 +26,7 @@ import open_loop/model.{type Loop, Loop, ManualReview, Observing}
 import open_loop/monoid.{type MonoidClient}
 import open_loop/recommendations.{type Recommendation, type RecommendationsStore}
 import open_loop/registry.{type Registry}
+import open_loop/request_budget
 import open_loop/store.{type Store}
 import open_loop/worker.{
   type WorkerError, WorkerConflict, WorkerInternal, WorkerInvalid,
@@ -133,6 +135,100 @@ pub type McpReply {
   McpJson(status: Int, body: Json)
   McpAccepted
 }
+
+/// Deadline for REST and MCP operations, in milliseconds.
+pub const request_timeout_ms = 25_000
+
+pub fn begin_request(ctx: Context) -> Context {
+  case registry.deadline(ctx.registry) {
+    Some(_) -> ctx
+    None ->
+      Context(
+        ..ctx,
+        registry: registry.with_deadline(
+          ctx.registry,
+          broker.monotonic_ms() + request_timeout_ms,
+        ),
+      )
+  }
+}
+
+fn uses_loop_worker(op: Op) -> Bool {
+  op.method != Get && string.starts_with(op.path, "/api/v1/loops/{id}")
+}
+
+/// Bound permission lookups using the same clock before any mutation dispatch.
+pub fn before_dispatch(ctx: Context, run: fn() -> a) -> Result(a, Failure) {
+  let ctx = begin_request(ctx)
+  let assert Some(deadline) = registry.deadline(ctx.registry)
+  let reply = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      request_run(
+        fn() {
+          let value = run()
+          case broker.monotonic_ms() < deadline {
+            True -> process.send(reply, Ok(value))
+            False -> Nil
+          }
+        },
+        fn(_) {
+          process.send(
+            reply,
+            Error(Unavailable("request dependency unavailable")),
+          )
+        },
+      )
+    })
+  process.receive(reply, int.max(0, deadline - broker.monotonic_ms()))
+  |> result.unwrap(Error(timeout_failure(False)))
+}
+
+pub fn execute(
+  ctx: Context,
+  op: Op,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  let ctx = begin_request(ctx)
+  let assert Some(deadline) = registry.deadline(ctx.registry)
+  let budget = request_budget.new(deadline)
+  let reply = process.new_subject()
+  let registry = registry.with_budget(ctx.registry, budget)
+  let _ =
+    process.spawn_unlinked(fn() {
+      let outcome = case
+        op.method == Get || uses_loop_worker(op) || request_budget.admit(budget)
+      {
+        True ->
+          request_run(fn() { op.run(Context(..ctx, registry:), args) }, fn(_) {
+            Error(timeout_failure(request_budget.expire(budget)))
+          })
+        False -> Error(timeout_failure(False))
+      }
+      case request_budget.remaining(budget) > 0 {
+        True -> process.send(reply, outcome)
+        False -> Nil
+      }
+    })
+  case process.receive(reply, int.max(0, request_budget.remaining(budget))) {
+    Ok(outcome) -> outcome
+    Error(_) -> Error(timeout_failure(request_budget.expire(budget)))
+  }
+}
+
+fn timeout_failure(dispatched: Bool) -> Failure {
+  case dispatched {
+    True ->
+      OutcomeUnknown(
+        "request deadline expired after dispatch; check the operation before retrying",
+      )
+    False ->
+      Unavailable("request deadline expired before dispatch; retry the request")
+  }
+}
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn request_run(fun: fn() -> a, on_error: fn(String) -> a) -> a
 
 pub fn all() -> List(Op) {
   [
@@ -2760,6 +2856,7 @@ pub fn openapi_json(version: String) -> Json {
     })
   json.object([
     #("openapi", json.string("3.1.0")),
+    #("x-request-timeout-ms", json.int(request_timeout_ms)),
     #(
       "info",
       json.object([
@@ -2800,26 +2897,22 @@ fn op_openapi(op: Op) -> Json {
       ])
     })
   let body_params = list.filter(op.params, fn(p) { p.location == Body })
-  let failures = case
-    op.method != Get
-    && {
-      op.path == "/api/v1/loops"
-      || string.starts_with(op.path, "/api/v1/loops/{id}")
-    }
-  {
-    True ->
+  let unavailable =
+    Unavailable(
+      "The request expired before dispatch or a required service is temporarily unavailable.",
+    )
+  let failures = case op.method {
+    Get -> [worker_failure_response(unavailable)]
+    _ ->
       list.map(
         [
-          Unavailable(
-            "The Loop or a required service is temporarily unavailable.",
-          ),
+          unavailable,
           OutcomeUnknown(
-            "The operation may have committed. Check the Loop before retrying.",
+            "The operation may have committed. Check its result before retrying.",
           ),
         ],
         worker_failure_response,
       )
-    False -> []
   }
   let base = [
     #("operationId", json.string(op.id)),
@@ -2980,7 +3073,7 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
                 rpc_error(id, -32_601, "Unknown MCP tool: " <> tool_name),
               )
             Ok(op) ->
-              case op.run(ctx, arguments) {
+              case execute(ctx, op, arguments) {
                 Ok(res) ->
                   McpJson(
                     200,
@@ -3004,7 +3097,7 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
                     ),
                   )
                 Error(err) -> {
-                  let #(_, code, msg) = failure_info(err)
+                  let #(status, code, msg) = failure_info(err)
                   McpJson(
                     200,
                     rpc_ok(
@@ -3023,6 +3116,7 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
                                       json.object([
                                         #("code", json.string(code)),
                                         #("message", json.string(msg)),
+                                        #("status", json.int(status)),
                                       ]),
                                     ),
                                   ),
