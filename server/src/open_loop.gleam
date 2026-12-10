@@ -143,6 +143,9 @@ fn start_server() -> Nil {
   }
   let application =
     supervision.supervisor(fn() {
+      // This root child is temporary. Its startup check runs once per server,
+      // before its own supervised children can start or restart.
+      check_storage_at_startup(storage)
       start_application(
         bind,
         port,
@@ -180,14 +183,7 @@ fn start_server() -> Nil {
   }
 }
 
-fn start_application(
-  bind: String,
-  port: Int,
-  is_loopback: Bool,
-  auth_cfg: auth.AuthConfig,
-  broker_config: broker_config.Config,
-  storage: storage_port.Storage,
-) -> actor.StartResult(supervisor.Supervisor) {
+fn check_storage_at_startup(storage: storage_port.Storage) -> Nil {
   case storage.mode {
     "s3" ->
       case storage.test_connection() {
@@ -197,7 +193,16 @@ fn start_application(
       }
     _ -> Nil
   }
+}
 
+fn start_application(
+  bind: String,
+  port: Int,
+  is_loopback: Bool,
+  auth_cfg: auth.AuthConfig,
+  broker_config: broker_config.Config,
+  storage: storage_port.Storage,
+) -> actor.StartResult(supervisor.Supervisor) {
   let broker = broker.named(broker_config)
   let ws_name = process.new_name("open_loop_workspaces")
   let hub_name = process.new_name("open_loop_events")

@@ -66,9 +66,8 @@ Then open <http://127.0.0.1:8080>.
 Set `OPEN_LOOP_STORAGE=s3://bucket[/prefix]` to store all persistent Open
 Loop records in an existing S3-compatible bucket. For Cloudflare R2 or
 MinIO, set `OPEN_LOOP_S3_ENDPOINT` to the service's HTTP(S) origin. HTTPS
-uses the operating system's trusted CA certificates. Open Loop writes a
-private PEM bundle once per process, so HTTPS S3 requires a writable
-temporary directory (`TMPDIR`, then `TEMP`, then `/tmp`).
+uses the operating system's trusted CA certificates. S3 responses are
+limited to 10 KiB of headers and 64 MiB of body data.
 
 | Variable | AWS fallback | Default |
 |---|---|---|

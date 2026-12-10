@@ -454,6 +454,8 @@ fn attempt(
     False ->
       case outcome {
         Ok(#(status, headers, body)) -> Ok(Response(status:, headers:, body:))
+        Error(_) if !retryable ->
+          Error(port.ConnectionFailed("S3 conditional write outcome unknown"))
         Error(_) -> Error(port.ConnectionFailed("S3 transport error"))
       }
   }
