@@ -5,7 +5,7 @@
 import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
-import gleam/erlang/process.{type Subject}
+import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
@@ -15,6 +15,7 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import logging
+import open_loop/actor_call
 import open_loop/model
 import open_loop/serial_io
 import open_loop/storage/port.{type Storage, type StorageError}
@@ -83,12 +84,23 @@ pub opaque type Message {
   ChatArchived(String)
   ArchiveJobCompleted(String)
   ArchiveDetachedChat(String)
-  IoCompleted(drafts: Dict(String, StoredDraft))
-  IoFailed(Message)
+  IoCompleted(Pid, drafts: Dict(String, StoredDraft))
+  IoFailed(Pid)
+  IoDown(process.Down)
+  RetryReload
 }
 
 type StoredDraft {
   StoredDraft(rec: Recommendation, etag: String)
+}
+
+type DraftJob {
+  Work(Message)
+  ReloadDrafts
+}
+
+type ActiveJob {
+  ActiveJob(pid: Pid, monitor: process.Monitor, job: DraftJob)
 }
 
 type State {
@@ -96,6 +108,8 @@ type State {
     drafts: Dict(String, StoredDraft),
     storage: Storage,
     io: serial_io.Queue(Message),
+    active: Option(ActiveJob),
+    recovering: Bool,
     self: Subject(Message),
     archive_chat: fn(String) -> Result(Nil, String),
   )
@@ -116,10 +130,21 @@ pub fn supervised(
       // registers the same name again.
       let self = process.new_subject()
       let selector =
-        process.new_selector() |> process.select(named) |> process.select(self)
+        process.new_selector()
+        |> process.select(named)
+        |> process.select(self)
+        |> process.select_monitors(IoDown)
       use drafts <- result.try(load_drafts(storage))
       let state =
-        State(drafts:, storage:, self:, archive_chat:, io: serial_io.new())
+        State(
+          drafts:,
+          storage:,
+          self:,
+          archive_chat:,
+          io: serial_io.new(),
+          active: None,
+          recovering: False,
+        )
       // Resume cleanup after startup without blocking admission to the actor.
       process.send(self, Sweep)
       Ok(
@@ -178,66 +203,112 @@ pub fn archive_detached_chat(store: RecommendationsStore, chat: String) -> Nil {
 }
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
+  let recovering = state.recovering
   let next = case message {
-    IoCompleted(drafts) -> {
-      let state = State(..state, drafts:)
-      let #(io, next) = serial_io.complete(state.io)
-      return_next(state, io, next)
-    }
-    IoFailed(job) -> {
-      case job {
-        Insert(_, reply) -> process.send(reply, Error(StorageUnavailable))
-        Edit(_, _, reply) -> process.send(reply, Error(StorageUnavailable))
-        _ -> Nil
+    IoCompleted(pid, drafts) ->
+      case state.active {
+        Some(ActiveJob(active, monitor, job)) if pid == active -> {
+          process.demonitor_process(monitor)
+          schedule_sweep(state.self, job)
+          let #(io, next) = serial_io.complete(state.io)
+          launch(
+            State(..state, drafts:, io:, active: None, recovering: False),
+            option.map(next, Work),
+          )
+        }
+        _ -> state
       }
-      let #(io, next) = serial_io.complete(state.io)
-      return_next(state, io, next)
+    IoFailed(pid) | IoDown(process.ProcessDown(pid:, ..)) ->
+      case state.active {
+        Some(ActiveJob(active, monitor, job)) if pid == active -> {
+          process.demonitor_process(monitor)
+          recover(State(..state, active: None, recovering: True), job)
+        }
+        _ -> state
+      }
+    IoDown(process.PortDown(..)) -> state
+    RetryReload ->
+      case state.active, state.recovering {
+        None, True -> launch(state, Some(ReloadDrafts))
+        _, _ -> state
+      }
+    Insert(..) | Edit(..) if recovering -> {
+      fail_job(message)
+      state
     }
     _ -> {
       let #(io, next) = serial_io.enqueue(state.io, message)
-      return_next(state, io, next)
+      launch(State(..state, io:), option.map(next, Work))
     }
   }
   actor.continue(next)
 }
 
-fn return_next(
-  state: State,
-  io: serial_io.Queue(Message),
-  next: Option(Message),
-) -> State {
-  case next {
-    None -> Nil
-    Some(job) -> {
-      let self = state.self
-      let snapshot = State(..state, io: serial_io.new())
-      let _ =
-        process.spawn_unlinked(fn() {
-          safe_call(
-            fn() {
-              let result = perform(snapshot, job)
-              process.send(self, IoCompleted(result.drafts))
-            },
-            fn(error) {
-              logging.log(
-                logging.Warning,
-                "recommendation storage task exited: " <> error,
-              )
-              process.send(self, IoFailed(job))
-            },
-          )
-          case job {
-            Sweep -> {
-              let _ = process.send_after(self, sweep_interval_ms, Sweep)
-              Nil
-            }
-            _ -> Nil
-          }
-        })
-      Nil
+fn recover(state: State, job: DraftJob) -> State {
+  case job {
+    Work(message) -> {
+      fail_job(message)
+      schedule_sweep(state.self, job)
+      launch(state, Some(ReloadDrafts))
+    }
+    ReloadDrafts -> {
+      let _ = process.send_after(state.self, 1000, RetryReload)
+      state
     }
   }
-  State(..state, io:)
+}
+
+fn fail_job(message: Message) -> Nil {
+  case message {
+    Insert(_, reply) -> process.send(reply, Error(StorageUnavailable))
+    Edit(_, _, reply) -> process.send(reply, Error(StorageUnavailable))
+    _ -> Nil
+  }
+}
+
+fn schedule_sweep(self: Subject(Message), job: DraftJob) -> Nil {
+  case job {
+    Work(Sweep) -> {
+      let _ = process.send_after(self, sweep_interval_ms, Sweep)
+      Nil
+    }
+    _ -> Nil
+  }
+}
+
+fn launch(state: State, next: Option(DraftJob)) -> State {
+  case next {
+    None -> state
+    Some(job) -> {
+      let self = state.self
+      let snapshot = State(..state, io: serial_io.new(), active: None)
+      let #(pid, monitor) =
+        actor_call.spawn_monitored(fn() {
+          let outcome =
+            safe_call(
+              fn() {
+                case job {
+                  Work(message) -> Ok(perform(snapshot, message).drafts)
+                  ReloadDrafts -> load_drafts(snapshot.storage)
+                }
+              },
+              Error,
+            )
+          let message = case outcome {
+            Ok(drafts) -> IoCompleted(process.self(), drafts)
+            Error(error) -> {
+              logging.log(
+                logging.Warning,
+                "recommendation storage task failed: " <> error,
+              )
+              IoFailed(process.self())
+            }
+          }
+          process.send(self, message)
+        })
+      State(..state, active: Some(ActiveJob(pid, monitor, job)))
+    }
+  }
 }
 
 @external(erlang, "open_loop_ffi", "safe_call")
@@ -275,7 +346,7 @@ fn perform(state: State, message: Message) -> State {
       let _ = delete_object(state.storage, path)
       state
     }
-    IoCompleted(_) | IoFailed(_) -> state
+    IoCompleted(..) | IoFailed(_) | IoDown(_) | RetryReload -> state
     ArchiveDetachedChat(chat) -> {
       archive_chat_async(state, None, chat)
       state

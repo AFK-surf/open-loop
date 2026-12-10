@@ -8,6 +8,7 @@ import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/reference.{type Reference}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
@@ -21,6 +22,7 @@ import gleam/string
 import gleam/uri
 import logging
 import mist
+import open_loop/actor_call
 import open_loop/broker/port as broker
 import open_loop/events.{type Hub as EventsHub, Event}
 import open_loop/model.{type Loop}
@@ -34,7 +36,17 @@ const heartbeat_interval_ms = 15_000
 
 const stale_timeout_ms = 45_000
 
-const rpc_timeout_ms = 25_000
+pub const rpc_timeout_ms = 25_000
+
+pub const station_lookup_timeout_ms = 3000
+
+pub fn sequence_timeout_ms() -> Int {
+  port.operation_timeout_ms + 25_000
+}
+
+pub fn station_call_timeout_ms() -> Int {
+  station_lookup_timeout_ms + rpc_timeout_ms
+}
 
 pub const default_monoid_app_url = "https://app.still.fail"
 
@@ -92,7 +104,7 @@ pub opaque type Message {
     post_key: String,
     reply: fn(Result(Int, String)) -> Nil,
   )
-  SeqCompleted(SeqJob, Result(#(Dict(String, Int), Int), String))
+  SeqCompleted(pid: Pid, job: SeqJob, outcome: SeqOutcome)
   ListStations(workspace_id: Option(String), reply: Subject(List(StationInfo)))
   CallStation(
     rpc_id: String,
@@ -130,6 +142,13 @@ type SeqJob {
   PersistObserved(List(#(String, Int)))
   Allocate(String, Subject(Result(Int, String)))
   Post(String, String, String, fn(Result(Int, String)) -> Nil)
+}
+
+type SeqOutcome =
+  Result(#(Dict(String, Int), Int), String)
+
+type ActiveSeq {
+  ActiveSeq(Pid, process.Monitor, SeqJob)
 }
 
 type StationRequest {
@@ -173,6 +192,7 @@ type State {
     storage: Option(Storage),
     self: Subject(Message),
     seq_io: serial_io.Queue(SeqJob),
+    seq_active: Option(ActiveSeq),
     broker: broker.Broker,
     remote_pending: Dict(
       String,
@@ -272,6 +292,7 @@ fn start_with_options(
         storage:,
         self:,
         seq_io: serial_io.new(),
+        seq_active: None,
         broker:,
         remote_pending: dict.new(),
         stations: dict.new(),
@@ -309,7 +330,8 @@ fn cluster_stations(
 ) -> List(StationInfo) {
   let reply = process.new_subject()
   process.send(hub.subject, ListStations(workspace_id, reply))
-  let local = process.receive(reply, 3000) |> result.unwrap([])
+  let local =
+    process.receive(reply, station_lookup_timeout_ms) |> result.unwrap([])
   case hub.broker.mode {
     "redis" -> {
       let remote = remote_stations(hub, workspace_id)
@@ -404,16 +426,21 @@ pub fn verify_connector_auth(
 }
 
 type WsMsg {
-  PostRecorded(
+  PostTimedOut(Reference)
+  PostRecorded(Reference, Result(Int, String))
+  SendText(String)
+  HeartbeatTick
+  CloseNow
+}
+
+type PendingPost {
+  PendingPost(
     id: String,
     task: String,
     text: String,
     declared: Option(String),
-    outcome: Result(Int, String),
+    timer: process.Timer,
   )
-  SendText(String)
-  HeartbeatTick
-  CloseNow
 }
 
 type WsState {
@@ -425,6 +452,7 @@ type WsState {
     events: EventsHub,
     self: Subject(WsMsg),
     last_rx_ms: Int,
+    pending_posts: Dict(Reference, PendingPost),
   )
 }
 
@@ -552,12 +580,13 @@ pub fn handle_ws(
           events:,
           self:,
           last_rx_ms: now,
+          pending_posts: dict.new(),
         ),
         Some(selector),
       )
     },
     on_close: fn(st: WsState) {
-      process.send(st.hub.subject, Unregister(st.conn_id))
+      send_hub(st.hub, Unregister(st.conn_id))
       logging.log(
         logging.Info,
         "monoid connector offline: "
@@ -594,13 +623,21 @@ pub fn handle_ws(
                 Error(_) -> mist.stop()
               }
           }
-        mist.Custom(PostRecorded(id, task, text, declared, outcome)) ->
+        mist.Custom(PostTimedOut(post)) ->
           case authorized() {
             False -> mist.stop()
-            True -> {
-              complete_post(st, conn, id, task, text, declared, outcome)
-              mist.continue(st)
-            }
+            True ->
+              mist.continue(finish_ws_post(
+                st,
+                conn,
+                post,
+                Error("timed out recording task post"),
+              ))
+          }
+        mist.Custom(PostRecorded(post, outcome)) ->
+          case authorized() {
+            False -> mist.stop()
+            True -> mist.continue(finish_ws_post(st, conn, post, outcome))
           }
         mist.Custom(HeartbeatTick) -> {
           let now = now_ms()
@@ -615,8 +652,7 @@ pub fn handle_ws(
             }
             True, False -> {
               case st.hub.broker.mode {
-                "redis" ->
-                  process.send(st.hub.subject, Touch(st.conn_id, st.last_rx_ms))
+                "redis" -> send_hub(st.hub, Touch(st.conn_id, st.last_rx_ms))
                 _ -> Nil
               }
               let delay = heartbeat_interval_ms
@@ -633,8 +669,8 @@ pub fn handle_ws(
             False -> mist.stop()
             True -> {
               let now = now_ms()
-              handle_ws_text(st, raw, now, conn)
-              mist.continue(WsState(..st, last_rx_ms: now))
+              let updated = handle_ws_text(st, raw, now, conn)
+              mist.continue(WsState(..updated, last_rx_ms: now))
             }
           }
         mist.Binary(_) -> mist.continue(st)
@@ -649,11 +685,26 @@ fn handle_ws_text(
   raw: String,
   now: Int,
   conn: mist.WebsocketConnection,
-) -> Nil {
+) -> WsState {
   let frame_type =
     json.parse(raw, decode.at(["type"], decode.string)) |> result.unwrap("")
   case frame_type {
-    "heartbeat" -> process.send(st.hub.subject, Touch(st.conn_id, now))
+    "request" -> handle_station_request(st, raw, conn)
+    _ -> {
+      handle_station_event(st, frame_type, raw, now)
+      st
+    }
+  }
+}
+
+fn handle_station_event(
+  st: WsState,
+  frame_type: String,
+  raw: String,
+  now: Int,
+) -> Nil {
+  case frame_type {
+    "heartbeat" -> send_hub(st.hub, Touch(st.conn_id, now))
     "metadata" -> {
       let #(sf_ws_id, ws_name, sf_station_id, sf_origin) =
         parse_stillfail_workspace_meta(raw)
@@ -667,8 +718,8 @@ fn handle_ws_text(
       let hostname =
         json.parse(raw, decode.at(["system_info", "hostname"], decode.string))
         |> option.from_result
-      process.send(
-        st.hub.subject,
+      send_hub(
+        st.hub,
         UpdateMetadata(
           conn_id: st.conn_id,
           workspace: sf_ws_id,
@@ -699,8 +750,7 @@ fn handle_ws_text(
     }
     "response" ->
       case json.parse(raw, decode.at(["id"], decode.string)) {
-        Ok(rpc_id) ->
-          process.send(st.hub.subject, ResolveRpc(st.conn_id, rpc_id, Ok(raw)))
+        Ok(rpc_id) -> send_hub(st.hub, ResolveRpc(st.conn_id, rpc_id, Ok(raw)))
         Error(_) -> Nil
       }
     "error" ->
@@ -709,14 +759,10 @@ fn handle_ws_text(
           let err_msg =
             json.parse(raw, decode.at(["error"], decode.string))
             |> result.unwrap("Monoid station rejected request")
-          process.send(
-            st.hub.subject,
-            ResolveRpc(st.conn_id, rpc_id, Error(err_msg)),
-          )
+          send_hub(st.hub, ResolveRpc(st.conn_id, rpc_id, Error(err_msg)))
         }
         Error(_) -> Nil
       }
-    "request" -> handle_station_request(st, raw, conn)
     _ -> Nil
   }
 }
@@ -725,17 +771,18 @@ fn handle_station_request(
   st: WsState,
   raw: String,
   conn: mist.WebsocketConnection,
-) -> Nil {
+) -> WsState {
   let req_id =
     json.parse(raw, decode.at(["id"], decode.string)) |> result.unwrap("")
   let method =
     json.parse(raw, decode.at(["method"], decode.string)) |> result.unwrap("")
   case req_id, method {
-    "", _ -> Nil
+    "", _ -> st
     id, "task.hello" -> {
       let pairs = parse_hello_tasks(raw)
-      process.send(st.hub.subject, SyncTaskSeqs(st.conn_id, pairs))
+      send_hub(st.hub, SyncTaskSeqs(st.conn_id, pairs))
       send_rpc_response(conn, id, json.object([]))
+      st
     }
     id, "task.post" -> {
       let task_id =
@@ -747,7 +794,10 @@ fn handle_station_request(
         |> result.unwrap("")
         |> string.trim
       case string.starts_with(task_id, "open-loop-") {
-        False -> send_rpc_error(conn, id, "unknown Open Loop task id")
+        False -> {
+          send_rpc_error(conn, id, "unknown Open Loop task id")
+          st
+        }
         True -> {
           let text =
             json.parse(raw, decode.at(["params", "text"], decode.string))
@@ -757,22 +807,59 @@ fn handle_station_request(
             json.parse(raw, decode.at(["params", "declared"], decode.string))
             |> option.from_result
           let WsState(self:, hub:, conn_id:, ..) = st
-          process.send(
-            hub.subject,
-            RecordPost(conn_id:, task_id:, post_key:, reply: fn(result) {
+          let post = reference.new()
+          let timer =
+            process.send_after(self, sequence_timeout_ms(), PostTimedOut(post))
+          let reply = fn(result) {
+            process.send(self, PostRecorded(post, result))
+          }
+          safe_call(
+            fn() {
               process.send(
-                self,
-                PostRecorded(id, task_id, text, declared, result),
+                hub.subject,
+                RecordPost(conn_id:, task_id:, post_key:, reply:),
               )
-            }),
+            },
+            fn(_) { reply(Error("connector hub unavailable")) },
+          )
+          let pending = PendingPost(id, task_id, text, declared, timer)
+          WsState(
+            ..st,
+            pending_posts: dict.insert(st.pending_posts, post, pending),
           )
         }
       }
     }
-    id, "stats.index" | id, "task.index" ->
+    id, "stats.index" | id, "task.index" -> {
       send_rpc_response(conn, id, json.object([]))
-    id, other ->
+      st
+    }
+    id, other -> {
       send_rpc_error(conn, id, other <> " is not handled by Open Loop")
+      st
+    }
+  }
+}
+
+fn send_hub(hub: ConnectorHub, message: Message) -> Nil {
+  safe_call(fn() { process.send(hub.subject, message) }, fn(_) { Nil })
+}
+
+// The socket owner decides which response wins. The hub can exit before or
+// after sending a completion without disabling the socket's timer.
+fn finish_ws_post(
+  st: WsState,
+  conn: mist.WebsocketConnection,
+  post: Reference,
+  outcome: Result(Int, String),
+) -> WsState {
+  case dict.get(st.pending_posts, post) {
+    Error(_) -> st
+    Ok(PendingPost(id, task, text, declared, timer)) -> {
+      let _ = process.cancel_timer(timer)
+      complete_post(st, conn, id, task, text, declared, outcome)
+      WsState(..st, pending_posts: dict.delete(st.pending_posts, post))
+    }
   }
 }
 
@@ -1085,7 +1172,7 @@ fn parse_hello_tasks(raw: String) -> List(#(String, Int)) {
 fn next_task_seq(hub: ConnectorHub, task_id: String) -> Result(Int, String) {
   let reply = process.new_subject()
   process.send(hub.subject, NextTaskSeq(task_id, reply))
-  case process.receive(reply, port.operation_timeout_ms + 25_000) {
+  case process.receive(reply, sequence_timeout_ms()) {
     Ok(seq) -> seq
     Error(_) -> Error("connector hub timed out allocating task sequence")
   }
@@ -1491,14 +1578,24 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
         })
       actor.continue(next_state)
     }
-    Gone(process.ProcessDown(pid:, ..)) -> {
-      let matching =
-        dict.values(state.stations)
-        |> list.filter(fn(e) { e.pid == pid })
-        |> list.map(fn(e) { e.info.conn_id })
-      let next_state = list.fold(matching, state, remove_station)
-      actor.continue(next_state)
-    }
+    Gone(process.ProcessDown(pid:, ..)) ->
+      case state.seq_active {
+        Some(ActiveSeq(active, monitor, job)) if pid == active -> {
+          process.demonitor_process(monitor)
+          actor.continue(finish_sequence(
+            state,
+            job,
+            Error("connector sequence storage task exited"),
+          ))
+        }
+        _ -> {
+          let matching =
+            dict.values(state.stations)
+            |> list.filter(fn(e) { e.pid == pid })
+            |> list.map(fn(e) { e.info.conn_id })
+          actor.continue(list.fold(matching, state, remove_station))
+        }
+      }
     Gone(process.PortDown(..)) -> actor.continue(state)
     Touch(conn_id, at_ms) ->
       case dict.get(state.stations, conn_id) {
@@ -1606,11 +1703,21 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
         state,
         Post(conn_id, task_id, post_key, reply),
       ))
-    SeqCompleted(job, outcome) -> {
-      let state = apply_sequence(state, job, outcome)
-      let #(queue, next) = serial_io.complete(state.seq_io)
-      actor.continue(launch_sequence(State(..state, seq_io: queue), next))
-    }
+    SeqCompleted(pid, job, outcome) ->
+      case state.seq_active {
+        Some(ActiveSeq(active, monitor, _)) if pid == active -> {
+          process.demonitor_process(monitor)
+          actor.continue(finish_sequence(state, job, outcome))
+        }
+        None ->
+          // Validation and deduplicated posts complete through the same
+          // message path without spawning a storage task.
+          case pid == process.self() {
+            True -> actor.continue(finish_sequence(state, job, outcome))
+            False -> actor.continue(state)
+          }
+        _ -> actor.continue(state)
+      }
     ListStations(ws_filter, reply) -> {
       let items =
         dict.values(state.stations)
@@ -1994,7 +2101,8 @@ fn route_station(
     hub.subject,
     PickStation(workspace_id, preferred_station, exact_station, task_id, reply),
   )
-  let local = process.receive(reply, 3000) |> result.unwrap(None)
+  let local =
+    process.receive(reply, station_lookup_timeout_ms) |> result.unwrap(None)
   let local =
     option.map(local, fn(info) { RemoteStation(hub.broker.instance_id, info) })
   let local_matches = case local, preferred_station {
@@ -2239,6 +2347,12 @@ fn load_seqs(
   }
 }
 
+fn finish_sequence(state: State, job: SeqJob, outcome: SeqOutcome) -> State {
+  let state = apply_sequence(state, job, outcome)
+  let #(queue, next) = serial_io.complete(state.seq_io)
+  launch_sequence(State(..state, seq_io: queue, seq_active: None), next)
+}
+
 fn enqueue_sequence(state: State, job: SeqJob) -> State {
   let #(queue, next) = serial_io.enqueue(state.seq_io, job)
   launch_sequence(State(..state, seq_io: queue), next)
@@ -2263,7 +2377,7 @@ fn launch_sequence(state: State, job: Option(SeqJob)) -> State {
   }
   let seqs = state.task_seqs
   case job {
-    None -> Nil
+    None -> state
     Some(job) -> {
       let plan = case job {
         PersistObserved(_) if seqs == old_seqs -> Error(Ok(#(old_seqs, 0)))
@@ -2282,11 +2396,14 @@ fn launch_sequence(state: State, job: Option(SeqJob)) -> State {
           }
       }
       case plan {
-        Error(outcome) -> process.send(state.self, SeqCompleted(job, outcome))
+        Error(outcome) -> {
+          process.send(state.self, SeqCompleted(process.self(), job, outcome))
+          state
+        }
         Ok(task) -> {
           let State(storage:, self:, task_seqs:, ..) = state
-          let _ =
-            process.spawn_unlinked(fn() {
+          let #(pid, monitor) =
+            actor_call.spawn_monitored(fn() {
               let outcome =
                 safe_call(
                   fn() {
@@ -2303,14 +2420,13 @@ fn launch_sequence(state: State, job: Option(SeqJob)) -> State {
                   },
                   fn(_) { Error("connector sequence storage unavailable") },
                 )
-              process.send(self, SeqCompleted(job, outcome))
+              process.send(self, SeqCompleted(process.self(), job, outcome))
             })
-          Nil
+          State(..state, seq_active: Some(ActiveSeq(pid, monitor, job)))
         }
       }
     }
   }
-  state
 }
 
 fn post_workspace(

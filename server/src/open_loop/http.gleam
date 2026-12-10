@@ -135,7 +135,7 @@ pub fn handle_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
   use <- wisp.rescue_crashes
   let resp = case check_host(req, ctx) {
     Error(r) -> r
-    Ok(_) -> route_wisp(req, ops.begin_request(ctx))
+    Ok(_) -> route_wisp(req, ctx)
   }
   with_security_headers(resp)
 }
@@ -215,15 +215,18 @@ fn route_wisp(req: wisp.Request, ctx: Context) -> wisp.Response {
     Get, ["api", "v1", "auth", "github-app", "callback"] ->
       handle_github_app_callback(req, ctx)
     Post, ["mcp"] -> {
-      use principal <- guard_mcp_mutation(req, ctx)
-      use body <- require_request_body(req, ctx)
+      let started_at = broker.monotonic_ms()
+      // The tool name is available only after the bounded body read.
+      let ingress = ops.begin_request(ctx, ops.request_timeout_ms)
+      use principal <- guard_mcp_mutation(req, ingress)
+      use body <- require_request_body(req, ingress)
       let req_ctx =
         Context(
           ..ctx,
           actor: principal,
           active_workspace: extract_workspace_header(req),
         )
-      case ops.handle_mcp_request(req_ctx, body) {
+      case ops.handle_mcp_request_at(req_ctx, body, started_at) {
         McpAccepted -> wisp.response(202)
         McpJson(status, reply) ->
           wisp.json_response(json.to_string(reply), status)
@@ -250,6 +253,7 @@ fn dispatch_op(
   case ops.match_route(req.method, segments) {
     None -> json_error(404, "not_found", "unknown API operation")
     Some(#(op, path_params)) -> {
+      let ctx = ops.begin_request(ctx, op.timeout_ms)
       let auth_needed = op.id != "health.get"
       let check = case auth_needed {
         True ->

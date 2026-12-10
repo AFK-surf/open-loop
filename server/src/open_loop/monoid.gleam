@@ -21,6 +21,15 @@ import gleam/string
 import logging
 import open_loop/model.{type BuildRun, type Loop, type Solution, type Suggestion}
 
+pub const mcp_session_timeout_ms = 50_000
+
+pub const mcp_http_timeout_ms = 20_000
+
+/// A tool call can reinitialize and repeat once after a session reset.
+pub fn mcp_tool_timeout_ms() -> Int {
+  2 * { mcp_session_timeout_ms + mcp_http_timeout_ms }
+}
+
 pub type MonoidClient {
   MonoidClient(
     name: String,
@@ -181,7 +190,7 @@ fn await_session(
 ) -> Result(#(Option(String), Int, Int), String) {
   let reply = process.new_subject()
   process.send(session, EnsureSession(mcp_url:, token:, reply:))
-  case process.receive(reply, 50_000) {
+  case process.receive(reply, mcp_session_timeout_ms) {
     Ok(res) -> res
     Error(_) -> Error("Monoid MCP session handshake timed out")
   }
@@ -690,7 +699,7 @@ fn send_mcp_http(
   }
   use resp <- result.try(
     httpc.configure()
-    |> httpc.timeout(20_000)
+    |> httpc.timeout(mcp_http_timeout_ms)
     |> httpc.dispatch(req)
     |> result.map_error(fn(e) {
       logging.log(

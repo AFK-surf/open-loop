@@ -91,6 +91,8 @@ type StartupStep {
 
 const leased_startup = [ReadSnapshot, FenceOwnership, ReadSnapshot]
 
+// A stalled autonomous startup can take about seven minutes to reach this
+// watchdog. HTTP and MCP callers have independent operation deadlines.
 fn start_timeout_ms() -> Int {
   let round_trips =
     list.fold(leased_startup, 0, fn(total, step) {
@@ -531,8 +533,8 @@ fn launch(
 ) -> State {
   let State(deps:, broker:, worker_sup:, self:, ..) = state
   let registry_pid = process.self()
-  let pid =
-    process.spawn_unlinked(fn() {
+  let #(pid, _) =
+    actor_call.spawn_monitored(fn() {
       let outcome =
         safe_call(
           fn() {
@@ -552,7 +554,6 @@ fn launch(
         )
       process.send(self, StartComplete(loop_id, process.self(), outcome))
     })
-  let _ = process.monitor(pid)
   let timer =
     process.send_after(self, start_timeout_ms(), StartExpired(loop_id, pid))
   State(
