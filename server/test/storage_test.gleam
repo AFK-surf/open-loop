@@ -471,14 +471,14 @@ pub fn reclaimer_interleaves_safely_with_root_publication_test() {
   process.send(before_cas, #(1, 2, 0))
   let signal = gc_signal(loop.id, 10)
   assert store.put_signal(st, signal) == Ok(signal)
-  // At the old timestamp, the collector must fence the delayed publication.
-  // A standalone write must not retry publication of that version on a fresh root.
+  // The collector fences and deletes the delayed version. The caller stages
+  // a new one before retrying and publishes exactly one replacement signal.
   process.send(before_cas, #(2, 0, 1))
-  assert store.put_signal(st, gc_signal(loop.id, 20))
-    == Error(store.Conflict("stored record has changed"))
+  let newest = gc_signal(loop.id, 20)
+  assert store.put_signal(st, newest) == Ok(newest)
   let assert Ok(versions) = disk.list(loop_fence.version_directory(loop.id))
-  assert list.length(versions) == 1
-  assert store.list_signals(st, loop.id) == Ok([signal])
+  assert list.length(versions) == 2
+  assert store.list_signals(st, loop.id) == Ok([newest])
   let _ = remove_root(root)
 }
 
@@ -513,6 +513,53 @@ pub fn replicas_can_reclaim_the_same_version_and_missing_roots_are_skipped_test(
   assert reclaimer.plan_loop(a, "no_root", gc_time(a, "no_root")) == Ok(None)
   let assert Ok(_) = a.read_object(path)
   s3_loopback.stop(server)
+}
+
+pub fn reclaimer_continues_after_corrupt_roots_and_failed_deletes_test() {
+  let path = "/tmp/open-loop-storage-" <> random_hex(12)
+  let disk = local_fs.new(path)
+  let assert Ok(st) = store.start_with_storage(disk, None)
+  let bad = "loop_a_corrupt"
+  let blocked = "loop_b_blocked"
+  let clean = "loop_c_clean"
+  let loop = sample_loop("ws_local")
+  list.each([blocked, clean], fn(id) {
+    let assert Ok(_) = store.put_loop(st, model.Loop(..loop, id:))
+    Nil
+  })
+  let assert Ok(_) = disk.write_atomic("loops/" <> bad <> ".json", <<255>>)
+  let orphan = fn(id) { loop_fence.version_directory(id) <> "/orphan.json" }
+  list.each([bad, blocked, clean], fn(id) {
+    let assert Ok(_) = disk.put_if_none_match(orphan(id), <<>>)
+    Nil
+  })
+  let attempts = process.new_subject()
+  let storage =
+    port.Storage(..disk, delete: fn(path) {
+      process.send(attempts, path)
+      case path == orphan(blocked) {
+        True -> Error(port.PermissionDenied)
+        False -> disk.delete(path)
+      }
+    })
+  let cutoff = gc_time(disk, clean) + 1000
+  let state =
+    list.fold(list.repeat(Nil, 8), reclaimer.new_sweep(), fn(state, _) {
+      let assert #(next, Ok(_)) = reclaimer.step(storage, state, cutoff)
+      next
+    })
+  assert list.map(list.repeat(Nil, 4), fn(_) { process.receive(attempts, 0) })
+    == [
+      Ok(orphan(blocked)),
+      Ok(orphan(blocked)),
+      Ok(orphan(blocked)),
+      Ok(orphan(clean)),
+    ]
+  assert disk.read_object(orphan(clean)) == Error(port.NotFound)
+  let assert Ok(_) = disk.read_object(orphan(bad))
+  let assert Ok(_) = disk.read_object(orphan(blocked))
+  let assert #(_, Ok(_)) = reclaimer.step(storage, state, cutoff)
+  let _ = remove_root(path)
 }
 
 pub fn reclaimer_uses_the_root_committed_after_the_version_listing_test() {
@@ -604,7 +651,7 @@ fn gc_signal(loop_id: String, value: Int) -> model.Signal {
 
 fn gc_visible_bytes(st: store.Store, id: String) -> String {
   let assert Ok(snapshot) = store.get_loop_snapshot(st, id)
-  let assert Ok(children) = store.snapshot_children(st, snapshot)
+  let assert Ok(#(_, children)) = store.snapshot_children(st, snapshot)
   let assert Ok(signals) = store.list_signals(st, id)
   let assert Ok(suggestions) = store.list_suggestions(st, id)
   let assert Ok(solutions) = store.list_solutions(st, id)
@@ -659,7 +706,7 @@ pub fn migrated_and_new_loop_snapshots_skip_legacy_lists_test() {
     let before = s3_loopback.requests(server)
     let hits = s3_loopback.not_modified(server)
     let assert Ok(snapshot) = store.get_loop_snapshot(st, loop.id)
-    let assert Ok(children) = store.snapshot_children(st, snapshot)
+    let assert Ok(#(_, children)) = store.snapshot_children(st, snapshot)
     assert children.signals == [signal]
     assert s3_loopback.requests(server) == before + 1
     assert s3_loopback.not_modified(server) == hits + 1

@@ -106,8 +106,6 @@ pub fn loop_api_responses_are_identical_after_reclamation_test() {
     )
   let current = model.Signal(..old, metric_value: Some(2))
   assert store.put_signal(ctx.store, old) == Ok(old)
-  let assert Ok(reader) = store.start_with_storage(storage, None)
-  let assert Ok(snapshot) = store.get_loop_snapshot(reader, loop.id)
   assert store.put_signal(ctx.store, current) == Ok(current)
 
   let path = "/api/v1/loops/" <> loop.id
@@ -131,9 +129,148 @@ pub fn loop_api_responses_are_identical_after_reclamation_test() {
   let assert Ok(Some(plan)) = reclaimer.plan_loop(storage, loop.id, now)
   let assert Ok(#(_, 1)) = reclaimer.delete_batch(storage, plan)
   assert read() == before
-  assert store.snapshot_children(reader, snapshot)
-    == Error(store.IoError("Loop snapshot version is unavailable"))
   let _ = remove_dir_erl(root)
+}
+
+pub fn loop_reads_restart_after_snapshot_version_is_reclaimed_test() {
+  list.each(["", "/signals"], fn(suffix) {
+    let root = "/tmp/open_loop_test_" <> random_hex(6)
+    let disk = local_fs.new(root)
+    let assert Ok(writer) = store.start_with_storage(disk, None)
+    let loop = sample_loop()
+    let old =
+      model.Signal(
+        "signal_old",
+        loop.id,
+        "manual",
+        "Observing",
+        Some(1),
+        dict.new(),
+        "info",
+        1,
+      )
+    let other = model.Signal(..old, id: "signal_other", summary: "Keep this")
+    let current = model.Signal(..old, summary: "Refresh this")
+    let updated = Loop(..loop, name: "Refreshed Loop")
+    assert store.put_loop(writer, loop) == Ok(loop)
+    assert store.put_signal(writer, old) == Ok(old)
+    let dir = loop_fence.version_directory(loop.id)
+    let assert Ok([old_version]) = disk.list(dir)
+    assert store.put_signal(writer, other) == Ok(other)
+    let reader = local_fs.new(root)
+    let storage =
+      storage_port.Storage(..reader, read_object: fn(path) {
+        case path == old_version.path {
+          True -> {
+            // This callback runs after the request read the old root.
+            assert store.replace_loop(writer, loop, updated, [
+                store.signal_write(current),
+              ])
+              == Ok(updated)
+            let now =
+              old_version.mtime_ms + loop_fence.reclamation_grace_ms() + 1
+            let assert Ok(Some(plan)) = reclaimer.plan_loop(disk, loop.id, now)
+            let assert Ok(#(_, 1)) = reclaimer.delete_batch(disk, plan)
+            Nil
+          }
+          False -> Nil
+        }
+        reader.read_object(path)
+      })
+    let #(ctx, pid) =
+      start_test_replica(
+        storage,
+        broker.local(),
+        5000,
+        None,
+        [],
+        monoid.local_client(),
+        vcs.dry_run_vcs_provider(),
+      )
+    let reply =
+      http_req(ctx, ghttp.Get, "/api/v1/loops/" <> loop.id <> suffix, "", [])
+    assert reply.status == 200
+    let body = simulate.read_body(reply)
+    assert json.parse(
+        body,
+        decode.at(["signals"], decode.list(model.signal_decoder())),
+      )
+      == Ok([current, other])
+    case suffix {
+      "" -> {
+        assert json.parse(body, decode.at(["loop"], model.loop_decoder()))
+          == Ok(updated)
+      }
+      _ -> Nil
+    }
+    stop_replica(pid)
+    let _ = remove_dir_erl(root)
+  })
+}
+
+pub fn signal_api_restages_after_reclamation_without_losing_lease_test() {
+  let #(server, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let client = redis_mock.broker_on(port, "reclaim-write")
+  let backend = s3_loopback.storage(endpoint, "reclaim-write")
+  let loop = sample_loop()
+  let dir = loop_fence.version_directory(loop.id)
+  let old_path = dir <> "/orphan.json"
+  let assert Ok(_) = backend.put_if_none_match(old_path, <<>>)
+  let storage =
+    storage_port.Storage(..backend, put_if_match: fn(path, etag, bytes) {
+      let assert Ok(updated) = loop_fence.parse_root(bytes)
+      case dict.is_empty(updated.children), updated.version_fence {
+        False, None -> {
+          let assert Ok([first, second]) = backend.list(dir)
+          let now =
+            int.max(first.mtime_ms, second.mtime_ms)
+            + loop_fence.reclamation_grace_ms()
+            + 1
+          let assert Ok(Some(plan)) = reclaimer.plan_loop(backend, loop.id, now)
+          let assert Ok(#(_, 2)) = reclaimer.delete_batch(backend, plan)
+          Nil
+        }
+        _, _ -> Nil
+      }
+      backend.put_if_match(path, etag, bytes)
+    })
+  let #(ctx, pid) =
+    start_test_replica(
+      storage,
+      client,
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  assert store.put_loop(ctx.store, loop) == Ok(loop)
+  let assert Ok(_) = registry.worker_for(ctx.registry, loop.id)
+  let lease_key = "lease:loop:" <> loop.id
+  let assert Ok(Some(token)) = broker.kv_get(client, lease_key)
+  let response =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop.id <> "/signals",
+      json.object([
+        #("summary", json.string("Reported once")),
+        #("metric_value", json.int(42)),
+      ])
+        |> json.to_string,
+      json_headers(),
+    )
+  assert response.status == 201
+  let assert Ok([signal]) = store.list_signals(ctx.store, loop.id)
+  assert signal.summary == "Reported once"
+  assert broker.kv_get(client, lease_key) == Ok(Some(token))
+  let assert Ok([_]) = backend.list(dir)
+  assert backend.read_object(old_path) == Error(storage_port.NotFound)
+  stop_replica(pid)
+  broker.stop(client)
+  redis_mock.stop(redis)
+  s3_loopback.stop(server)
 }
 
 fn sample_loop() -> Loop {

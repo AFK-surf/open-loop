@@ -10,7 +10,7 @@ import gleam/order
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
-import gleam/set
+import gleam/set.{type Set}
 import gleam/string
 import logging
 import open_loop/storage/loop_fence
@@ -22,6 +22,8 @@ const sweep_interval_ms = 60_000
 const work_interval_ms = 250
 
 const delete_batch_size = 32
+
+const max_delete_attempts = 3
 
 const audit_per_sweep = 16
 
@@ -43,13 +45,26 @@ pub opaque type Plan {
   Plan(id: String, checked: Checked, paths: List(String))
 }
 
-type State {
+type Preparation {
+  Ready(Plan)
+  RootMissing
+  RootInvalid
+}
+
+type SweepWarning {
+  MissingRoot
+  InvalidRoot
+  DeleteFailed
+}
+
+pub opaque type State {
   State(
     checked: Dict(String, Checked),
     candidates: List(Candidate),
     pending: Option(Plan),
     audit_after: String,
-    reported_missing: Bool,
+    delete_failures: Int,
+    reported: Set(SweepWarning),
     scan_after: Int,
   )
 }
@@ -58,13 +73,13 @@ pub fn supervised(storage: Storage) -> supervision.ChildSpecification(Nil) {
   supervision.worker(fn() {
     start_worker(fn() {
       process.sleep(sweep_interval_ms)
-      worker(
-        storage,
-        State(dict.new(), [], None, "", False, loop_fence.monotonic_ms()),
-        sweep_interval_ms,
-      )
+      worker(storage, new_sweep(), sweep_interval_ms)
     })
   })
+}
+
+pub fn new_sweep() -> State {
+  State(dict.new(), [], None, "", 0, set.new(), loop_fence.monotonic_ms())
 }
 
 @external(erlang, "open_loop_reclaimer_ffi", "start")
@@ -86,7 +101,7 @@ fn worker(storage: Storage, state: State, backoff: Int) -> Nil {
   }
 }
 
-fn step(
+pub fn step(
   storage: Storage,
   state: State,
   now: Int,
@@ -98,15 +113,35 @@ fn step(
           State(
             ..state,
             pending: None,
+            delete_failures: 0,
             checked: dict.insert(state.checked, plan.id, plan.checked),
           ),
           Ok(work_interval_ms),
         )
         Ok(#(remaining, _)) -> #(
-          State(..state, pending: Some(remaining)),
+          State(..state, pending: Some(remaining), delete_failures: 0),
           Ok(work_interval_ms),
         )
-        Error(error) -> #(state, Error(error))
+        Error(_) if state.delete_failures + 1 >= max_delete_attempts -> {
+          let next = warn_once(state, DeleteFailed)
+          #(
+            State(
+              ..next,
+              pending: None,
+              delete_failures: 0,
+              checked: dict.delete(next.checked, plan.id),
+            ),
+            Ok(work_interval_ms),
+          )
+        }
+        Error(port.PermissionDenied) -> #(
+          State(..state, delete_failures: state.delete_failures + 1),
+          Ok(work_interval_ms),
+        )
+        Error(error) -> #(
+          State(..state, delete_failures: state.delete_failures + 1),
+          Error(error),
+        )
       }
     }
     None, [candidate, ..rest] -> {
@@ -116,32 +151,18 @@ fn step(
         Error(_) -> False
       }
       case prepare(storage, candidate, now, legacy_done) {
-        Ok(Some(plan)) -> #(
+        Ok(Ready(plan)) -> #(
           State(..next, pending: Some(plan)),
           Ok(work_interval_ms),
         )
-        Ok(None) -> {
-          case state.reported_missing {
-            True -> Nil
-            False ->
-              logging.log(
-                logging.Warning,
-                "storage reclamation skipped a version directory without a Loop root",
-              )
-          }
-          #(
-            State(
-              ..next,
-              reported_missing: True,
-              checked: dict.insert(
-                next.checked,
-                candidate.id,
-                Checked(Missing, None, False),
-              ),
-            ),
-            Ok(work_interval_ms),
-          )
-        }
+        Ok(RootMissing) -> #(
+          record_skipped(next, candidate.id, Missing, MissingRoot),
+          Ok(work_interval_ms),
+        )
+        Ok(RootInvalid) -> #(
+          record_skipped(next, candidate.id, candidate.stamp, InvalidRoot),
+          Ok(work_interval_ms),
+        )
         Error(port.PreconditionFailed) -> #(next, Ok(work_interval_ms))
         Error(error) -> #(next, Error(error))
       }
@@ -162,6 +183,37 @@ fn step(
             Error(error) -> #(state, Error(error))
           }
       }
+    }
+  }
+}
+
+fn record_skipped(
+  state: State,
+  id: String,
+  stamp: Stamp,
+  warning: SweepWarning,
+) -> State {
+  let state = warn_once(state, warning)
+  State(
+    ..state,
+    checked: dict.insert(state.checked, id, Checked(stamp, None, False)),
+  )
+}
+
+fn warn_once(state: State, warning: SweepWarning) -> State {
+  case set.contains(state.reported, warning) {
+    True -> state
+    False -> {
+      let message = case warning {
+        MissingRoot ->
+          "storage reclamation skipped a version directory without a Loop root"
+        InvalidRoot ->
+          "storage reclamation skipped a version directory with an invalid Loop root"
+        DeleteFailed ->
+          "storage reclamation deferred a Loop after repeated delete failures"
+      }
+      logging.log(logging.Warning, message)
+      State(..state, reported: set.insert(state.reported, warning))
     }
   }
 }
@@ -216,7 +268,8 @@ fn discover(
     candidates: list.append(dirty, audited),
     pending: None,
     audit_after:,
-    reported_missing: False,
+    delete_failures: 0,
+    reported: set.new(),
     scan_after: loop_fence.monotonic_ms() + sweep_interval_ms,
   )
 }
@@ -240,7 +293,16 @@ pub fn plan_loop(
   id: String,
   now: Int,
 ) -> Result(Option(Plan), StorageError) {
-  prepare(storage, Candidate(id, Missing), now, False)
+  use preparation <- result.map(prepare(
+    storage,
+    Candidate(id, Missing),
+    now,
+    False,
+  ))
+  case preparation {
+    Ready(plan) -> Some(plan)
+    RootMissing | RootInvalid -> None
+  }
 }
 
 fn prepare(
@@ -248,64 +310,84 @@ fn prepare(
   candidate: Candidate,
   now: Int,
   legacy_done: Bool,
-) -> Result(Option(Plan), StorageError) {
+) -> Result(Preparation, StorageError) {
   let id = candidate.id
   use _ <- result.try(case store.valid_id(id) {
     True -> Ok(Nil)
     False -> Error(port.InvalidPath(id))
   })
-  // Read the root after the listing. read() uses the validated GET path,
+  // Read the root after the listing. read_object uses the validated GET path,
   // never the root listing's snapshot or an unvalidated cache hit.
   use versions <- result.try(storage.list(loop_fence.version_directory(id)))
-  case loop_fence.read(storage, root_path(id)) {
-    Error(port.NotFound) -> Ok(None)
+  case storage.read_object(root_path(id)) {
+    Error(port.NotFound) -> Ok(RootMissing)
     Error(error) -> Error(error)
-    Ok(#(root, etag)) -> {
-      use _ <- result.try(case root.loop.id == id {
-        True -> Ok(Nil)
-        False -> Error(port.IoError("Loop identifier does not match its key"))
-      })
-      let reachable = set.from_list(dict.values(root.children))
-      let orphans =
-        list.filter(versions, fn(entry) {
-          !entry.is_dir
-          && string.ends_with(entry.path, ".json")
-          && entry.mtime_ms > 0
-          && !set.contains(reachable, entry.path)
-        })
-      let grace = loop_fence.reclamation_grace_ms()
-      let #(expired, young) =
-        list.partition(orphans, fn(entry) { entry.mtime_ms < now - grace })
-      let next_due =
-        list.fold(young, None, fn(due, entry) {
-          let expires = entry.mtime_ms + grace + 1
-          Some(case due {
-            Some(prior) -> int.min(prior, expires)
-            None -> expires
-          })
-        })
-      use #(legacy, legacy_done) <- result.try(legacy_plan(
-        storage,
-        id,
-        root,
-        versions,
-        legacy_done,
-      ))
-      use etag <- result.map(case expired {
-        [] -> Ok(etag)
-        _ -> loop_fence.fence_reclamation(storage, root_path(id), root, etag)
-      })
-      let current_stamp = case storage.mode {
-        "local" -> candidate.stamp
-        _ -> Etag(etag)
+    Ok(object) ->
+      case loop_fence.parse_root(object.bytes) {
+        Ok(root) if root.loop.id == id ->
+          prepare_versions(
+            storage,
+            candidate,
+            now,
+            legacy_done,
+            versions,
+            root,
+            object.etag,
+          )
+        _ -> Ok(RootInvalid)
       }
-      Some(Plan(
-        id:,
-        checked: Checked(current_stamp, next_due, legacy_done),
-        paths: list.append(list.map(expired, fn(entry) { entry.path }), legacy),
-      ))
-    }
   }
+}
+
+fn prepare_versions(
+  storage: Storage,
+  candidate: Candidate,
+  now: Int,
+  legacy_done: Bool,
+  versions: List(Entry),
+  root: loop_fence.Root,
+  etag: String,
+) -> Result(Preparation, StorageError) {
+  let id = candidate.id
+  let reachable = set.from_list(dict.values(root.children))
+  let orphans =
+    list.filter(versions, fn(entry) {
+      !entry.is_dir
+      && string.ends_with(entry.path, ".json")
+      && entry.mtime_ms > 0
+      && !set.contains(reachable, entry.path)
+    })
+  let grace = loop_fence.reclamation_grace_ms()
+  let #(expired, young) =
+    list.partition(orphans, fn(entry) { entry.mtime_ms < now - grace })
+  let next_due =
+    list.fold(young, None, fn(due, entry) {
+      let expires = entry.mtime_ms + grace + 1
+      Some(case due {
+        Some(prior) -> int.min(prior, expires)
+        None -> expires
+      })
+    })
+  use #(legacy, legacy_done) <- result.try(legacy_plan(
+    storage,
+    id,
+    root,
+    versions,
+    legacy_done,
+  ))
+  use etag <- result.map(case expired {
+    [] -> Ok(etag)
+    _ -> loop_fence.fence_reclamation(storage, root_path(id), root, etag)
+  })
+  let current_stamp = case storage.mode {
+    "local" -> candidate.stamp
+    _ -> Etag(etag)
+  }
+  Ready(Plan(
+    id:,
+    checked: Checked(current_stamp, next_due, legacy_done),
+    paths: list.append(list.map(expired, fn(entry) { entry.path }), legacy),
+  ))
 }
 
 fn legacy_plan(
