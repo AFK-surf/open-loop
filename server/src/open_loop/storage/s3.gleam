@@ -6,6 +6,8 @@ import gleam/erlang/process
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import gleam/uri
@@ -14,6 +16,17 @@ import open_loop/storage/port.{
 }
 import open_loop/storage/s3_sigv4.{type Credentials, Credentials, Request}
 import open_loop/storage/s3_xml
+
+pub fn transport_supervised() -> supervision.ChildSpecification(Nil) {
+  supervision.worker(start_transport)
+}
+
+pub fn start_transport() -> actor.StartResult(Nil) {
+  start_transport_pool(port.read_concurrency)
+}
+
+@external(erlang, "open_loop_s3_ffi", "start")
+fn start_transport_pool(concurrency: Int) -> actor.StartResult(Nil)
 
 pub type Config {
   Config(
@@ -412,7 +425,6 @@ fn send(
         body,
         connect_timeout_ms,
         request_timeout_ms,
-        port.read_concurrency,
       )
     }),
   )
@@ -475,7 +487,6 @@ fn http_request(
   body: BitArray,
   connect_ms: Int,
   request_ms: Int,
-  max_sessions: Int,
 ) -> Result(#(Int, List(#(String, String)), BitArray), Nil)
 
 @external(erlang, "open_loop_s3_ffi", "amz_date")

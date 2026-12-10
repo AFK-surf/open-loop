@@ -30,6 +30,7 @@ import open_loop/registry
 import open_loop/smoke
 import open_loop/storage/config as storage_config
 import open_loop/storage/port as storage_port
+import open_loop/storage/s3
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
@@ -140,16 +141,6 @@ fn start_server() -> Nil {
     Ok(storage) -> storage
     Error(error) -> fail("invalid storage configuration: " <> error)
   }
-  case storage.mode {
-    "s3" ->
-      case storage.test_connection() {
-        Ok(_) -> Nil
-        Error(error) ->
-          fail("S3 storage startup check failed: " <> string.inspect(error))
-      }
-    _ -> Nil
-  }
-
   let application =
     supervision.supervisor(fn() {
       start_application(
@@ -169,6 +160,7 @@ fn start_server() -> Nil {
     // The application's migration reads can fill the cache immediately.
     // Restarting the cache leaves the application subtree running.
     |> supervisor.add(storage_port.cache_supervised())
+    |> supervisor.add(s3.transport_supervised())
     |> supervisor.add(application)
     |> supervisor.start
   {
@@ -196,6 +188,16 @@ fn start_application(
   broker_config: broker_config.Config,
   storage: storage_port.Storage,
 ) -> actor.StartResult(supervisor.Supervisor) {
+  case storage.mode {
+    "s3" ->
+      case storage.test_connection() {
+        Ok(_) -> Nil
+        Error(error) ->
+          fail("S3 storage startup check failed: " <> string.inspect(error))
+      }
+    _ -> Nil
+  }
+
   let broker = broker.named(broker_config)
   let ws_name = process.new_name("open_loop_workspaces")
   let hub_name = process.new_name("open_loop_events")

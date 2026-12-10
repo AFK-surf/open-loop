@@ -39,6 +39,7 @@ import open_loop/registry
 import open_loop/storage/local_fs
 import open_loop/storage/loop_fence
 import open_loop/storage/port as storage_port
+import open_loop/storage/s3
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
@@ -50,6 +51,7 @@ import wisp/simulate
 
 pub fn main() -> Nil {
   let assert Ok(_) = storage_port.start_cache()
+  let assert Ok(_) = s3.start_transport()
   gleeunit.main()
 }
 
