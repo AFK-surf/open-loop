@@ -544,8 +544,8 @@ pub fn reclaimer_continues_after_corrupt_roots_and_failed_deletes_test() {
     })
   let cutoff = gc_time(disk, clean) + 1000
   let state =
-    list.fold(list.repeat(Nil, 8), reclaimer.new_sweep(), fn(state, _) {
-      let assert #(next, Ok(_)) = reclaimer.step(storage, state, cutoff)
+    list.fold(list.repeat(Nil, 8), reclaimer.new_sweep(0), fn(state, _) {
+      let assert #(next, Ok(_)) = reclaimer.step(storage, state, cutoff, 0)
       next
     })
   assert list.map(list.repeat(Nil, 4), fn(_) { process.receive(attempts, 0) })
@@ -558,7 +558,58 @@ pub fn reclaimer_continues_after_corrupt_roots_and_failed_deletes_test() {
   assert disk.read_object(orphan(clean)) == Error(port.NotFound)
   let assert Ok(_) = disk.read_object(orphan(bad))
   let assert Ok(_) = disk.read_object(orphan(blocked))
-  let assert #(_, Ok(_)) = reclaimer.step(storage, state, cutoff)
+  let assert #(_, Ok(_)) = reclaimer.step(storage, state, cutoff, 0)
+  let _ = remove_root(path)
+}
+
+pub fn repeated_delete_failures_defer_new_fences_across_sweeps_test() {
+  let path = "/tmp/open-loop-storage-" <> random_hex(12)
+  let disk = local_fs.new(path)
+  let assert Ok(st) = store.start_with_storage(disk, None)
+  let loop = sample_loop("ws_local")
+  assert store.put_loop(st, loop) == Ok(loop)
+  let orphan = loop_fence.version_directory(loop.id) <> "/orphan.json"
+  let assert Ok(_) = disk.put_if_none_match(orphan, <<>>)
+  let root_puts = process.new_subject()
+  let storage =
+    port.Storage(
+      ..disk,
+      put_if_match: fn(path, etag, bytes) {
+        process.send(root_puts, path)
+        disk.put_if_match(path, etag, bytes)
+      },
+      delete: fn(_) { Error(port.PermissionDenied) },
+    )
+  let cutoff = gc_time(disk, loop.id)
+  let tick = fn(state, monotonic_now) {
+    let assert #(next, Ok(_)) =
+      reclaimer.step(storage, state, cutoff, monotonic_now)
+    next
+  }
+  let deferred =
+    list.fold(list.repeat(Nil, 5), reclaimer.new_sweep(0), fn(state, _) {
+      tick(state, 0)
+    })
+  let root_path = "loops/" <> loop.id <> ".json"
+  assert process.receive(root_puts, 0) == Ok(root_path)
+  assert process.receive(root_puts, 0) == Error(Nil)
+
+  // Even a real root change must not cancel the delete cooldown.
+  let assert Ok(_) =
+    store.update_loop_cas(st, loop.id, fn(loop) {
+      Ok(model.Loop(..loop, name: "A longer name recorded during the cooldown"))
+    })
+  let deferred =
+    list.fold([60_000, 120_000, 180_000, 899_999], deferred, fn(state, at) {
+      tick(state, at) |> tick(at)
+    })
+  assert process.receive(root_puts, 0) == Error(Nil)
+  let assert Ok(_) = disk.read_object(orphan)
+
+  // Once the cooldown and scan interval have elapsed the Loop can retry.
+  let _ = tick(deferred, 960_000) |> tick(960_000)
+  assert process.receive(root_puts, 0) == Ok(root_path)
+  assert process.receive(root_puts, 0) == Error(Nil)
   let _ = remove_root(path)
 }
 

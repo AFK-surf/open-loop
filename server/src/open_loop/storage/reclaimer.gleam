@@ -25,6 +25,8 @@ const delete_batch_size = 32
 
 const max_delete_attempts = 3
 
+const max_backoff_ms = 900_000
+
 const audit_per_sweep = 16
 
 type Stamp {
@@ -38,7 +40,12 @@ type Candidate {
 }
 
 type Checked {
-  Checked(stamp: Stamp, next_due: Option(Int), legacy_done: Bool)
+  Checked(
+    stamp: Stamp,
+    next_due: Option(Int),
+    legacy_done: Bool,
+    deferred_until: Option(Int),
+  )
 }
 
 pub opaque type Plan {
@@ -73,13 +80,13 @@ pub fn supervised(storage: Storage) -> supervision.ChildSpecification(Nil) {
   supervision.worker(fn() {
     start_worker(fn() {
       process.sleep(sweep_interval_ms)
-      worker(storage, new_sweep(), sweep_interval_ms)
+      worker(storage, new_sweep(loop_fence.monotonic_ms()), sweep_interval_ms)
     })
   })
 }
 
-pub fn new_sweep() -> State {
-  State(dict.new(), [], None, "", 0, set.new(), loop_fence.monotonic_ms())
+pub fn new_sweep(monotonic_now: Int) -> State {
+  State(dict.new(), [], None, "", 0, set.new(), monotonic_now)
 }
 
 @external(erlang, "open_loop_reclaimer_ffi", "start")
@@ -89,14 +96,14 @@ fn start_worker(run: fn() -> Nil) -> actor.StartResult(Nil)
 fn now_ms() -> Int
 
 fn worker(storage: Storage, state: State, backoff: Int) -> Nil {
-  case step(storage, state, now_ms()) {
+  case step(storage, state, now_ms(), loop_fence.monotonic_ms()) {
     #(next, Ok(delay)) -> {
       process.sleep(delay)
       worker(storage, next, sweep_interval_ms)
     }
     #(next, Error(_)) -> {
       process.sleep(backoff)
-      worker(storage, next, int.min(backoff * 2, 15 * sweep_interval_ms))
+      worker(storage, next, int.min(backoff * 2, max_backoff_ms))
     }
   }
 }
@@ -105,6 +112,7 @@ pub fn step(
   storage: Storage,
   state: State,
   now: Int,
+  monotonic_now: Int,
 ) -> #(State, Result(Int, StorageError)) {
   case state.pending, state.candidates {
     Some(plan), _ -> {
@@ -124,12 +132,19 @@ pub fn step(
         )
         Error(_) if state.delete_failures + 1 >= max_delete_attempts -> {
           let next = warn_once(state, DeleteFailed)
+          let deferred =
+            Checked(
+              ..plan.checked,
+              // Partial deletion may have left legacy files behind.
+              legacy_done: False,
+              deferred_until: Some(monotonic_now + max_backoff_ms),
+            )
           #(
             State(
               ..next,
               pending: None,
               delete_failures: 0,
-              checked: dict.delete(next.checked, plan.id),
+              checked: dict.insert(next.checked, plan.id, deferred),
             ),
             Ok(work_interval_ms),
           )
@@ -168,11 +183,11 @@ pub fn step(
       }
     }
     None, [] -> {
-      let until_scan = state.scan_after - loop_fence.monotonic_ms()
+      let until_scan = state.scan_after - monotonic_now
       case until_scan > 0 {
         True -> #(state, Ok(until_scan))
         False ->
-          case discover(storage, state, now) {
+          case discover(storage, state, now, monotonic_now) {
             Ok(next) -> {
               let delay = case next.candidates {
                 [] -> sweep_interval_ms
@@ -196,7 +211,7 @@ fn record_skipped(
   let state = warn_once(state, warning)
   State(
     ..state,
-    checked: dict.insert(state.checked, id, Checked(stamp, None, False)),
+    checked: dict.insert(state.checked, id, Checked(stamp, None, False, None)),
   )
 }
 
@@ -222,6 +237,7 @@ fn discover(
   storage: Storage,
   state: State,
   now: Int,
+  monotonic_now: Int,
 ) -> Result(State, StorageError) {
   use roots <- result.try(storage.list("loops"))
   use versions <- result.map(storage.list("loop_versions"))
@@ -240,10 +256,20 @@ fn discover(
       }
     })
     |> list.sort(fn(a, b) { string.compare(a.id, b.id) })
-  let #(dirty, clean) =
-    list.partition(all, fn(candidate) {
+  // A delete failure defers this Loop even if its root changes or the
+  // rotating audit reaches it. Advancing the fence again cannot fix deletion.
+  let eligible =
+    list.filter(all, fn(candidate) {
       case dict.get(state.checked, candidate.id) {
-        Ok(Checked(stamp, due, _)) if stamp == candidate.stamp ->
+        Ok(Checked(deferred_until: Some(until), ..)) -> monotonic_now >= until
+        _ -> True
+      }
+    })
+  let #(dirty, clean) =
+    list.partition(eligible, fn(candidate) {
+      case dict.get(state.checked, candidate.id) {
+        Ok(Checked(deferred_until: Some(_), ..)) -> True
+        Ok(Checked(stamp:, next_due: due, ..)) if stamp == candidate.stamp ->
           case due {
             Some(deadline) -> now >= deadline
             None -> False
@@ -270,7 +296,7 @@ fn discover(
     audit_after:,
     delete_failures: 0,
     reported: set.new(),
-    scan_after: loop_fence.monotonic_ms() + sweep_interval_ms,
+    scan_after: monotonic_now + sweep_interval_ms,
   )
 }
 
@@ -385,7 +411,7 @@ fn prepare_versions(
   }
   Ready(Plan(
     id:,
-    checked: Checked(current_stamp, next_due, legacy_done),
+    checked: Checked(current_stamp, next_due, legacy_done, None),
     paths: list.append(list.map(expired, fn(entry) { entry.path }), legacy),
   ))
 }
