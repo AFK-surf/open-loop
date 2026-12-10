@@ -34,6 +34,7 @@ import open_loop/model.{
   SolutionApproved, Suggesting, Suggestion, SuggestionSelected,
 }
 import open_loop/monoid.{type MonoidClient}
+import open_loop/request_budget.{type Budget}
 import open_loop/storage/port as storage
 import open_loop/store.{type Store}
 import open_loop/vcs.{
@@ -60,7 +61,11 @@ pub type WorkerError {
 }
 
 pub opaque type Worker {
-  Worker(subject: Subject(Message), deadline: Option(Int))
+  Worker(
+    subject: Subject(Message),
+    deadline: Option(Int),
+    budget: Option(Budget),
+  )
 }
 
 pub type LoopPatch {
@@ -95,7 +100,7 @@ type Message {
   Adopt
   AdoptionExpired
   StopUnclaimed
-  Request(deadline: Int, message: Message)
+  Request(deadline: Int, budget: Option(Budget), message: Message)
   IngestSignal(
     source: String,
     summary: String,
@@ -232,7 +237,7 @@ pub fn start_supervised(
       tick_epoch: 1,
       cadence_ms: loop.cadence_ms,
     ))
-    |> actor.returning(Worker(subject: self, deadline: None))
+    |> actor.returning(Worker(subject: self, deadline: None, budget: None))
     |> Ok
   })
   |> actor.on_message(handle)
@@ -273,6 +278,10 @@ pub fn with_deadline(worker: Worker, deadline: Int) -> Worker {
   Worker(..worker, deadline: Some(deadline))
 }
 
+pub fn with_budget(worker: Worker, budget: Budget) -> Worker {
+  Worker(..worker, budget: Some(budget))
+}
+
 fn call_operation(
   worker: Worker,
   storage_calls: Int,
@@ -294,20 +303,46 @@ fn call_operation(
     False ->
       case
         actor_call.call(worker.subject, deadline - now, fn(reply) {
-          Request(deadline, message(reply))
+          Request(deadline, worker.budget, message(reply))
         })
       {
         Ok(outcome) -> outcome
         Error(actor_call.Unavailable)
         | Error(actor_call.Exited(process.Normal)) -> Error(WorkerBusy)
         Error(actor_call.TimedOut) ->
-          Error(WorkerOutcomeUnknown(
-            "timed out waiting for the loop worker; check the loop before retrying",
-          ))
+          case worker.budget {
+            Some(budget) ->
+              case request_budget.expire(budget) {
+                True ->
+                  Error(WorkerOutcomeUnknown(
+                    "timed out after dispatch; check the loop before retrying",
+                  ))
+                False ->
+                  Error(WorkerUnavailable(
+                    "timed out before the loop worker started the operation",
+                  ))
+              }
+            None ->
+              Error(WorkerOutcomeUnknown(
+                "timed out waiting for the loop worker; check the loop before retrying",
+              ))
+          }
         Error(actor_call.Exited(_)) ->
-          Error(WorkerOutcomeUnknown(
-            "the loop worker exited before reporting the outcome; check the loop before retrying",
-          ))
+          case worker.budget {
+            Some(budget) ->
+              case request_budget.expire(budget) {
+                False ->
+                  Error(WorkerUnavailable("loop worker exited before execution"))
+                True ->
+                  Error(WorkerOutcomeUnknown(
+                    "the loop worker exited after dispatch; check the loop before retrying",
+                  ))
+              }
+            None ->
+              Error(WorkerOutcomeUnknown(
+                "the loop worker exited before reporting the outcome; check the loop before retrying",
+              ))
+          }
       }
   }
 }
@@ -469,11 +504,18 @@ pub fn yield_lease(worker: Worker) -> Nil {
   process.send(worker.subject, YieldLease)
 }
 
-fn lease_is_current(state: State) -> Bool {
+fn current_lease(state: State) -> Result(Bool, String) {
   case state.coordination {
-    None -> True
-    Some(#(broker, held)) -> lease.has_token(broker, held)
+    None -> Ok(True)
+    Some(#(broker, held)) ->
+      dependency_call(fn() { lease.token_status(broker, held) }, fn() {
+        Error("Redis broker unavailable")
+      })
   }
+}
+
+fn lease_is_current(state: State) -> Bool {
+  current_lease(state) == Ok(True)
 }
 
 fn release_lease(state: State) -> actor.Next(State, Message) {
@@ -504,8 +546,8 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     }
     AdoptionExpired, Some(_) | StopUnclaimed, _ -> release_lease(state)
     Adopt, None | AdoptionExpired, None -> actor.continue(state)
-    Request(_, message), Some(_) -> {
-      reject_without_lease(message)
+    Request(_, _, message), Some(_) -> {
+      reject_request(message, WorkerBusy)
       actor.continue(state)
     }
     _, Some(_) -> actor.continue(state)
@@ -515,13 +557,33 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
 
 fn handle_owned(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg, state.coordination {
-    Request(deadline, message), _ ->
-      case broker.monotonic_ms() < deadline {
-        True -> handle_owned(state, message)
-        False -> {
-          reject_without_lease(message)
+    Request(deadline, budget, message), _ ->
+      case current_lease(state) {
+        Error(_) -> {
+          reject_request(message, WorkerUnavailable("Redis broker unavailable"))
           actor.continue(state)
         }
+        Ok(False) -> {
+          reject_request(message, WorkerBusy)
+          release_lease(state)
+        }
+        Ok(True) ->
+          case
+            broker.monotonic_ms() < deadline
+            && case budget {
+              Some(budget) -> request_budget.admit(budget)
+              None -> True
+            }
+          {
+            True -> handle_operation(state, message)
+            False -> {
+              reject_request(
+                message,
+                WorkerUnavailable("request deadline expired before execution"),
+              )
+              actor.continue(state)
+            }
+          }
       }
     LeaseLost, _ -> release_lease(state)
     YieldLease, _ ->
@@ -534,28 +596,28 @@ fn handle_owned(state: State, msg: Message) -> actor.Next(State, Message) {
       case lease_is_current(state) {
         True -> handle_operation(state, msg)
         False -> {
-          reject_without_lease(msg)
+          reject_request(msg, WorkerBusy)
           release_lease(state)
         }
       }
   }
 }
 
-fn reject_without_lease(msg: Message) -> Nil {
+fn reject_request(msg: Message, error: WorkerError) -> Nil {
   case msg {
-    IngestSignal(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    CreateSuggestion(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    SelectSuggestion(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    CreateSolution(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    ApproveSolution(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    ReportPr(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    RecordMerge(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    CreateReflection(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    UpdateLoop(reply:, ..) -> process.send(reply, Error(WorkerBusy))
-    Pause(reply) -> process.send(reply, Error(WorkerBusy))
-    Resume(reply) -> process.send(reply, Error(WorkerBusy))
-    Advance(reply) -> process.send(reply, Error(WorkerBusy))
-    RebindChat(reply) -> process.send(reply, Error(WorkerBusy))
+    IngestSignal(reply:, ..) -> process.send(reply, Error(error))
+    CreateSuggestion(reply:, ..) -> process.send(reply, Error(error))
+    SelectSuggestion(reply:, ..) -> process.send(reply, Error(error))
+    CreateSolution(reply:, ..) -> process.send(reply, Error(error))
+    ApproveSolution(reply:, ..) -> process.send(reply, Error(error))
+    ReportPr(reply:, ..) -> process.send(reply, Error(error))
+    RecordMerge(reply:, ..) -> process.send(reply, Error(error))
+    CreateReflection(reply:, ..) -> process.send(reply, Error(error))
+    UpdateLoop(reply:, ..) -> process.send(reply, Error(error))
+    Pause(reply) -> process.send(reply, Error(error))
+    Resume(reply) -> process.send(reply, Error(error))
+    Advance(reply) -> process.send(reply, Error(error))
+    RebindChat(reply) -> process.send(reply, Error(error))
     _ -> Nil
   }
 }
@@ -1491,7 +1553,9 @@ fn do_pause(state: State) -> #(State, Result(Loop, WorkerError)) {
     Error(e) -> #(state, Error(e))
     Ok(Loop(stage: Building, ..) as loop) -> {
       let now = now_ms()
-      let _ = case store.list_runs(state.deps.store, state.loop_id) {
+      let _ = case
+        read_store(fn() { store.list_runs(state.deps.store, state.loop_id) })
+      {
         Ok(runs) ->
           runs
           |> list.filter(fn(r) { r.status == "running" })
@@ -1651,15 +1715,17 @@ fn do_create_suggestion(
       ))
   })
   let now = now_ms()
-  let signal_ids = case signal_ids_in {
+  use signal_ids <- result.try(case signal_ids_in {
     [] ->
-      store.list_signals(state.deps.store, state.loop_id)
-      |> result.unwrap([])
-      |> list.reverse
-      |> list.take(10)
-      |> list.map(fn(s) { s.id })
-    ids -> ids
-  }
+      read_store(fn() { store.list_signals(state.deps.store, state.loop_id) })
+      |> result.map(fn(signals) {
+        signals
+        |> list.reverse
+        |> list.take(10)
+        |> list.map(fn(signal) { signal.id })
+      })
+    ids -> Ok(ids)
+  })
   let clamped_conf = int.clamp(confidence_pct, min: 0, max: 100)
   let sug =
     Suggestion(
@@ -1715,8 +1781,9 @@ fn do_select_suggestion(
         ))
     })
     use suggestions <- result.try(
-      store.list_suggestions(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_read_err),
+      read_store(fn() {
+        store.list_suggestions(state.deps.store, state.loop_id)
+      }),
     )
     use sug <- result.try(
       list.find(suggestions, fn(s) { s.id == suggestion_id })
@@ -1790,8 +1857,7 @@ fn do_create_solution(
       ))
   })
   use suggestions <- result.try(
-    store.list_suggestions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err),
+    read_store(fn() { store.list_suggestions(state.deps.store, state.loop_id) }),
   )
   let resolved_sug = case suggestion_id_opt {
     Some(sid) ->
@@ -2338,8 +2404,7 @@ fn step_suggest_prompt(
   let now = now_ms()
   case
     ensure_monoid_chat(state, loop, now),
-    store.list_suggestions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err)
+    read_store(fn() { store.list_suggestions(state.deps.store, state.loop_id) })
   {
     Error(e), _ -> #(state, Error(e))
     _, Error(e) -> #(state, Error(e))
@@ -2456,10 +2521,7 @@ fn step_building_check(
   force_prompt: Bool,
 ) -> #(State, Result(AdvanceOutcome, WorkerError)) {
   let now = now_ms()
-  case
-    store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err)
-  {
+  case read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }) {
     Error(e) -> #(state, Error(e))
     Ok(runs) -> {
       let active_run =
@@ -2633,8 +2695,9 @@ fn step_building_check(
                     )
                     True ->
                       case
-                        store.list_solutions(state.deps.store, state.loop_id)
-                        |> result.map_error(map_store_read_err)
+                        read_store(fn() {
+                          store.list_solutions(state.deps.store, state.loop_id)
+                        })
                       {
                         Error(e) -> #(state, Error(e))
                         Ok(solutions) -> {
@@ -2729,10 +2792,8 @@ fn step_approve_top_solution(
   loop: Loop,
 ) -> #(State, Result(AdvanceOutcome, WorkerError)) {
   case
-    store.list_solutions(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err),
-    store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err)
+    read_store(fn() { store.list_solutions(state.deps.store, state.loop_id) }),
+    read_store(fn() { store.list_runs(state.deps.store, state.loop_id) })
   {
     Error(e), _ | _, Error(e) -> #(state, Error(e))
     Ok(solutions), Ok(runs) -> {
@@ -2797,12 +2858,10 @@ fn do_approve_solution(
     let now = now_ms()
     use #(loop, chat_ref, _) <- result.try(ensure_monoid_chat(state, loop0, now))
     use solutions <- result.try(
-      store.list_solutions(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_read_err),
+      read_store(fn() { store.list_solutions(state.deps.store, state.loop_id) }),
     )
     use existing_runs <- result.try(
-      store.list_runs(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_read_err),
+      read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }),
     )
     use sol <- result.try(
       list.find(solutions, fn(s) { s.id == solution_id })
@@ -2918,7 +2977,7 @@ fn on_build_dispatched(state: State, run_id: String) -> State {
     }
     Error(_) -> Nil
   }
-  case store.list_runs(state.deps.store, state.loop_id) {
+  case read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }) {
     Ok(runs) ->
       case list.find(runs, fn(r) { r.id == run_id && r.status == "running" }) {
         Ok(run) -> {
@@ -2967,8 +3026,7 @@ fn do_report_pr(
       |> result.map_error(WorkerInvalid)
   })
   use runs <- result.try(
-    store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err),
+    read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }),
   )
   use run <- result.try(
     list.find(runs, fn(r) { r.id == run_id })
@@ -3287,7 +3345,10 @@ fn on_build_dispatch_failed(
     Some(k) if k == key -> None
     other -> other
   }
-  case load_loop(state), store.list_runs(state.deps.store, state.loop_id) {
+  case
+    load_loop(state),
+    read_store(fn() { store.list_runs(state.deps.store, state.loop_id) })
+  {
     Ok(Loop(stage: Building, ..) as fresh_loop), Ok(runs) ->
       // Only fail the run if it is still `"dispatching"` (ignore stale errors after another attempt succeeded).
       case
@@ -3371,8 +3432,7 @@ fn mark_active_run_merged(
   now: Int,
 ) -> Result(Option(BuildRun), WorkerError) {
   use runs <- result.try(
-    store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err),
+    read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }),
   )
   case
     list.find(list.reverse(runs), fn(r) {
@@ -3747,8 +3807,7 @@ fn find_active_pr_run(
   loop: Loop,
 ) -> Result(BuildRun, WorkerError) {
   use runs <- result.try(
-    store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err),
+    read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }),
   )
   // Include `"merged"` and `"closed"` so a crash between `put_run` and `save_loop` recovers cleanly (P1-2 & P1-3).
   runs
@@ -4167,8 +4226,7 @@ fn do_record_merge(
   let res = {
     use loop <- result.try(load_loop(state))
     use runs <- result.try(
-      store.list_runs(state.deps.store, state.loop_id)
-      |> result.map_error(map_store_read_err),
+      read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }),
     )
     use run <- result.try(
       list.find(runs, fn(r) { r.id == run_id })
@@ -4559,8 +4617,7 @@ fn do_create_reflection(
   })
   let now = now_ms()
   use runs <- result.try(
-    store.list_runs(state.deps.store, state.loop_id)
-    |> result.map_error(map_store_read_err),
+    read_store(fn() { store.list_runs(state.deps.store, state.loop_id) }),
   )
   let cycle_run =
     runs |> list.filter(fn(r) { r.cycle == loop.cycle }) |> list.last
@@ -4695,8 +4752,15 @@ fn reserve_effect(
 }
 
 fn load_loop(state: State) -> Result(Loop, WorkerError) {
-  store.get_loop(state.deps.store, state.loop_id)
-  |> result.map_error(map_store_read_err)
+  read_store(fn() { store.get_loop(state.deps.store, state.loop_id) })
+}
+
+fn read_store(
+  read: fn() -> Result(a, store.StoreError),
+) -> Result(a, WorkerError) {
+  dependency_call(fn() { read() |> result.map_error(map_store_read_err) }, fn() {
+    Error(WorkerUnavailable("storage client unavailable"))
+  })
 }
 
 fn save_loop(
@@ -4791,3 +4855,6 @@ fn random_hex(bytes: Int) -> String
 
 @external(erlang, "open_loop_ffi", "safe_call")
 fn safe_call(fun: fn() -> a, on_err: fn(String) -> a) -> a
+
+@external(erlang, "open_loop_ffi", "dependency_call")
+fn dependency_call(fun: fn() -> a, on_exit: fn() -> a) -> a

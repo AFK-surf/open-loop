@@ -132,6 +132,19 @@ fn strip_trailing_slash(url: String) -> String {
   }
 }
 
+const github_http_timeout_ms = 15_000
+
+const check_run_page_limit = 10
+
+pub fn github_request_timeout_ms() -> Int {
+  github_app.installation_token_timeout_ms + github_http_timeout_ms
+}
+
+pub fn github_merge_timeout_ms() -> Int {
+  // PR status, up to ten pages of check runs, commit status, then merge.
+  { check_run_page_limit + 3 } * github_request_timeout_ms()
+}
+
 /// Real GitHub REST API v3 provider (open PR, poll status, paginated check-runs, and automated PR merge).
 /// By default (`allow_no_ci = False`), requires at least 1 passing check-run or commit status before auto-merge.
 pub fn github_provider(token: String, api_base: String) -> VcsProvider {
@@ -224,7 +237,7 @@ fn github_provider_with_resolver(
       |> request.set_header("user-agent", "open-loop")
     use resp <- result.try(
       httpc.configure()
-      |> httpc.timeout(15_000)
+      |> httpc.timeout(github_http_timeout_ms)
       |> httpc.dispatch(req)
       |> result.map_error(fn(e) {
         logging.log(
@@ -310,7 +323,7 @@ fn github_provider_with_resolver(
       |> request.set_header("user-agent", "open-loop")
     use resp <- result.try(
       httpc.configure()
-      |> httpc.timeout(15_000)
+      |> httpc.timeout(github_http_timeout_ms)
       |> httpc.dispatch(req)
       |> result.map_error(fn(e) {
         logging.log(
@@ -367,7 +380,7 @@ fn github_provider_with_resolver(
         |> request.set_body(payload)
       use resp <- result.try(
         httpc.configure()
-        |> httpc.timeout(15_000)
+        |> httpc.timeout(github_http_timeout_ms)
         |> httpc.dispatch(req)
         |> result.map_error(fn(e) {
           logging.log(
@@ -463,7 +476,7 @@ fn github_provider_with_resolver(
         |> request.set_body(payload)
       use resp <- result.try(
         httpc.configure()
-        |> httpc.timeout(15_000)
+        |> httpc.timeout(github_http_timeout_ms)
         |> httpc.dispatch(req)
         |> result.map_error(fn(e) {
           logging.log(
@@ -689,10 +702,10 @@ fn fetch_all_check_runs(
     True -> combined_len < total_count && page_len > 0
     False -> page_len >= 100
   }
-  case has_more && page < 10 {
+  case has_more && page < check_run_page_limit {
     True -> fetch_all_check_runs(gh_get, base, repo, sha, page + 1, combined)
     False ->
-      case has_more && page >= 10 {
+      case has_more && page >= check_run_page_limit {
         True ->
           Error("GitHub check-runs exceeded 10-page pagination safety limit")
         False -> Ok(combined)

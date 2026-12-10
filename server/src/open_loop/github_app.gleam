@@ -230,6 +230,20 @@ fn start_with_name(
   }
 }
 
+pub const installation_token_timeout_ms = 20_000
+
+const repository_http_timeout_ms = 15_000
+
+const repository_page_limit = 2
+
+/// The listing can refresh its token and repeat one page on HTTP 401.
+pub fn repository_listing_timeout_ms() -> Int {
+  2
+  * installation_token_timeout_ms
+  + { repository_page_limit + 1 }
+  * repository_http_timeout_ms
+}
+
 /// Returns a valid installation access token (cached until 2 min before expiry).
 /// Uses a non-crashing receive timeout so slow GitHub responses never crash callers.
 pub fn get_installation_token(
@@ -241,7 +255,7 @@ pub fn get_installation_token(
     app.subject,
     GetToken(installation_id:, force_refresh: False, reply:),
   )
-  case process.receive(reply, 20_000) {
+  case process.receive(reply, installation_token_timeout_ms) {
     Ok(res) -> res
     Error(_) ->
       Error("Timed out waiting for GitHub App installation authorization")
@@ -291,7 +305,7 @@ fn fetch_installation_repos(
     |> request.set_header("user-agent", "open-loop")
   use resp <- result.try(
     httpc.configure()
-    |> httpc.timeout(15_000)
+    |> httpc.timeout(repository_http_timeout_ms)
     |> httpc.dispatch(req)
     |> result.replace_error("Unable to list GitHub installation repositories"),
   )
@@ -332,16 +346,16 @@ fn fetch_installation_repos(
       )
       let merged = list.append(acc, repos)
       let more = case total {
-        Some(count) -> count > 100
+        Some(count) -> count > page * 100
         None -> list.length(repos) == 100
       }
-      case page == 1 && more {
+      case page < repository_page_limit && more {
         True ->
           fetch_installation_repos(
             app,
             installation_id,
             token,
-            2,
+            page + 1,
             merged,
             can_retry,
           )

@@ -6,6 +6,7 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/http.{type Method, Get, Patch, Post}
 import gleam/int
 import gleam/json.{type Json}
@@ -14,6 +15,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import logging
+import open_loop/actor_call
 import open_loop/auth.{
   type AuthConfig, type Principal, GlobalToken, LocalAdmin, ScopedMcp, User,
 }
@@ -25,7 +27,9 @@ import open_loop/model.{type Loop, Loop, ManualReview, Observing}
 import open_loop/monoid.{type MonoidClient}
 import open_loop/recommendations.{type Recommendation, type RecommendationsStore}
 import open_loop/registry.{type Registry}
+import open_loop/request_budget
 import open_loop/store.{type Store}
+import open_loop/vcs
 import open_loop/worker.{
   type WorkerError, WorkerConflict, WorkerInternal, WorkerInvalid,
   WorkerNotFound,
@@ -116,6 +120,12 @@ pub type OpResult {
   OpResult(status: Int, body: Json)
 }
 
+pub type Execution {
+  ReadOnly
+  DirectWrite
+  LoopWrite
+}
+
 pub type Op {
   Op(
     id: String,
@@ -123,6 +133,8 @@ pub type Op {
     method: Method,
     path: String,
     success_status: Int,
+    timeout_ms: Int,
+    execution: Execution,
     summary: String,
     params: List(Param),
     run: fn(Context, Dict(String, Dynamic)) -> Result(OpResult, Failure),
@@ -134,6 +146,144 @@ pub type McpReply {
   McpAccepted
 }
 
+/// Default deadline for operations whose only durable dependency is storage.
+pub const request_timeout_ms = 25_000
+
+pub const external_storage_margin_ms = 30_000
+
+pub fn station_chat_timeout_ms() -> Int {
+  // The connector invites, persists one sequence and then sends task.put.
+  int.max(
+    2 * connector.station_call_timeout_ms() + connector.sequence_timeout_ms(),
+    monoid.mcp_tool_timeout_ms(),
+  )
+}
+
+pub fn recommendation_chat_timeout_ms() -> Int {
+  int.max(2 * connector.station_call_timeout_ms(), monoid.mcp_tool_timeout_ms())
+}
+
+fn external_budget(bound: Int) -> Int {
+  bound + external_storage_margin_ms + 1000
+}
+
+pub fn begin_request(ctx: Context, timeout_ms: Int) -> Context {
+  begin_at(ctx, broker.monotonic_ms() + timeout_ms)
+}
+
+fn begin_at(ctx: Context, deadline: Int) -> Context {
+  let deadline = case registry.deadline(ctx.registry) {
+    Some(earlier) -> int.min(deadline, earlier)
+    None -> deadline
+  }
+  Context(..ctx, registry: registry.with_deadline(ctx.registry, deadline))
+}
+
+/// Bound read-only work before mutation dispatch, including auth and body reads.
+pub fn before_dispatch(ctx: Context, run: fn() -> a) -> Result(a, Failure) {
+  let ctx = case registry.deadline(ctx.registry) {
+    Some(_) -> ctx
+    None -> begin_request(ctx, request_timeout_ms)
+  }
+  let assert Some(deadline) = registry.deadline(ctx.registry)
+  await_operation(deadline, ReadOnly, fn() { Ok(run()) }, fn() { False })
+}
+
+pub fn execute(
+  ctx: Context,
+  op: Op,
+  args: Dict(String, Dynamic),
+) -> Result(OpResult, Failure) {
+  let ctx = case registry.deadline(ctx.registry) {
+    Some(_) -> ctx
+    None -> begin_request(ctx, op.timeout_ms)
+  }
+  let assert Some(deadline) = registry.deadline(ctx.registry)
+  let budget = request_budget.new(deadline)
+  let registry = registry.with_budget(ctx.registry, budget)
+  await_operation(
+    deadline,
+    op.execution,
+    fn() {
+      case op.execution != DirectWrite || request_budget.admit(budget) {
+        True -> op.run(Context(..ctx, registry:), args)
+        False -> Error(timeout_failure(False))
+      }
+    },
+    fn() { request_budget.expire(budget) },
+  )
+}
+
+fn await_operation(
+  deadline: Int,
+  execution: Execution,
+  run: fn() -> Result(a, Failure),
+  close_admission: fn() -> Bool,
+) -> Result(a, Failure) {
+  let reply = process.new_subject()
+  let #(pid, monitor) =
+    actor_call.spawn_monitored(fn() {
+      let outcome =
+        request_run(run, fn(reason) {
+          Error(crash_failure(reason, close_admission()))
+        })
+      case broker.monotonic_ms() < deadline {
+        True -> process.send(reply, outcome)
+        False -> Nil
+      }
+    })
+  let outcome =
+    process.new_selector()
+    |> process.select_map(reply, Ok)
+    |> process.select_specific_monitor(monitor, fn(down) {
+      case down {
+        // A child which finished after the deadline discarded its reply.
+        process.ProcessDown(reason: process.Normal, ..) ->
+          Error(timeout_failure(close_admission()))
+        _ -> Error(crash_failure(string.inspect(down), close_admission()))
+      }
+    })
+    |> process.selector_receive(int.max(0, deadline - broker.monotonic_ms()))
+  process.demonitor_process(monitor)
+  case outcome {
+    Ok(Ok(value)) -> value
+    Ok(Error(failure)) -> Error(failure)
+    Error(_) -> {
+      let failure = timeout_failure(close_admission())
+      case execution {
+        ReadOnly -> process.kill(pid)
+        DirectWrite | LoopWrite -> Nil
+      }
+      Error(failure)
+    }
+  }
+}
+
+fn crash_failure(reason: String, dispatched: Bool) -> Failure {
+  logging.log(logging.Error, "API operation crashed: " <> reason)
+  case dispatched {
+    True ->
+      OutcomeUnknown(
+        "the operation stopped after dispatch; check the result before retrying",
+      )
+    False -> InternalError("the operation stopped before dispatch")
+  }
+}
+
+fn timeout_failure(dispatched: Bool) -> Failure {
+  case dispatched {
+    True ->
+      OutcomeUnknown(
+        "request deadline expired after dispatch; check the operation before retrying",
+      )
+    False ->
+      Unavailable("request deadline expired before dispatch; retry the request")
+  }
+}
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn request_run(fun: fn() -> a, on_error: fn(String) -> a) -> a
+
 pub fn all() -> List(Op) {
   [
     Op(
@@ -142,6 +292,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/health",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "Return server status, version, and Monoid integration mode",
       params: [],
       run: run_health,
@@ -152,6 +304,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/monoid",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "Return connected Monoid stations, models, and outbound connector status for the active workspace",
       params: [
         Param(
@@ -170,6 +324,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/workspaces",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List workspaces visible to the authenticated principal",
       params: [],
       run: run_workspace_list,
@@ -180,6 +336,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Create a new equal-member workspace",
       params: [
         Param(
@@ -193,11 +351,14 @@ pub fn all() -> List(Op) {
       run: run_workspace_create,
     ),
     Op(
+      // Preview revokes the lookup entry of an expired invite.
       id: "workspace.invite_preview",
       mcp_name: "workspace_invite_preview",
       method: Post,
       path: "/api/v1/workspaces/invites/preview",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Preview a workspace invite token (workspace name and member count) without joining",
       params: [Param("token", Body, Str, True, "Plaintext invite token")],
       run: run_workspace_invite_preview,
@@ -208,6 +369,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/invites/accept",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Accept a reusable workspace invite token and join as an equal member",
       params: [Param("token", Body, Str, True, "Plaintext invite token")],
       run: run_workspace_invite_accept,
@@ -218,6 +381,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/workspaces/{workspace_id}",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "Fetch workspace details, equal members, active invites, and scoped tokens",
       params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
       run: run_workspace_get,
@@ -228,6 +393,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/rename",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Rename a workspace (any equal member)",
       params: [
         Param("workspace_id", Path, Str, True, "Workspace identifier"),
@@ -247,6 +414,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/delete",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Delete an empty workspace and disconnect its stations (any equal member)",
       params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
       run: run_workspace_delete,
@@ -257,6 +426,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/members/remove",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Remove a member (or leave) from a workspace; cannot remove the last member",
       params: [
         Param("workspace_id", Path, Str, True, "Workspace identifier"),
@@ -270,6 +441,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/invites",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Create a reusable 7-day workspace invite token (any equal member)",
       params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
       run: run_workspace_invite_create,
@@ -280,6 +453,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/invites/{invite_id}/revoke",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Revoke an active workspace invite (any equal member)",
       params: [
         Param("workspace_id", Path, Str, True, "Workspace identifier"),
@@ -293,6 +468,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/tokens",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Mint a per-workspace station connector (ol_conn_*) or MCP (ol_mcp_*) token",
       params: [
         Param("workspace_id", Path, Str, True, "Workspace identifier"),
@@ -307,6 +484,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/tokens/{token_id}/revoke",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Revoke a workspace token and immediately disconnect active connector stations",
       params: [
         Param("workspace_id", Path, Str, True, "Workspace identifier"),
@@ -320,6 +499,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/workspaces/{workspace_id}/github-installations/{installation_id}/disconnect",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Disconnect a GitHub App installation from this workspace",
       params: [
         Param("workspace_id", Path, Str, True, "Workspace identifier"),
@@ -339,6 +520,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/workspaces/{workspace_id}/github-repos",
       success_status: 200,
+      timeout_ms: external_budget(github_app.repository_listing_timeout_ms()),
+      execution: ReadOnly,
       summary: "List repositories accessible to this workspace's GitHub App installations",
       params: [Param("workspace_id", Path, Str, True, "Workspace identifier")],
       run: run_workspace_github_repos,
@@ -349,6 +532,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/recommendations",
       success_status: 202,
+      timeout_ms: external_budget(recommendation_chat_timeout_ms()),
+      execution: DirectWrite,
       summary: "Ask an online workspace Station to recommend optimization metrics",
       params: [
         Param("workspace_id", Body, Str, False, "Target workspace identifier"),
@@ -371,11 +556,14 @@ pub fn all() -> List(Op) {
       run: run_recommend_metrics,
     ),
     Op(
+      // Reading an expired draft can persist its cleanup.
       id: "loop.get_recommendation",
       mcp_name: "loop_recommendation_get",
       method: Get,
       path: "/api/v1/loops/recommendations/{rec_id}",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Read a workspace metric recommendation",
       params: [Param("rec_id", Path, Str, True, "Recommendation identifier")],
       run: run_get_recommendation,
@@ -386,6 +574,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/recommendations/{rec_id}",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Submit measured goals and guardrails for a recommendation",
       params: [
         Param("rec_id", Path, Str, True, "Recommendation identifier"),
@@ -433,6 +623,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/templates",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List built-in continuous optimization loop templates",
       params: [],
       run: run_template_list,
@@ -443,6 +635,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List all configured optimization loops",
       params: [
         Param(
@@ -461,6 +655,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: DirectWrite,
       summary: "Create a new continuous optimization loop",
       params: [
         Param(
@@ -606,6 +802,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "Fetch a single loop, recent signals, suggestions, solutions, runs, and reflections",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_get,
@@ -616,6 +814,8 @@ pub fn all() -> List(Op) {
       method: Patch,
       path: "/api/v1/loops/{id}",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: LoopWrite,
       summary: "Update an existing non-terminal loop in place (provide at least one field)",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -712,6 +912,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/pause",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: LoopWrite,
       summary: "Pause an active optimization loop (preserving prior stage)",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_pause,
@@ -722,6 +924,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/resume",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: LoopWrite,
       summary: "Resume a paused optimization loop back to its prior stage",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_resume,
@@ -732,6 +936,10 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/advance",
       success_status: 200,
+      timeout_ms: external_budget(
+        station_chat_timeout_ms() + vcs.github_merge_timeout_ms(),
+      ),
+      execution: LoopWrite,
       summary: "Advance a loop by one pipeline step (auto-merges PR when merge_policy=auto)",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_advance,
@@ -742,6 +950,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/rebind",
       success_status: 200,
+      timeout_ms: external_budget(2 * station_chat_timeout_ms()),
+      execution: LoopWrite,
       summary: "Rebind a loop to a fresh Monoid agent session on an online workspace station",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_loop_rebind_chat,
@@ -752,6 +962,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/signals",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: LoopWrite,
       summary: "Ingest agent-measured metrics or external signals into a loop",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -799,6 +1011,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}/signals",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List ingested signals for a loop",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_signal_list,
@@ -809,6 +1023,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}/suggestions",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List improvement suggestions submitted by the loop's Monoid chat",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_suggestion_list,
@@ -819,6 +1035,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/suggestions",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: LoopWrite,
       summary: "Submit an improvement suggestion from the loop's Monoid chat agent",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -866,6 +1084,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/suggestions/{suggestion_id}/select",
       success_status: 200,
+      timeout_ms: external_budget(station_chat_timeout_ms()),
+      execution: LoopWrite,
       summary: "Mark a suggestion selected and prompt the loop's Monoid chat to plan a solution",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -879,6 +1099,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}/solutions",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List proposed and approved solutions for a loop",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_solution_list,
@@ -889,6 +1111,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/solutions",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: LoopWrite,
       summary: "Submit a concrete solution plan from the loop's Monoid chat agent",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -943,6 +1167,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/solutions/{solution_id}/approve",
       success_status: 202,
+      timeout_ms: external_budget(station_chat_timeout_ms()),
+      execution: LoopWrite,
       summary: "Approve a solution and dispatch implementation to the loop's Monoid chat",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -956,6 +1182,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}/runs",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List build runs and pull requests for a loop",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_run_list,
@@ -966,6 +1194,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/runs/{run_id}/pr",
       success_status: 200,
+      timeout_ms: external_budget(vcs.github_request_timeout_ms()),
+      execution: LoopWrite,
       summary: "Report an opened pull request from the loop's Monoid chat agent",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -1008,6 +1238,10 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/runs/{run_id}/merged",
       success_status: 200,
+      timeout_ms: external_budget(
+        station_chat_timeout_ms() + vcs.github_merge_timeout_ms(),
+      ),
+      execution: LoopWrite,
       summary: "Merge an open PR directly via VCS (or record an external merge commit SHA) and enter Reflect",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -1028,6 +1262,8 @@ pub fn all() -> List(Op) {
       method: Get,
       path: "/api/v1/loops/{id}/reflections",
       success_status: 200,
+      timeout_ms: request_timeout_ms,
+      execution: ReadOnly,
       summary: "List post-merge metric reflections and Loop Memory entries",
       params: [Param("id", Path, Str, True, "Loop identifier")],
       run: run_reflection_list,
@@ -1038,6 +1274,8 @@ pub fn all() -> List(Op) {
       method: Post,
       path: "/api/v1/loops/{id}/reflections",
       success_status: 201,
+      timeout_ms: request_timeout_ms,
+      execution: LoopWrite,
       summary: "Submit a post-merge reflection from the loop's Monoid chat agent to evaluate convergence",
       params: [
         Param("id", Path, Str, True, "Loop identifier"),
@@ -1678,22 +1916,49 @@ fn run_workspace_github_repos(
   use ws <- result.try(authorize_workspace(ctx, ws_id))
   let repos = case ctx.github_app {
     None -> []
-    Some(app) ->
-      list.flat_map(ws.github_installations, fn(installation) {
+    Some(app) -> {
+      let deadline =
+        broker.monotonic_ms()
+        + github_app.repository_listing_timeout_ms()
+        + 1000
+      list.map(ws.github_installations, fn(installation) {
+        let reply = process.new_subject()
+        let pid =
+          process.spawn(fn() {
+            let result =
+              request_run(
+                fn() {
+                  github_app.list_installation_repositories(
+                    app,
+                    installation.installation_id,
+                  )
+                },
+                Error,
+              )
+            process.send(reply, result)
+          })
+        #(installation.installation_id, pid, reply)
+      })
+      |> list.flat_map(fn(entry) {
+        let #(installation_id, pid, reply) = entry
         case
-          github_app.list_installation_repositories(
-            app,
-            installation.installation_id,
-          )
+          process.receive(reply, int.max(0, deadline - broker.monotonic_ms()))
         {
-          Ok(repos) -> repos
-          Error(err) -> {
+          Ok(Ok(repos)) -> repos
+          outcome -> {
+            case outcome {
+              Error(_) -> {
+                process.unlink(pid)
+                process.kill(pid)
+              }
+              _ -> Nil
+            }
             logging.log(
               logging.Warning,
               "Could not list GitHub repositories for installation "
-                <> int.to_string(installation.installation_id)
+                <> int.to_string(installation_id)
                 <> ": "
-                <> err,
+                <> string.inspect(outcome),
             )
             []
           }
@@ -1703,6 +1968,7 @@ fn run_workspace_github_repos(
       |> dict.from_list
       |> dict.values
       |> list.sort(fn(a, b) { string.compare(a.full_name, b.full_name) })
+    }
   }
   Ok(OpResult(
     200,
@@ -2760,6 +3026,7 @@ pub fn openapi_json(version: String) -> Json {
     })
   json.object([
     #("openapi", json.string("3.1.0")),
+
     #(
       "info",
       json.object([
@@ -2800,29 +3067,28 @@ fn op_openapi(op: Op) -> Json {
       ])
     })
   let body_params = list.filter(op.params, fn(p) { p.location == Body })
-  let failures = case
-    op.method != Get
-    && {
-      op.path == "/api/v1/loops"
-      || string.starts_with(op.path, "/api/v1/loops/{id}")
-    }
-  {
-    True ->
+  let unavailable =
+    Unavailable(
+      "The request expired before dispatch or a required service is temporarily unavailable.",
+    )
+  let failures = case op.execution {
+    ReadOnly -> [worker_failure_response(unavailable)]
+    _ ->
       list.map(
         [
-          Unavailable(
-            "The Loop or a required service is temporarily unavailable.",
-          ),
+          unavailable,
           OutcomeUnknown(
-            "The operation may have committed. Check the Loop before retrying.",
+            "The operation may have committed. Check its result before retrying.",
           ),
         ],
         worker_failure_response,
       )
-    False -> []
   }
   let base = [
     #("operationId", json.string(op.id)),
+    #("x-request-timeout-ms", json.int(op.timeout_ms)),
+    #("x-read-only", json.bool(op.execution == ReadOnly)),
+    #("x-loop-worker", json.bool(op.execution == LoopWrite)),
     #("summary", json.string(op.summary)),
     #("parameters", json.array(path_and_query, fn(x) { x })),
     #(
@@ -2903,6 +3169,14 @@ pub fn mcp_tools_json_for(actor: Principal) -> Json {
 }
 
 pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
+  handle_mcp_request_at(ctx, body, broker.monotonic_ms())
+}
+
+pub fn handle_mcp_request_at(
+  ctx: Context,
+  body: String,
+  started_at: Int,
+) -> McpReply {
   let req_decoder = {
     use id <- decode.optional_field("id", None, decode.optional(decode.dynamic))
     use method <- decode.field("method", decode.string)
@@ -2980,7 +3254,13 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
                 rpc_error(id, -32_601, "Unknown MCP tool: " <> tool_name),
               )
             Ok(op) ->
-              case op.run(ctx, arguments) {
+              case
+                execute(
+                  begin_at(ctx, started_at + op.timeout_ms),
+                  op,
+                  arguments,
+                )
+              {
                 Ok(res) ->
                   McpJson(
                     200,
@@ -3004,7 +3284,7 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
                     ),
                   )
                 Error(err) -> {
-                  let #(_, code, msg) = failure_info(err)
+                  let #(status, code, msg) = failure_info(err)
                   McpJson(
                     200,
                     rpc_ok(
@@ -3023,6 +3303,7 @@ pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
                                       json.object([
                                         #("code", json.string(code)),
                                         #("message", json.string(msg)),
+                                        #("status", json.int(status)),
                                       ]),
                                     ),
                                   ),

@@ -11,6 +11,8 @@
     write_atomic/2,
     remove_dir_recursive/1,
     safe_call/2,
+    dependency_call/2,
+    new_request_gate/0, admit_request/1, expire_request/1,
     send_to_subject_owner/3,
     validate_rsa_pem/1,
     rs256_sign_pem/2,
@@ -93,6 +95,32 @@ safe_call(Fun, OnErr) ->
     catch
         Class:Reason ->
             OnErr(iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])))
+    end.
+
+dependency_call(Fun, OnExit) ->
+    try Fun()
+    catch
+        exit:_ -> OnExit();
+        error:noproc -> OnExit()
+    end.
+
+new_request_gate() -> atomics:new(1, []).
+
+admit_request(Gate) ->
+    case atomics:compare_exchange(Gate, 1, 0, 1) of
+        ok -> true;
+        1 -> true;
+        _ -> false
+    end.
+
+expire_request(Gate) ->
+    case atomics:compare_exchange(Gate, 1, 0, 2) of
+        ok -> false;
+        1 ->
+            atomics:compare_exchange(Gate, 1, 1, 3),
+            true;
+        2 -> false;
+        3 -> true
     end.
 
 send_to_subject_owner(Pid, {subject, _, Tag}, Message) ->

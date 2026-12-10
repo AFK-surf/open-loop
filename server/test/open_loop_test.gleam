@@ -3131,7 +3131,42 @@ fn ack_station_rpc(
 
 pub fn monoid_connector_websocket_and_rpc_test() {
   let conn_dir = "/tmp/open_loop_conn_test_" <> random_hex(6)
-  let assert Ok(started_conn) = connector.start_with_dir(conn_dir)
+  let storage = local_fs.new(conn_dir)
+  let sequence_writing = process.new_subject()
+  let post_writing = process.new_subject()
+  let storage =
+    storage_port.Storage(..storage, put_if_none_match: fn(path, body) {
+      case path {
+        "connector_seqs.json" -> {
+          let release = process.new_subject()
+          process.send(sequence_writing, #(process.self(), release))
+          let assert Ok(Nil) = process.receive(release, 4000)
+          Nil
+        }
+        _ -> Nil
+      }
+      storage.put_if_none_match(path, body)
+    })
+  let storage =
+    storage_port.Storage(..storage, put_if_match: fn(path, etag, body) {
+      let is_post = case bit_array.to_string(body) {
+        Ok(json) ->
+          json.parse(json, decode.at(["open-loop-loop_test_1"], decode.int))
+          == Ok(6)
+        Error(_) -> False
+      }
+      case path == "connector_seqs.json" && is_post {
+        True -> {
+          let release = process.new_subject()
+          process.send(post_writing, #(process.self(), release))
+          let assert Ok(Nil) = process.receive(release, 4000)
+          Nil
+        }
+        False -> Nil
+      }
+      storage.put_if_match(path, etag, body)
+    })
+  let assert Ok(started_conn) = connector.start_with_storage(storage)
   let conn_hub = started_conn.data
   let client =
     connector.monoid_client(conn_hub, Some("https://loop.example.com"))
@@ -3218,6 +3253,15 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   assert string.contains(hello_resp, "\"id\":\"h1\"")
   assert string.contains(hello_resp, "\"type\":\"response\"")
 
+  let assert Ok(#(sequence_writer, _)) = process.receive(sequence_writing, 1500)
+  let station_list = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(station_list, connector.list_stations(conn_hub))
+    })
+  let assert Ok([_]) = process.receive(station_list, 1000)
+  process.kill(sequence_writer)
+
   let monoid_resp =
     http_req(ctx, ghttp.Get, "/api/v1/monoid", "", [
       #("authorization", "Bearer global-admin-secret"),
@@ -3251,6 +3295,8 @@ pub fn monoid_connector_websocket_and_rpc_test() {
         <> "\",\"type\":\"response\",\"result\":{\"session\":\"comma-1:TASK:1796800001.000001\",\"thread\":\"TASK/1796800001.000001\"}}",
     )
 
+  let assert Ok(#(_, release_seq)) = process.receive(sequence_writing, 1500)
+  process.send(release_seq, Nil)
   let assert Ok(put1_raw) = ws_recv_text_erl(sock, 3000)
   assert string.contains(put1_raw, "\"method\":\"task.put\"")
   assert string.contains(put1_raw, "\"seq\":5")
@@ -3304,12 +3350,20 @@ pub fn monoid_connector_websocket_and_rpc_test() {
   // Confirm the other online station (`office-mac`) received zero stray task.invite frames
   let assert Error(_) = ws_recv_text_erl(sock, 150)
 
-  // 5. Station sends task.post -> monotonic seq 6 + idempotent key dedupe
-  let assert Ok(_) =
-    ws_send_text_erl(
-      sock,
-      "{\"id\":\"p1\",\"type\":\"request\",\"method\":\"task.post\",\"params\":{\"task\":\"open-loop-loop_test_1\",\"session\":\"sess_1\",\"text\":\"Measured 340 bps\",\"key\":\"k1\",\"declared\":null}}",
-    )
+  // 5. A killed sequence writer answers the pending post with an error.
+  let post =
+    "{\"id\":\"p1\",\"type\":\"request\",\"method\":\"task.post\",\"params\":{\"task\":\"open-loop-loop_test_1\",\"session\":\"sess_1\",\"text\":\"Measured 340 bps\",\"key\":\"k1\",\"declared\":null}}"
+  let assert Ok(_) = ws_send_text_erl(sock, post)
+  let assert Ok(#(post_writer, _)) = process.receive(post_writing, 1500)
+  process.kill(post_writer)
+  let assert Ok(post_failed) = ws_recv_text_erl(sock, 3000)
+  assert string.contains(post_failed, "\"id\":\"p1\"")
+  assert string.contains(post_failed, "\"type\":\"error\"")
+
+  // Retrying the same key allocates sequence 6 once.
+  let assert Ok(_) = ws_send_text_erl(sock, post)
+  let assert Ok(#(_, release_post)) = process.receive(post_writing, 1500)
+  process.send(release_post, Nil)
   let assert Ok(post_resp) = ws_recv_text_erl(sock, 3000)
   assert string.contains(post_resp, "\"id\":\"p1\"")
   assert string.contains(post_resp, "\"seq\":6")
@@ -5395,12 +5449,15 @@ pub fn watchdogs_pr_feedback_rebind_rate_limit_and_invite_preview_test() {
     )
   let assert Ok(_) = store.put_loop(ctx.store, wd_loop_2)
   let assert Ok(_) = registry.worker_for(ctx.registry, "loop_wd_unresp")
-  process.sleep(150)
-  let assert Ok(wd_after_2) = store.get_loop(ctx.store, "loop_wd_unresp")
-  assert case wd_after_2.wait {
-    Some(w) -> w.code == "agent_unresponsive"
-    None -> False
-  }
+  assert redis_mock.eventually(
+    fn() {
+      case store.get_loop(ctx.store, "loop_wd_unresp") {
+        Ok(Loop(wait: Some(w), ..)) -> w.code == "agent_unresponsive"
+        _ -> False
+      }
+    },
+    100,
+  )
   let _ =
     http_req(ctx, ghttp.Post, "/api/v1/loops/loop_wd_unresp/pause", "", [])
   assert process.receive(spy_sub, 50) == Error(Nil)
@@ -7317,3 +7374,411 @@ fn trace_receive(pid: process.Pid) -> Nil
 
 @external(erlang, "open_loop_test_ffi", "await_worker_yield")
 fn await_worker_yield(pid: process.Pid, timeout: Int) -> Bool
+
+pub fn interrupted_starter_fails_retryably_and_releases_lease_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let broker = redis_mock.broker_on(port, "starter-exit")
+  let peer = redis_mock.broker_on(port, "starter-exit")
+  let reading = process.new_subject()
+  let loop = sample_loop()
+  let storage = s3_loopback.storage(endpoint, "starter-exit")
+  let storage =
+    storage_port.Storage(
+      ..storage,
+      list: fn(path) {
+        case path {
+          "loops" -> Ok([])
+          _ -> storage.list(path)
+        }
+      },
+      read_object: fn(path) {
+        case path == "loops/" <> loop.id <> ".json" {
+          True -> {
+            let release = process.new_subject()
+            process.send(reading, #(process.self(), release))
+            let assert Ok(Nil) = process.receive(release, 4000)
+            exit_noproc()
+          }
+          False -> storage.read_object(path)
+        }
+      },
+    )
+  let #(ctx, root) =
+    start_test_replica(
+      storage,
+      broker,
+      60_000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+
+  // Hide the record from automatic discovery by keeping its cadence disabled.
+  // The first lookup simulates a backend client exit. The second takes the
+  // uncatchable kill path used by the startup watchdog.
+  list.each([True, False], fn(client_exit) {
+    let reply = process.new_subject()
+    let _ =
+      process.spawn_unlinked(fn() {
+        process.send(reply, registry.worker_for(ctx.registry, loop.id))
+      })
+    let assert Ok(#(starter, release)) = process.receive(reading, 1500)
+    assert has_loop_lease(broker, loop.id)
+    case client_exit {
+      True -> process.send(release, Nil)
+      False -> process.kill(starter)
+    }
+    let assert Ok(Error(worker.WorkerUnavailable(_))) =
+      process.receive(reply, 2000)
+    assert redis_mock.eventually(
+      fn() { broker.kv_get(peer, "lease:loop:" <> loop.id) == Ok(None) },
+      100,
+    )
+    let assert Ok(lease.Acquired(held)) =
+      lease.acquire(peer, loop.id, lease.ttl_ms)
+    assert lease.release(peer, held) == Ok(True)
+  })
+  stop_replica(root)
+  broker.stop(broker)
+  broker.stop(peer)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+@external(erlang, "open_loop_test_ffi", "exit_noproc")
+fn exit_noproc() -> a
+
+pub fn rest_and_mcp_expire_before_worker_dispatch_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let reading = process.new_subject()
+  let read_finished = process.new_subject()
+  let observer = process.self()
+  let loop = sample_loop()
+  let storage = s3_loopback.storage(endpoint, "request-deadline")
+  let storage =
+    storage_port.Storage(
+      ..storage,
+      list: fn(path) {
+        case path {
+          "loops" -> Ok([])
+          _ -> storage.list(path)
+        }
+      },
+      read_object: fn(path) {
+        case
+          path == "loops/" <> loop.id <> ".json" && process.self() != observer
+        {
+          True -> {
+            let gate = process.new_subject()
+            process.send(reading, gate)
+            let assert Ok(Nil) = process.receive(gate, 4000)
+            let outcome = storage.read_object(path)
+            process.send(read_finished, Nil)
+            outcome
+          }
+          False -> storage.read_object(path)
+        }
+      },
+    )
+  let #(ctx, root) =
+    start_test_replica(
+      storage,
+      broker.local(),
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+  let mcp =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"signal_ingest\",\"arguments\":{\"id\":\""
+    <> loop.id
+    <> "\",\"summary\":\"MCP blocked\"}}}"
+  let path = "/api/v1/loops/" <> loop.id <> "/signals"
+  list.each(
+    [
+      #(path, "{\"summary\":\"REST blocked\"}", 503),
+      #("/mcp", mcp, 200),
+    ],
+    fn(call) {
+      let #(path, body, status) = call
+      let response = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          let ctx =
+            ops.Context(
+              ..ctx,
+              registry: registry.with_deadline(
+                ctx.registry,
+                broker.monotonic_ms() + 350,
+              ),
+            )
+          process.send(
+            response,
+            http_req(ctx, ghttp.Post, path, body, json_headers()),
+          )
+        })
+      let assert Ok(gate) = process.receive(reading, 1500)
+      let assert Ok(reply) = process.receive(response, 1500)
+      assert reply.status == status
+      assert string.contains(simulate.read_body(reply), "unavailable")
+      case status {
+        503 -> {
+          assert response.get_header(reply, "retry-after") == Ok("1")
+        }
+        _ -> {
+          assert string.contains(simulate.read_body(reply), "\"isError\":true")
+        }
+      }
+      process.send(gate, Nil)
+      assert process.receive(read_finished, 1500) == Ok(Nil)
+    },
+  )
+  assert store.list_signals(ctx.store, loop.id) == Ok([])
+  stop_replica(root)
+  s3_loopback.stop(s3)
+}
+
+pub fn worker_read_client_exit_is_retryable_without_restarting_worker_test() {
+  let loop = sample_loop()
+  let storage = local_fs.new("/tmp/open_loop_client_exit_" <> random_hex(6))
+  let storage =
+    storage_port.Storage(..storage, read_object: fn(path) {
+      case path == "loops/" <> loop.id <> ".json" {
+        // The worker first loads the Loop. Listing its signals reads the
+        // root again to locate its committed child versions.
+        True -> exit_on_second_loop_read()
+        False -> Nil
+      }
+      storage.read_object(path)
+    })
+  let #(ctx, root) =
+    start_test_replica(
+      storage,
+      broker.local(),
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+  let assert Ok(w) = registry.worker_for(ctx.registry, loop.id)
+  let assert Error(worker.WorkerUnavailable(_)) =
+    worker.create_suggestion(
+      w,
+      "Retryable",
+      "Read signals",
+      "Check availability",
+      80,
+      [],
+    )
+  assert registry.worker_for(ctx.registry, loop.id) == Ok(w)
+  assert store.list_suggestions(ctx.store, loop.id) == Ok([])
+  stop_replica(root)
+}
+
+@external(erlang, "open_loop_test_ffi", "exit_on_second_loop_read")
+fn exit_on_second_loop_read() -> Nil
+
+pub fn socket_upload_uses_the_same_request_deadline_test() {
+  let #(ctx, _) =
+    start_test_ctx_full(
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let port = free_port()
+  let assert Ok(_) =
+    mist.new(fn(req) {
+      let limited =
+        ops.Context(
+          ..ctx,
+          registry: registry.with_deadline(
+            ctx.registry,
+            broker.monotonic_ms() + 750,
+          ),
+        )
+      http.serve(req, limited, "test-secret-key-base-0123456789abcdef")
+    })
+    |> mist.bind("127.0.0.1")
+    |> mist.port(port)
+    |> mist.start
+  let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+  assert string.contains(partial_post(port, "/mcp", body, True), " 200 ")
+  let expired = partial_post(port, "/mcp", body, False)
+  assert string.contains(expired, " 503 ")
+  assert string.contains(string.lowercase(expired), "connection: close")
+  assert string.contains(string.lowercase(expired), "retry-after: 1")
+}
+
+@external(erlang, "open_loop_test_ffi", "partial_post")
+fn partial_post(port: Int, path: String, body: String, complete: Bool) -> String
+
+pub fn operation_contracts_match_rest_and_openapi_and_cover_dependencies_test() {
+  let read_only = [
+    "health.get", "monoid.status", "workspace.list", "workspace.get",
+    "workspace.github_repos", "template.list", "loop.list", "loop.get",
+    "signal.list", "suggestion.list", "solution.list", "run.list",
+    "reflection.list",
+  ]
+  let loop_writes = [
+    "loop.update", "loop.pause", "loop.resume", "loop.advance",
+    "loop.rebind_chat", "signal.ingest", "suggestion.create",
+    "suggestion.select", "solution.create", "solution.approve", "run.report_pr",
+    "run.record_merge", "reflection.create",
+  ]
+  let station = ops.station_chat_timeout_ms()
+  let github_merge = vcs.github_merge_timeout_ms()
+  let external =
+    dict.from_list([
+      #("workspace.github_repos", github_app.repository_listing_timeout_ms()),
+      #("loop.recommend_metrics", ops.recommendation_chat_timeout_ms()),
+      #("loop.advance", station + github_merge),
+      #("loop.rebind_chat", 2 * station),
+      #("suggestion.select", station),
+      #("solution.approve", station),
+      #("run.report_pr", vcs.github_request_timeout_ms()),
+      #("run.record_merge", station + github_merge),
+    ])
+  let contract = {
+    use timeout <- decode.field("x-request-timeout-ms", decode.int)
+    use read_only <- decode.field("x-read-only", decode.bool)
+    use loop_worker <- decode.field("x-loop-worker", decode.bool)
+    decode.success(#(timeout, read_only, loop_worker))
+  }
+  let assert Ok(paths) =
+    json.parse(
+      json.to_string(ops.openapi_json("test")),
+      decode.at(
+        ["paths"],
+        decode.dict(decode.string, decode.dict(decode.string, contract)),
+      ),
+    )
+  let table = ops.all()
+  let ids = list.map(table, fn(op) { op.id })
+  assert list.all(list.append(read_only, loop_writes), list.contains(ids, _))
+  assert list.all(dict.keys(external), list.contains(ids, _))
+  list.each(table, fn(op) {
+    let expected = case
+      list.contains(read_only, op.id),
+      list.contains(loop_writes, op.id)
+    {
+      True, _ -> ops.ReadOnly
+      False, True -> ops.LoopWrite
+      False, False -> ops.DirectWrite
+    }
+    assert op.execution == expected
+    case dict.get(external, op.id) {
+      Ok(bound) -> {
+        assert op.timeout_ms > bound + ops.external_storage_margin_ms
+      }
+      Error(_) -> {
+        assert op.timeout_ms == ops.request_timeout_ms
+      }
+    }
+    let assert Ok(methods) = dict.get(paths, op.path)
+    assert dict.get(
+        methods,
+        ghttp.method_to_string(op.method) |> string.lowercase,
+      )
+      == Ok(#(
+        op.timeout_ms,
+        expected == ops.ReadOnly,
+        expected == ops.LoopWrite,
+      ))
+    let segments =
+      op.path
+      |> string.drop_start(1)
+      |> string.split("/")
+      |> list.map(fn(part) {
+        case string.starts_with(part, "{") {
+          True -> "example"
+          False -> part
+        }
+      })
+    let assert Some(#(matched, _)) = ops.match_route(op.method, segments)
+    assert matched.id == op.id
+  })
+}
+
+pub fn operation_runner_logs_crashes_and_cancels_only_read_timeout_test() {
+  let #(ctx, _) =
+    start_test_ctx_full(
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(base) = list.find(ops.all(), fn(op) { op.id == "health.get" })
+  let crashed = ops.Op(..base, run: fn(_, _) { panic as "fixture crash" })
+  let assert Error(ops.InternalError(_)) = ops.execute(ctx, crashed, dict.new())
+  let assert Error(ops.OutcomeUnknown(_)) =
+    ops.execute(ctx, ops.Op(..crashed, execution: ops.DirectWrite), dict.new())
+
+  let started = process.new_subject()
+  let slow =
+    ops.Op(..base, timeout_ms: 250, run: fn(_, _) {
+      process.send(started, process.self())
+      process.sleep_forever()
+      Error(ops.Unavailable("fixture interrupted"))
+    })
+  let assert Error(ops.Unavailable(_)) = ops.execute(ctx, slow, dict.new())
+  let assert Ok(pid) = process.receive(started, 1000)
+  assert redis_mock.eventually(fn() { !process.is_alive(pid) }, 80)
+}
+
+pub fn recommendation_recovers_durable_draft_after_io_task_is_killed_test() {
+  let storage = local_fs.new("/tmp/open_loop_rec_recovery_" <> random_hex(6))
+  let staged = process.new_subject()
+  let draft =
+    recommendation_draft(
+      "rec_interrupted",
+      workspace.local_workspace_id,
+      recommendations.Pending,
+      auth.now_ms(),
+    )
+  let storage =
+    storage_port.Storage(..storage, put_if_none_match: fn(path, body) {
+      let outcome = storage.put_if_none_match(path, body)
+      case path {
+        "recommendations/rec_interrupted.json" -> {
+          process.send(staged, process.self())
+          process.sleep_forever()
+          outcome
+        }
+        _ -> outcome
+      }
+    })
+  let #(ctx, root) =
+    start_test_replica(
+      storage,
+      broker.local(),
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let replied = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(replied, recommendations.insert(ctx.recommendations, draft))
+    })
+  let assert Ok(writer) = process.receive(staged, 1500)
+  process.kill(writer)
+  assert process.receive(replied, 1500)
+    == Ok(Error(recommendations.StorageUnavailable))
+  assert redis_mock.eventually(
+    fn() {
+      recommendations.get(ctx.recommendations, draft.id) == Ok(Some(draft))
+    },
+    80,
+  )
+  stop_replica(root)
+}

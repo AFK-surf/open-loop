@@ -8,6 +8,7 @@ import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/reference.{type Reference}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
@@ -21,10 +22,12 @@ import gleam/string
 import gleam/uri
 import logging
 import mist
+import open_loop/actor_call
 import open_loop/broker/port as broker
 import open_loop/events.{type Hub as EventsHub, Event}
 import open_loop/model.{type Loop}
 import open_loop/monoid.{type MonoidClient, MonoidClient}
+import open_loop/serial_io
 import open_loop/storage/local_fs
 import open_loop/storage/port.{type Storage}
 import open_loop/workspace
@@ -33,7 +36,17 @@ const heartbeat_interval_ms = 15_000
 
 const stale_timeout_ms = 45_000
 
-const rpc_timeout_ms = 25_000
+pub const rpc_timeout_ms = 25_000
+
+pub const station_lookup_timeout_ms = 3000
+
+pub fn sequence_timeout_ms() -> Int {
+  port.operation_timeout_ms + 25_000
+}
+
+pub fn station_call_timeout_ms() -> Int {
+  station_lookup_timeout_ms + rpc_timeout_ms
+}
 
 pub const default_monoid_app_url = "https://app.still.fail"
 
@@ -89,8 +102,9 @@ pub opaque type Message {
     conn_id: String,
     task_id: String,
     post_key: String,
-    reply: Subject(Result(Int, String)),
+    reply: fn(Result(Int, String)) -> Nil,
   )
+  SeqCompleted(pid: Pid, job: SeqJob, outcome: SeqOutcome)
   ListStations(workspace_id: Option(String), reply: Subject(List(StationInfo)))
   CallStation(
     rpc_id: String,
@@ -122,6 +136,19 @@ pub opaque type Message {
   ResolveRpc(conn_id: String, rpc_id: String, outcome: Result(String, String))
   CancelRpc(rpc_id: String)
   Gone(process.Down)
+}
+
+type SeqJob {
+  PersistObserved(List(#(String, Int)))
+  Allocate(String, Subject(Result(Int, String)))
+  Post(String, String, String, fn(Result(Int, String)) -> Nil)
+}
+
+type SeqOutcome =
+  Result(#(Dict(String, Int), Int), String)
+
+type ActiveSeq {
+  ActiveSeq(Pid, process.Monitor, SeqJob)
 }
 
 type StationRequest {
@@ -163,6 +190,9 @@ type PendingRpc {
 type State {
   State(
     storage: Option(Storage),
+    self: Subject(Message),
+    seq_io: serial_io.Queue(SeqJob),
+    seq_active: Option(ActiveSeq),
     broker: broker.Broker,
     remote_pending: Dict(
       String,
@@ -260,6 +290,9 @@ fn start_with_options(
       subscribe_cluster(ConnectorHub(self, broker))
       actor.initialised(State(
         storage:,
+        self:,
+        seq_io: serial_io.new(),
+        seq_active: None,
         broker:,
         remote_pending: dict.new(),
         stations: dict.new(),
@@ -297,7 +330,8 @@ fn cluster_stations(
 ) -> List(StationInfo) {
   let reply = process.new_subject()
   process.send(hub.subject, ListStations(workspace_id, reply))
-  let local = process.receive(reply, 3000) |> result.unwrap([])
+  let local =
+    process.receive(reply, station_lookup_timeout_ms) |> result.unwrap([])
   case hub.broker.mode {
     "redis" -> {
       let remote = remote_stations(hub, workspace_id)
@@ -392,9 +426,21 @@ pub fn verify_connector_auth(
 }
 
 type WsMsg {
+  PostTimedOut(Reference)
+  PostRecorded(Reference, Result(Int, String))
   SendText(String)
   HeartbeatTick
   CloseNow
+}
+
+type PendingPost {
+  PendingPost(
+    id: String,
+    task: String,
+    text: String,
+    declared: Option(String),
+    timer: process.Timer,
+  )
 }
 
 type WsState {
@@ -406,6 +452,7 @@ type WsState {
     events: EventsHub,
     self: Subject(WsMsg),
     last_rx_ms: Int,
+    pending_posts: Dict(Reference, PendingPost),
   )
 }
 
@@ -533,12 +580,13 @@ pub fn handle_ws(
           events:,
           self:,
           last_rx_ms: now,
+          pending_posts: dict.new(),
         ),
         Some(selector),
       )
     },
     on_close: fn(st: WsState) {
-      process.send(st.hub.subject, Unregister(st.conn_id))
+      send_hub(st.hub, Unregister(st.conn_id))
       logging.log(
         logging.Info,
         "monoid connector offline: "
@@ -575,6 +623,22 @@ pub fn handle_ws(
                 Error(_) -> mist.stop()
               }
           }
+        mist.Custom(PostTimedOut(post)) ->
+          case authorized() {
+            False -> mist.stop()
+            True ->
+              mist.continue(finish_ws_post(
+                st,
+                conn,
+                post,
+                Error("timed out recording task post"),
+              ))
+          }
+        mist.Custom(PostRecorded(post, outcome)) ->
+          case authorized() {
+            False -> mist.stop()
+            True -> mist.continue(finish_ws_post(st, conn, post, outcome))
+          }
         mist.Custom(HeartbeatTick) -> {
           let now = now_ms()
           case authorized(), now - st.last_rx_ms > stale_timeout_ms {
@@ -588,8 +652,7 @@ pub fn handle_ws(
             }
             True, False -> {
               case st.hub.broker.mode {
-                "redis" ->
-                  process.send(st.hub.subject, Touch(st.conn_id, st.last_rx_ms))
+                "redis" -> send_hub(st.hub, Touch(st.conn_id, st.last_rx_ms))
                 _ -> Nil
               }
               let delay = heartbeat_interval_ms
@@ -606,8 +669,8 @@ pub fn handle_ws(
             False -> mist.stop()
             True -> {
               let now = now_ms()
-              handle_ws_text(st, raw, now, conn)
-              mist.continue(WsState(..st, last_rx_ms: now))
+              let updated = handle_ws_text(st, raw, now, conn)
+              mist.continue(WsState(..updated, last_rx_ms: now))
             }
           }
         mist.Binary(_) -> mist.continue(st)
@@ -622,11 +685,26 @@ fn handle_ws_text(
   raw: String,
   now: Int,
   conn: mist.WebsocketConnection,
-) -> Nil {
+) -> WsState {
   let frame_type =
     json.parse(raw, decode.at(["type"], decode.string)) |> result.unwrap("")
   case frame_type {
-    "heartbeat" -> process.send(st.hub.subject, Touch(st.conn_id, now))
+    "request" -> handle_station_request(st, raw, conn)
+    _ -> {
+      handle_station_event(st, frame_type, raw, now)
+      st
+    }
+  }
+}
+
+fn handle_station_event(
+  st: WsState,
+  frame_type: String,
+  raw: String,
+  now: Int,
+) -> Nil {
+  case frame_type {
+    "heartbeat" -> send_hub(st.hub, Touch(st.conn_id, now))
     "metadata" -> {
       let #(sf_ws_id, ws_name, sf_station_id, sf_origin) =
         parse_stillfail_workspace_meta(raw)
@@ -640,8 +718,8 @@ fn handle_ws_text(
       let hostname =
         json.parse(raw, decode.at(["system_info", "hostname"], decode.string))
         |> option.from_result
-      process.send(
-        st.hub.subject,
+      send_hub(
+        st.hub,
         UpdateMetadata(
           conn_id: st.conn_id,
           workspace: sf_ws_id,
@@ -672,8 +750,7 @@ fn handle_ws_text(
     }
     "response" ->
       case json.parse(raw, decode.at(["id"], decode.string)) {
-        Ok(rpc_id) ->
-          process.send(st.hub.subject, ResolveRpc(st.conn_id, rpc_id, Ok(raw)))
+        Ok(rpc_id) -> send_hub(st.hub, ResolveRpc(st.conn_id, rpc_id, Ok(raw)))
         Error(_) -> Nil
       }
     "error" ->
@@ -682,14 +759,10 @@ fn handle_ws_text(
           let err_msg =
             json.parse(raw, decode.at(["error"], decode.string))
             |> result.unwrap("Monoid station rejected request")
-          process.send(
-            st.hub.subject,
-            ResolveRpc(st.conn_id, rpc_id, Error(err_msg)),
-          )
+          send_hub(st.hub, ResolveRpc(st.conn_id, rpc_id, Error(err_msg)))
         }
         Error(_) -> Nil
       }
-    "request" -> handle_station_request(st, raw, conn)
     _ -> Nil
   }
 }
@@ -698,17 +771,18 @@ fn handle_station_request(
   st: WsState,
   raw: String,
   conn: mist.WebsocketConnection,
-) -> Nil {
+) -> WsState {
   let req_id =
     json.parse(raw, decode.at(["id"], decode.string)) |> result.unwrap("")
   let method =
     json.parse(raw, decode.at(["method"], decode.string)) |> result.unwrap("")
   case req_id, method {
-    "", _ -> Nil
+    "", _ -> st
     id, "task.hello" -> {
       let pairs = parse_hello_tasks(raw)
-      process.send(st.hub.subject, SyncTaskSeqs(st.conn_id, pairs))
+      send_hub(st.hub, SyncTaskSeqs(st.conn_id, pairs))
       send_rpc_response(conn, id, json.object([]))
+      st
     }
     id, "task.post" -> {
       let task_id =
@@ -720,42 +794,104 @@ fn handle_station_request(
         |> result.unwrap("")
         |> string.trim
       case string.starts_with(task_id, "open-loop-") {
-        False -> send_rpc_error(conn, id, "unknown Open Loop task id")
-        True ->
-          case record_post(st.hub, st.conn_id, task_id, post_key) {
-            Error(err) -> send_rpc_error(conn, id, err)
-            Ok(seq) -> {
-              let text =
-                json.parse(raw, decode.at(["params", "text"], decode.string))
-                |> result.unwrap("")
-              let dec = decode.at(["params", "declared"], decode.string)
-              let declared = json.parse(raw, dec) |> option.from_result
-              let loop_id = string.drop_start(task_id, 10)
-              events.publish(
-                st.events,
-                Event(
-                  kind: "monoid.post",
-                  workspace_id: st.workspace_id,
-                  loop_id:,
-                  payload: json.object([
-                    #("task", json.string(task_id)),
-                    #("seq", json.int(seq)),
-                    #("text", json.string(string.slice(text, 0, 4000))),
-                    #("declared", json.nullable(declared, json.string)),
-                  ]),
-                  at_ms: now_ms(),
-                ),
-              )
-              let resp_json = json.object([#("seq", json.int(seq))])
-              send_rpc_response(conn, id, resp_json)
-            }
+        False -> {
+          send_rpc_error(conn, id, "unknown Open Loop task id")
+          st
+        }
+        True -> {
+          let text =
+            json.parse(raw, decode.at(["params", "text"], decode.string))
+            |> result.unwrap("")
+            |> string.slice(0, 4000)
+          let declared =
+            json.parse(raw, decode.at(["params", "declared"], decode.string))
+            |> option.from_result
+          let WsState(self:, hub:, conn_id:, ..) = st
+          let post = reference.new()
+          let timer =
+            process.send_after(self, sequence_timeout_ms(), PostTimedOut(post))
+          let reply = fn(result) {
+            process.send(self, PostRecorded(post, result))
           }
+          safe_call(
+            fn() {
+              process.send(
+                hub.subject,
+                RecordPost(conn_id:, task_id:, post_key:, reply:),
+              )
+            },
+            fn(_) { reply(Error("connector hub unavailable")) },
+          )
+          let pending = PendingPost(id, task_id, text, declared, timer)
+          WsState(
+            ..st,
+            pending_posts: dict.insert(st.pending_posts, post, pending),
+          )
+        }
       }
     }
-    id, "stats.index" | id, "task.index" ->
+    id, "stats.index" | id, "task.index" -> {
       send_rpc_response(conn, id, json.object([]))
-    id, other ->
+      st
+    }
+    id, other -> {
       send_rpc_error(conn, id, other <> " is not handled by Open Loop")
+      st
+    }
+  }
+}
+
+fn send_hub(hub: ConnectorHub, message: Message) -> Nil {
+  safe_call(fn() { process.send(hub.subject, message) }, fn(_) { Nil })
+}
+
+// The socket owner decides which response wins. The hub can exit before or
+// after sending a completion without disabling the socket's timer.
+fn finish_ws_post(
+  st: WsState,
+  conn: mist.WebsocketConnection,
+  post: Reference,
+  outcome: Result(Int, String),
+) -> WsState {
+  case dict.get(st.pending_posts, post) {
+    Error(_) -> st
+    Ok(PendingPost(id, task, text, declared, timer)) -> {
+      let _ = process.cancel_timer(timer)
+      complete_post(st, conn, id, task, text, declared, outcome)
+      WsState(..st, pending_posts: dict.delete(st.pending_posts, post))
+    }
+  }
+}
+
+fn complete_post(
+  st: WsState,
+  conn: mist.WebsocketConnection,
+  id: String,
+  task: String,
+  text: String,
+  declared: Option(String),
+  outcome: Result(Int, String),
+) -> Nil {
+  case outcome {
+    Error(error) -> send_rpc_error(conn, id, error)
+    Ok(seq) -> {
+      events.publish(
+        st.events,
+        Event(
+          kind: "monoid.post",
+          workspace_id: st.workspace_id,
+          loop_id: string.drop_start(task, 10),
+          payload: json.object([
+            #("task", json.string(task)),
+            #("seq", json.int(seq)),
+            #("text", json.string(text)),
+            #("declared", json.nullable(declared, json.string)),
+          ]),
+          at_ms: now_ms(),
+        ),
+      )
+      send_rpc_response(conn, id, json.object([#("seq", json.int(seq))]))
+    }
   }
 }
 
@@ -1036,23 +1172,9 @@ fn parse_hello_tasks(raw: String) -> List(#(String, Int)) {
 fn next_task_seq(hub: ConnectorHub, task_id: String) -> Result(Int, String) {
   let reply = process.new_subject()
   process.send(hub.subject, NextTaskSeq(task_id, reply))
-  case process.receive(reply, port.operation_timeout_ms + 25_000) {
+  case process.receive(reply, sequence_timeout_ms()) {
     Ok(seq) -> seq
     Error(_) -> Error("connector hub timed out allocating task sequence")
-  }
-}
-
-fn record_post(
-  hub: ConnectorHub,
-  conn_id: String,
-  task_id: String,
-  post_key: String,
-) -> Result(Int, String) {
-  let reply = process.new_subject()
-  process.send(hub.subject, RecordPost(conn_id:, task_id:, post_key:, reply:))
-  case process.receive(reply, port.operation_timeout_ms + 25_000) {
-    Ok(res) -> res
-    Error(_) -> Error("connector hub timed out recording task post")
   }
 }
 
@@ -1456,14 +1578,24 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
         })
       actor.continue(next_state)
     }
-    Gone(process.ProcessDown(pid:, ..)) -> {
-      let matching =
-        dict.values(state.stations)
-        |> list.filter(fn(e) { e.pid == pid })
-        |> list.map(fn(e) { e.info.conn_id })
-      let next_state = list.fold(matching, state, remove_station)
-      actor.continue(next_state)
-    }
+    Gone(process.ProcessDown(pid:, ..)) ->
+      case state.seq_active {
+        Some(ActiveSeq(active, monitor, job)) if pid == active -> {
+          process.demonitor_process(monitor)
+          actor.continue(finish_sequence(
+            state,
+            job,
+            Error("connector sequence storage task exited"),
+          ))
+        }
+        _ -> {
+          let matching =
+            dict.values(state.stations)
+            |> list.filter(fn(e) { e.pid == pid })
+            |> list.map(fn(e) { e.info.conn_id })
+          actor.continue(list.fold(matching, state, remove_station))
+        }
+      }
     Gone(process.PortDown(..)) -> actor.continue(state)
     Touch(conn_id, at_ms) ->
       case dict.get(state.stations, conn_id) {
@@ -1544,12 +1676,6 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
                 Error(_) -> True
               }
             })
-          let next_seqs =
-            list.fold(filtered, state.task_seqs, fn(acc, pair) {
-              let #(task_id, seq) = pair
-              let cur = dict.get(acc, task_id) |> result.unwrap(0)
-              dict.insert(acc, task_id, int.max(cur, seq))
-            })
           let next_routes =
             list.fold(filtered, state.task_routes, fn(acc, pair) {
               dict.insert(acc, pair.0, conn_id)
@@ -1558,107 +1684,39 @@ fn handle_hub(state: State, msg: Message) -> actor.Next(State, Message) {
             list.fold(filtered, state.task_workspaces, fn(acc, pair) {
               dict.insert(acc, pair.0, ws_id)
             })
-          let next_seqs = case next_seqs == state.task_seqs {
-            True -> next_seqs
-            False ->
-              case
-                update_seqs(state.storage, next_seqs, fn(seqs) { #(seqs, Nil) })
-              {
-                Ok(#(persisted, _)) -> persisted
-                Error(_) -> {
-                  logging.log(
-                    logging.Warning,
-                    "could not persist connector sequence sync",
-                  )
-                  next_seqs
-                }
-              }
+          let updated =
+            State(..state, task_routes: next_routes, task_workspaces: next_ws)
+          case filtered {
+            [] -> actor.continue(updated)
+            _ ->
+              actor.continue(enqueue_sequence(
+                updated,
+                PersistObserved(filtered),
+              ))
           }
-          actor.continue(
-            State(
-              ..state,
-              task_seqs: next_seqs,
-              task_routes: next_routes,
-              task_workspaces: next_ws,
-            ),
-          )
         }
       }
-    NextTaskSeq(task_id, reply) -> {
-      case allocate_seq(state, task_id) {
-        Ok(#(seqs, next)) -> {
-          process.send(reply, Ok(next))
-          actor.continue(State(..state, task_seqs: seqs))
-        }
-        Error(error) -> {
-          process.send(reply, Error(error))
-          actor.continue(state)
-        }
-      }
-    }
+    NextTaskSeq(task_id, reply) ->
+      actor.continue(enqueue_sequence(state, Allocate(task_id, reply)))
     RecordPost(conn_id, task_id, post_key, reply) ->
-      case dict.get(state.stations, conn_id) {
-        Error(_) -> {
-          process.send(reply, Error("station is not registered"))
-          actor.continue(state)
+      actor.continue(enqueue_sequence(
+        state,
+        Post(conn_id, task_id, post_key, reply),
+      ))
+    SeqCompleted(pid, job, outcome) ->
+      case state.seq_active {
+        Some(ActiveSeq(active, monitor, _)) if pid == active -> {
+          process.demonitor_process(monitor)
+          actor.continue(finish_sequence(state, job, outcome))
         }
-        Ok(entry) -> {
-          let ws_id = entry.info.workspace_id
-          let ws_ok = case dict.get(state.task_workspaces, task_id) {
-            Ok(owner_ws) -> owner_ws == ws_id
-            Error(_) -> True
+        None ->
+          // Validation and deduplicated posts complete through the same
+          // message path without spawning a storage task.
+          case pid == process.self() {
+            True -> actor.continue(finish_sequence(state, job, outcome))
+            False -> actor.continue(state)
           }
-          let owner_ok = case dict.get(state.task_routes, task_id) {
-            Ok(owner_cid) ->
-              owner_cid == conn_id || !dict.has_key(state.stations, owner_cid)
-            Error(_) -> True
-          }
-          case ws_ok, owner_ok {
-            False, _ -> {
-              process.send(reply, Error("task belongs to another workspace"))
-              actor.continue(state)
-            }
-            True, False -> {
-              process.send(reply, Error("task is owned by another station"))
-              actor.continue(state)
-            }
-            True, True ->
-              case post_key != "", dict.get(state.post_keys, task_id) {
-                True, Ok(#(last_key, last_seq)) if last_key == post_key -> {
-                  process.send(reply, Ok(last_seq))
-                  actor.continue(state)
-                }
-                _, _ -> {
-                  case allocate_seq(state, task_id) {
-                    Error(error) -> {
-                      process.send(reply, Error(error))
-                      actor.continue(state)
-                    }
-                    Ok(#(next_seqs, next)) -> {
-                      let next_keys = case post_key {
-                        "" -> state.post_keys
-                        k -> dict.insert(state.post_keys, task_id, #(k, next))
-                      }
-                      let next_routes =
-                        dict.insert(state.task_routes, task_id, conn_id)
-                      let next_ws =
-                        dict.insert(state.task_workspaces, task_id, ws_id)
-                      process.send(reply, Ok(next))
-                      actor.continue(
-                        State(
-                          ..state,
-                          task_seqs: next_seqs,
-                          task_routes: next_routes,
-                          task_workspaces: next_ws,
-                          post_keys: next_keys,
-                        ),
-                      )
-                    }
-                  }
-                }
-              }
-          }
-        }
+        _ -> actor.continue(state)
       }
     ListStations(ws_filter, reply) -> {
       let items =
@@ -2043,7 +2101,8 @@ fn route_station(
     hub.subject,
     PickStation(workspace_id, preferred_station, exact_station, task_id, reply),
   )
-  let local = process.receive(reply, 3000) |> result.unwrap(None)
+  let local =
+    process.receive(reply, station_lookup_timeout_ms) |> result.unwrap(None)
   let local =
     option.map(local, fn(info) { RemoteStation(hub.broker.instance_id, info) })
   let local_matches = case local, preferred_station {
@@ -2288,15 +2347,169 @@ fn load_seqs(
   }
 }
 
-fn allocate_seq(
+fn finish_sequence(state: State, job: SeqJob, outcome: SeqOutcome) -> State {
+  let state = apply_sequence(state, job, outcome)
+  let #(queue, next) = serial_io.complete(state.seq_io)
+  launch_sequence(State(..state, seq_io: queue, seq_active: None), next)
+}
+
+fn enqueue_sequence(state: State, job: SeqJob) -> State {
+  let #(queue, next) = serial_io.enqueue(state.seq_io, job)
+  launch_sequence(State(..state, seq_io: queue), next)
+}
+
+fn launch_sequence(state: State, job: Option(SeqJob)) -> State {
+  let old_seqs = state.task_seqs
+  let state = case job {
+    Some(PersistObserved(floors)) -> {
+      let observed =
+        list.fold(floors, old_seqs, fn(seqs, pair) {
+          let #(task, floor) = pair
+          dict.insert(
+            seqs,
+            task,
+            int.max(floor, result.unwrap(dict.get(seqs, task), 0)),
+          )
+        })
+      State(..state, task_seqs: observed)
+    }
+    _ -> state
+  }
+  let seqs = state.task_seqs
+  case job {
+    None -> state
+    Some(job) -> {
+      let plan = case job {
+        PersistObserved(_) if seqs == old_seqs -> Error(Ok(#(old_seqs, 0)))
+        PersistObserved(_) -> Ok(None)
+        Allocate(task_id, _) -> Ok(Some(task_id))
+        Post(conn_id, task_id, post_key, _) ->
+          case
+            post_workspace(state, conn_id, task_id),
+            dict.get(state.post_keys, task_id)
+          {
+            Error(error), _ -> Error(Error(error))
+            Ok(_), Ok(#(last_key, seq))
+              if post_key != "" && post_key == last_key
+            -> Error(Ok(#(state.task_seqs, seq)))
+            Ok(_), _ -> Ok(Some(task_id))
+          }
+      }
+      case plan {
+        Error(outcome) -> {
+          process.send(state.self, SeqCompleted(process.self(), job, outcome))
+          state
+        }
+        Ok(task) -> {
+          let State(storage:, self:, task_seqs:, ..) = state
+          let #(pid, monitor) =
+            actor_call.spawn_monitored(fn() {
+              let outcome =
+                safe_call(
+                  fn() {
+                    update_seqs(storage, task_seqs, fn(seqs) {
+                      case task {
+                        None -> #(seqs, 0)
+                        Some(task_id) -> {
+                          let seq =
+                            result.unwrap(dict.get(seqs, task_id), 0) + 1
+                          #(dict.insert(seqs, task_id, seq), seq)
+                        }
+                      }
+                    })
+                  },
+                  fn(_) { Error("connector sequence storage unavailable") },
+                )
+              process.send(self, SeqCompleted(process.self(), job, outcome))
+            })
+          State(..state, seq_active: Some(ActiveSeq(pid, monitor, job)))
+        }
+      }
+    }
+  }
+}
+
+fn post_workspace(
   state: State,
+  conn_id: String,
   task_id: String,
-) -> Result(#(Dict(String, Int), Int), String) {
-  update_seqs(state.storage, state.task_seqs, fn(seqs) {
-    let next = result.unwrap(dict.get(seqs, task_id), 0) + 1
-    #(dict.insert(seqs, task_id, next), next)
+) -> Result(String, String) {
+  use entry <- result.try(
+    dict.get(state.stations, conn_id)
+    |> result.replace_error("station is not registered"),
+  )
+  let ws_id = entry.info.workspace_id
+  case
+    dict.get(state.task_workspaces, task_id),
+    dict.get(state.task_routes, task_id)
+  {
+    Ok(owner), _ if owner != ws_id -> Error("task belongs to another workspace")
+    _, Ok(owner) if owner != conn_id ->
+      case dict.has_key(state.stations, owner) {
+        True -> Error("task is owned by another station")
+        False -> Ok(ws_id)
+      }
+    _, _ -> Ok(ws_id)
+  }
+}
+
+fn apply_sequence(
+  state: State,
+  job: SeqJob,
+  outcome: Result(#(Dict(String, Int), Int), String),
+) -> State {
+  let state = case outcome {
+    Ok(#(persisted, _)) -> State(..state, task_seqs: persisted)
+    Error(_) -> state
+  }
+  case job, outcome {
+    PersistObserved(_), Ok(_) -> state
+    PersistObserved(_), Error(_) -> {
+      logging.log(logging.Warning, "could not persist connector sequence sync")
+      state
+    }
+    Allocate(_, reply), _ -> {
+      process.send(reply, result.map(outcome, fn(pair) { pair.1 }))
+      state
+    }
+    Post(_, _, _, reply), Error(error) -> {
+      reply(Error(error))
+      state
+    }
+    Post(conn_id, task_id, post_key, reply), Ok(#(_, seq)) ->
+      case post_workspace(state, conn_id, task_id) {
+        Error(error) -> {
+          reply(Error(error))
+          state
+        }
+        Ok(ws_id) -> {
+          reply(Ok(seq))
+          let keys = case post_key {
+            "" -> state.post_keys
+            key -> dict.insert(state.post_keys, task_id, #(key, seq))
+          }
+          State(
+            ..state,
+            post_keys: keys,
+            task_workspaces: dict.insert(state.task_workspaces, task_id, ws_id),
+            task_routes: dict.insert(state.task_routes, task_id, conn_id),
+          )
+        }
+      }
+  }
+}
+
+fn merge_seqs(
+  observed: Dict(String, Int),
+  stored: Dict(String, Int),
+) -> Dict(String, Int) {
+  dict.fold(observed, stored, fn(all, key, seq) {
+    dict.insert(all, key, int.max(seq, result.unwrap(dict.get(all, key), 0)))
   })
 }
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn safe_call(fun: fn() -> a, on_error: fn(String) -> a) -> a
 
 fn update_seqs(
   storage: Option(Storage),
@@ -2316,10 +2529,7 @@ fn persist_seqs(
   attempts: Int,
 ) -> Result(#(Dict(String, Int), a), String) {
   use #(stored, etag) <- result.try(load_seqs(storage))
-  let merged =
-    dict.fold(observed, stored, fn(all, key, seq) {
-      dict.insert(all, key, int.max(seq, result.unwrap(dict.get(all, key), 0)))
-    })
+  let merged = merge_seqs(observed, stored)
   let #(next, value) = update(merged)
   let write = case next == stored, etag {
     True, Some(etag) -> Ok(etag)

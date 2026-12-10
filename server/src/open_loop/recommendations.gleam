@@ -5,7 +5,7 @@
 import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
-import gleam/erlang/process.{type Subject}
+import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
@@ -15,7 +15,9 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import logging
+import open_loop/actor_call
 import open_loop/model
+import open_loop/serial_io
 import open_loop/storage/port.{type Storage, type StorageError}
 import open_loop/store
 
@@ -82,16 +84,32 @@ pub opaque type Message {
   ChatArchived(String)
   ArchiveJobCompleted(String)
   ArchiveDetachedChat(String)
+  IoCompleted(Pid, drafts: Dict(String, StoredDraft))
+  IoFailed(Pid)
+  IoDown(process.Down)
+  RetryReload
 }
 
 type StoredDraft {
   StoredDraft(rec: Recommendation, etag: String)
 }
 
+type DraftJob {
+  Work(Message)
+  ReloadDrafts
+}
+
+type ActiveJob {
+  ActiveJob(pid: Pid, monitor: process.Monitor, job: DraftJob)
+}
+
 type State {
   State(
     drafts: Dict(String, StoredDraft),
     storage: Storage,
+    io: serial_io.Queue(Message),
+    active: Option(ActiveJob),
+    recovering: Bool,
     self: Subject(Message),
     archive_chat: fn(String) -> Result(Nil, String),
   )
@@ -112,14 +130,23 @@ pub fn supervised(
       // registers the same name again.
       let self = process.new_subject()
       let selector =
-        process.new_selector() |> process.select(named) |> process.select(self)
+        process.new_selector()
+        |> process.select(named)
+        |> process.select(self)
+        |> process.select_monitors(IoDown)
       use drafts <- result.try(load_drafts(storage))
-      let state = State(drafts:, storage:, self:, archive_chat:)
-      retry_archive_jobs(state)
-      let state = expire(state)
-      // Resume cleanup if the previous process stopped after persisting Ready.
-      archive_ready_chats(state)
-      let _ = process.send_after(self, sweep_interval_ms, Sweep)
+      let state =
+        State(
+          drafts:,
+          storage:,
+          self:,
+          archive_chat:,
+          io: serial_io.new(),
+          active: None,
+          recovering: False,
+        )
+      // Resume cleanup after startup without blocking admission to the actor.
+      process.send(self, Sweep)
       Ok(
         actor.initialised(state)
         |> actor.selecting(selector)
@@ -176,23 +203,134 @@ pub fn archive_detached_chat(store: RecommendationsStore, chat: String) -> Nil {
 }
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
+  let recovering = state.recovering
+  let next = case message {
+    IoCompleted(pid, drafts) ->
+      case state.active {
+        Some(ActiveJob(active, monitor, job)) if pid == active -> {
+          process.demonitor_process(monitor)
+          schedule_sweep(state.self, job)
+          let #(io, next) = serial_io.complete(state.io)
+          launch(
+            State(..state, drafts:, io:, active: None, recovering: False),
+            option.map(next, Work),
+          )
+        }
+        _ -> state
+      }
+    IoFailed(pid) | IoDown(process.ProcessDown(pid:, ..)) ->
+      case state.active {
+        Some(ActiveJob(active, monitor, job)) if pid == active -> {
+          process.demonitor_process(monitor)
+          recover(State(..state, active: None, recovering: True), job)
+        }
+        _ -> state
+      }
+    IoDown(process.PortDown(..)) -> state
+    RetryReload ->
+      case state.active, state.recovering {
+        None, True -> launch(state, Some(ReloadDrafts))
+        _, _ -> state
+      }
+    Insert(..) | Edit(..) if recovering -> {
+      fail_job(message)
+      state
+    }
+    _ -> {
+      let #(io, next) = serial_io.enqueue(state.io, message)
+      launch(State(..state, io:), option.map(next, Work))
+    }
+  }
+  actor.continue(next)
+}
+
+fn recover(state: State, job: DraftJob) -> State {
+  case job {
+    Work(message) -> {
+      fail_job(message)
+      schedule_sweep(state.self, job)
+      launch(state, Some(ReloadDrafts))
+    }
+    ReloadDrafts -> {
+      let _ = process.send_after(state.self, 1000, RetryReload)
+      state
+    }
+  }
+}
+
+fn fail_job(message: Message) -> Nil {
+  case message {
+    Insert(_, reply) -> process.send(reply, Error(StorageUnavailable))
+    Edit(_, _, reply) -> process.send(reply, Error(StorageUnavailable))
+    _ -> Nil
+  }
+}
+
+fn schedule_sweep(self: Subject(Message), job: DraftJob) -> Nil {
+  case job {
+    Work(Sweep) -> {
+      let _ = process.send_after(self, sweep_interval_ms, Sweep)
+      Nil
+    }
+    _ -> Nil
+  }
+}
+
+fn launch(state: State, next: Option(DraftJob)) -> State {
+  case next {
+    None -> state
+    Some(job) -> {
+      let self = state.self
+      let snapshot = State(..state, io: serial_io.new(), active: None)
+      let #(pid, monitor) =
+        actor_call.spawn_monitored(fn() {
+          let outcome =
+            safe_call(
+              fn() {
+                case job {
+                  Work(message) -> Ok(perform(snapshot, message).drafts)
+                  ReloadDrafts -> load_drafts(snapshot.storage)
+                }
+              },
+              Error,
+            )
+          let message = case outcome {
+            Ok(drafts) -> IoCompleted(process.self(), drafts)
+            Error(error) -> {
+              logging.log(
+                logging.Warning,
+                "recommendation storage task failed: " <> error,
+              )
+              IoFailed(process.self())
+            }
+          }
+          process.send(self, message)
+        })
+      State(..state, active: Some(ActiveJob(pid, monitor, job)))
+    }
+  }
+}
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn safe_call(fun: fn() -> a, on_error: fn(String) -> a) -> a
+
+fn perform(state: State, message: Message) -> State {
   case message {
     Insert(draft, reply) -> {
       let #(state, outcome) = admit(expire(state), draft)
       process.send(reply, outcome)
-      actor.continue(state)
+      state
     }
     Edit(id, update, reply) -> {
       let #(state, outcome) = edit_draft(state, id, update, 3)
       process.send(reply, outcome)
-      actor.continue(state)
+      state
     }
     Sweep -> {
-      let _ = process.send_after(state.self, sweep_interval_ms, Sweep)
       retry_archive_jobs(state)
       let state = expire(state)
       archive_ready_chats(state)
-      actor.continue(state)
+      state
     }
     ChatArchived(id) -> {
       let #(state, _) =
@@ -202,15 +340,16 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
           fn(rec) { Some(Recommendation(..rec, chat_archived: True)) },
           3,
         )
-      actor.continue(state)
+      state
     }
     ArchiveJobCompleted(path) -> {
       let _ = delete_object(state.storage, path)
-      actor.continue(state)
+      state
     }
+    IoCompleted(..) | IoFailed(_) | IoDown(_) | RetryReload -> state
     ArchiveDetachedChat(chat) -> {
       archive_chat_async(state, None, chat)
-      actor.continue(state)
+      state
     }
   }
 }

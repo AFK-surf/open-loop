@@ -12,6 +12,10 @@ pub type CallError {
   TimedOut
 }
 
+/// Install the monitor before the child can run and send its reply.
+@external(erlang, "erlang", "spawn_monitor")
+pub fn spawn_monitored(run: fn() -> a) -> #(process.Pid, process.Monitor)
+
 pub fn call(
   target: Subject(message),
   timeout: Int,
