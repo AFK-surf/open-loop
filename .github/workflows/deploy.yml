@@ -127,7 +127,6 @@ jobs:
 
       - name: Build single-file open-loop
         run: |
-          export PION_CACHE_DIR="$HOME/.cache/open-loop/cas"
           export OPEN_LOOP_VERSION="v$(sed -n 's/^version = "\(.*\)"$/\1/p' server/gleam.toml)"
           export OPEN_LOOP_OUT="$RUNNER_TEMP/open-loop"
           # Leave OPEN_LOOP_WEB_DIR unset so build-server-beamc.sh runs fetch-pion + build-web

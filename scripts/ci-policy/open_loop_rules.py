@@ -91,6 +91,20 @@ def check(files: dict[str, str]) -> list[str]:
     need("continue-on-error" not in ci, "ci.yml must not use continue-on-error")
     need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run bash scripts/ci-lanes.sh")
 
+    # Source-keyed caches are written from main only: setup-pion saves the Pion CAS on the default
+    # branch unless `save-on-pr` overrides it, and the server build cache needs an explicit ref guard.
+    need(
+        not re.search(r"^\s*save-on-pr:\s*['\"]?true", ci, re.M | re.I),
+        "ci.yml setup-pion must not set `save-on-pr: true` (the Pion CAS is saved on main only)",
+    )
+    server_save = re.search(r"^      - name: Save Gleam packages, build and beamc objects\n(.*?)(?=^      - |\Z)", ci, re.M | re.S)
+    need(
+        server_save is not None
+        and "server/build/beamc-cache" in server_save.group(1)
+        and re.search(r"^        if: github\.ref == 'refs/heads/main' &&", server_save.group(1), re.M) is not None,
+        "ci.yml `Save Gleam packages, build and beamc objects` must save server/build/beamc-cache under `if: github.ref == 'refs/heads/main' && ...`",
+    )
+
     # deploy.yml is a deployment workflow (not PR CI): main + workflow_dispatch only,
     # fork-guarded, single job, non-cancelling concurrency, 10m timeout, never builds beamc.
     deploy_on = deploy.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
@@ -189,6 +203,10 @@ def self_test(root: pathlib.Path) -> int:
         ("ci-policy unpinned rejected", CI, lambda s: re.sub(r"reusable-ci-policy\.yml@\w+", "reusable-ci-policy.yml@main", s)),
         ("ci-policy ref drift rejected", CI, lambda s: re.sub(r"policy-ref: \w+", "policy-ref: " + "0" * 40, s)),
         ("ci-policy PR saves allowed rejected", CI, lambda s: s.replace("forbid-pr-cache-save: true", "forbid-pr-cache-save: false")),
+        ("setup-pion PR CAS save rejected", CI, lambda s: s.replace("          mode: save\n", "          mode: save\n          save-on-pr: true\n", 1)),
+        ("server cache save on PR rejected", CI, lambda s: s.replace("if: github.ref == 'refs/heads/main' && steps.server-build", "if: steps.server-build", 1)),
+        ("server cache save guard removed rejected", CI, lambda s: re.sub(r"(Save Gleam packages, build and beamc objects\n)        if: [^\n]*\n", r"\1", s, count=1)),
+        ("server cache save step renamed rejected", CI, lambda s: s.replace("Save Gleam packages, build and beamc objects", "Save server cache", 1)),
         ("setup-pion drift rejected", DEPLOY, lambda s: re.sub(r"setup-pion@\w+", "setup-pion@main", s)),
         ("vendored linter drift rejected", LINTER, lambda s: s.replace(" @ ", " @ x", 1)),
         ("main cancellation rejected", CI, lambda s: s.replace("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", "cancel-in-progress: true")),
