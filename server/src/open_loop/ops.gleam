@@ -325,7 +325,7 @@ pub fn all() -> List(Op) {
       path: "/api/v1/workspaces",
       success_status: 200,
       timeout_ms: request_timeout_ms,
-      execution: ReadOnly,
+      execution: DirectWrite,
       summary: "List workspaces visible to the authenticated principal",
       params: [],
       run: run_workspace_list,

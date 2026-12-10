@@ -7624,10 +7624,9 @@ fn partial_post(port: Int, path: String, body: String, complete: Bool) -> String
 
 pub fn operation_contracts_match_rest_and_openapi_and_cover_dependencies_test() {
   let read_only = [
-    "health.get", "monoid.status", "workspace.list", "workspace.get",
-    "workspace.github_repos", "template.list", "loop.list", "loop.get",
-    "signal.list", "suggestion.list", "solution.list", "run.list",
-    "reflection.list",
+    "health.get", "monoid.status", "workspace.get", "workspace.github_repos",
+    "template.list", "loop.list", "loop.get", "signal.list", "suggestion.list",
+    "solution.list", "run.list", "reflection.list",
   ]
   let loop_writes = [
     "loop.update", "loop.pause", "loop.resume", "loop.advance",
