@@ -35,7 +35,8 @@ Monoid Agent Chat (1 Loop = 1 Persistent Chat — holds workspace, tools, and AL
      - Real GitHub REST API v3 provider (`PUT /repos/{owner}/{repo}/pulls/{n}/merge` squash merge, returning `MergePending` on HTTP 405/409 so autonomous ticks retry cleanly once CI checks pass) + deterministic `dry_run_vcs_provider`.
 
 3. **Single-Root OTP `RestForOne` Supervision Tree (`server/src/open_loop.gleam`)**
-   - `store` (serialized atomic fsync JSON store) → `events` (monitored SSE pub/sub hub) → `registry` (auto-boots autonomous loops on startup and crash-respawns workers) → `factory_supervisor` (`Temporary` per-loop `worker` actors) → `mist` (HTTP/SSE server).
+   - Store startup prepares and migrates durable records before serving. Callers perform storage I/O directly, with per-object compare-and-swap and a replica-local ETag cache.
+   - `events` (monitored SSE pub/sub hub) → `registry` (auto-boots autonomous loops on startup and crash-respawns workers) → `factory_supervisor` (`Temporary` per-loop `worker` actors) → `mist` (HTTP/SSE server).
    - Persistent Monoid Chats outlive Open Loop restarts, so `Building` loops seamlessly accept `run_report_pr` after a restart.
 
 4. **Deterministic Per-Loop OTP Worker (`server/src/open_loop/worker.gleam`)**

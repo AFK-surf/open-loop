@@ -7,7 +7,7 @@ import gleam/result
 import gleam/string
 
 pub type Object {
-  Object(key: String, size: Int, mtime_ms: Int)
+  Object(key: String, size: Int, mtime_ms: Int, etag: Option(String))
 }
 
 pub type Page {
@@ -45,7 +45,11 @@ pub fn parse_list(xml: String) -> Result(Page, String) {
           parse_date(raw) |> result.replace_error("invalid S3 timestamp")
         })
         |> result.unwrap(0)
-      Ok(Object(key:, size:, mtime_ms:))
+      let etag = case field(block, "ETag") {
+        Ok(tag) if tag != "" -> Some(tag)
+        _ -> None
+      }
+      Ok(Object(key:, size:, mtime_ms:, etag:))
     }),
   )
   use prefixes <- result.try(

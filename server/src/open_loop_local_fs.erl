@@ -1,6 +1,6 @@
 -module(open_loop_local_fs).
 -include_lib("kernel/include/file.hrl").
--export([list/2, read/2, write/5, delete/2, mkdir/2, probe/1, ephemeral_root/0]).
+-export([list/2, read/3, write/5, delete/2, mkdir/2, probe/1, ephemeral_root/0]).
 
 list(Root, Relative) ->
     Dir = path(Root, Relative),
@@ -40,13 +40,20 @@ entry(Dir, Relative, Name) ->
     case file:read_link_info(filename:join(Dir, Name), [{time, posix}]) of
         {ok, #file_info{type = Type, size = Size, mtime = Modified}}
           when Type =:= regular; Type =:= directory ->
-            {true, {entry, Key, Type =:= directory, Size, Modified * 1000}};
+            %% OTP stat has second-resolution timestamps. Same-size writes
+            %% (including edits by other processes) must be validated by hash.
+            {true, {entry, Key, Type =:= directory, Size, Modified * 1000, none}};
         _ -> false
     end.
 
-read(Root, Relative) ->
+read(Root, Relative, Previous) ->
     case file:read_file(path(Root, Relative)) of
-        {ok, Bytes} -> {ok, {stored_object, Bytes, etag(Bytes)}};
+        {ok, Bytes} ->
+            Etag = etag(Bytes),
+            case Previous of
+                {some, Etag} -> {ok, none};
+                _ -> {ok, {some, {stored_object, Bytes, Etag}}}
+            end;
         {error, Reason} -> failure(Reason)
     end.
 

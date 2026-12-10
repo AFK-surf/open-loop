@@ -130,14 +130,13 @@ fn start_test_replica(
   monoid_client: monoid.MonoidClient,
   vcs_provider: vcs.VcsProvider,
 ) -> #(ops.Context, process.Pid) {
-  let store_name = process.new_name("ol_test_store_" <> random_hex(4))
   let ws_name = process.new_name("ol_test_ws_" <> random_hex(4))
   let hub_name = process.new_name("ol_test_hub_" <> random_hex(4))
   let conn_name = process.new_name("ol_test_conn_" <> random_hex(4))
   let sup_name = process.new_name("ol_test_sup_" <> random_hex(4))
   let reg_name = process.new_name("ol_test_reg_" <> random_hex(4))
   let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
-  let st = store.from_name_with_mode(store_name, storage.mode)
+  let assert Ok(st) = store.start_with_storage(storage, None)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name_with_broker(conn_name, broker)
@@ -151,7 +150,6 @@ fn start_test_replica(
     )
   let assert Ok(root) =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised_with_storage(storage, None, store_name))
     |> supervisor.add(workspace.supervised_with_storage(storage, ws_name))
     |> supervisor.add(events.supervised_with_broker(hub_name, broker))
     |> supervisor.add(connector.supervised_with_broker(
@@ -785,15 +783,18 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   assert json.parse(pr_body, decode.at(["run", "log_excerpt"], decode.string))
     == Ok(string.repeat("x", 16_384))
 
-  // 8. Fully autonomous AUTO-MERGE: next advance squash-merges PR and enters Reflecting (0 manual merge!)
+  // 8. A scheduled tick or advance auto-merges the PR and enters Reflecting.
   let adv_merge =
     http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
   assert adv_merge.status == 200
   let merge_body = simulate.read_body(adv_merge)
-  assert string.contains(merge_body, "pr_auto_merged")
   let assert Ok(ref_stage) =
     json.parse(merge_body, decode.at(["loop", "stage"], decode.string))
   assert ref_stage == "reflecting"
+  let assert Ok([merged]) = store.list_runs(ctx.store, loop_id)
+  assert merged.id == run_id
+  assert merged.status == "merged"
+  let assert Some(_) = merged.merge_commit_sha
 
   // 9. Monoid Agent measures post-merge metric & submits Reflection -> Converged + chat_archive!
   let sig2 =
@@ -4574,14 +4575,13 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
 
   // Boot test context using workspace-scoped GitHub App VCS provider
   let tmp_dir = "/tmp/open_loop_gh_app_test_" <> int.to_string(auth.now_ms())
-  let store_name = process.new_name("test_gh_store")
   let ws_name = process.new_name("test_gh_ws")
   let hub_name = process.new_name("test_gh_hub")
   let conn_name = process.new_name("test_gh_conn")
   let sup_name = process.new_name("test_gh_sup")
   let reg_name = process.new_name("test_gh_reg")
   let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
-  let st = store.from_name(store_name)
+  let assert Ok(st) = store.start(tmp_dir)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name(conn_name)
@@ -4596,7 +4596,6 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
     )
   let assert Ok(_) =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
@@ -5604,14 +5603,13 @@ pub fn github_app_install_without_code_chains_oauth_test() {
 
   let tmp_dir =
     "/tmp/open_loop_gh_oauth_chain_test_" <> int.to_string(auth.now_ms())
-  let store_name = process.new_name("test_gh_chain_store")
   let ws_name = process.new_name("test_gh_chain_ws")
   let hub_name = process.new_name("test_gh_chain_hub")
   let conn_name = process.new_name("test_gh_chain_conn")
   let sup_name = process.new_name("test_gh_chain_sup")
   let reg_name = process.new_name("test_gh_chain_reg")
   let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
-  let st = store.from_name(store_name)
+  let assert Ok(st) = store.start(tmp_dir)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name(conn_name)
@@ -5626,7 +5624,6 @@ pub fn github_app_install_without_code_chains_oauth_test() {
     )
   let assert Ok(_) =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))

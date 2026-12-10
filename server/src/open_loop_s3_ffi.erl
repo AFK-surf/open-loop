@@ -1,14 +1,14 @@
 -module(open_loop_s3_ffi).
--export([amz_date/0, request/6]).
+-export([amz_date/0, request/7]).
 
 amz_date() ->
     {{Y, M, D}, {H, Min, S}} = calendar:universal_time(),
     iolist_to_binary(io_lib:format("~4..0B~2..0B~2..0BT~2..0B~2..0B~2..0BZ",
                                   [Y, M, D, H, Min, S])).
 
-request(Method, Url, SignedHeaders, Body, ConnectMs, RequestMs) ->
+request(Method, Url, SignedHeaders, Body, ConnectMs, RequestMs, MaxSessions) ->
     try
-        ok = ensure_profile(),
+        ok = ensure_profile(MaxSessions),
         Address = binary_to_list(Url),
         Headers = [{binary_to_list(K), binary_to_list(V)} || {K, V} <- SignedHeaders],
         Request = case Method of
@@ -28,7 +28,7 @@ request(Method, Url, SignedHeaders, Body, ConnectMs, RequestMs) ->
         _:_ -> {error, nil}
     end.
 
-ensure_profile() ->
+ensure_profile(MaxSessions) ->
     case whereis(httpc_open_loop_s3) of
         undefined ->
             {ok, _} = application:ensure_all_started(inets),
@@ -36,7 +36,7 @@ ensure_profile() ->
                 {ok, _} -> ok;
                 {error, {already_started, _}} -> ok
             end,
-            httpc:set_options([{max_sessions, 16}, {max_keep_alive_length, 16},
+            httpc:set_options([{max_sessions, MaxSessions}, {max_keep_alive_length, 16},
                                {keep_alive_timeout, 30000}], open_loop_s3);
         _ -> ok
     end.

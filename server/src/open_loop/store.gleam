@@ -1,17 +1,11 @@
-//// Serialized OTP actor for durable JSON entities.
-//// Includes startup schema migration (v1 -> v2), quarantine of unrecoverable records,
-//// single-file IO fault isolation, non-crashing timeouts, and TTL-cached readiness probing.
+//// Durable JSON records, with I/O performed by each caller.
 
 import gleam/bit_array
-import gleam/dict
+import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
-import gleam/erlang/process.{type Subject}
-import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import gleam/otp/actor
-import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import logging
@@ -21,13 +15,19 @@ import open_loop/model.{
 }
 import open_loop/storage/local_fs
 import open_loop/storage/loop_fence
-import open_loop/storage/port.{type Storage, type StorageError}
+import open_loop/storage/port.{type Entry, type Storage, type StorageError}
 
-/// Minimum interval between disk-write readiness probes inside the serialized store actor.
+/// Minimum interval between readiness probes.
 const health_probe_ttl_ms = 5000
 
 pub opaque type Store {
-  Store(subject: Subject(Message), storage_mode: String, owner: Option(String))
+  Store(
+    storage: Storage,
+    state: SharedState,
+    migrated_records: Int,
+    quarantined_records: Int,
+    owner: Option(String),
+  )
 }
 
 pub opaque type ChildWrite {
@@ -69,88 +69,25 @@ pub type StoreError {
   DecodeError(String)
 }
 
-type StoreState {
-  StoreState(
-    storage: Storage,
-    active_skipped_records: Int,
-    quarantined_records: Int,
-    migrated_records: Int,
-    last_probe_ms: Int,
-    last_writable: Bool,
+type SharedState
+
+pub opaque type LoopSnapshot {
+  LoopSnapshot(id: String, root: loop_fence.Root)
+}
+
+pub type LoopChildren {
+  LoopChildren(
+    signals: List(Signal),
+    suggestions: List(Suggestion),
+    solutions: List(Solution),
+    runs: List(BuildRun),
+    reflections: List(Reflection),
   )
 }
 
-pub opaque type Message {
-  PutLoop(loop: Loop, reply: Subject(Result(Loop, StoreError)))
-  PutLoopIfMatch(
-    loop: Loop,
-    etag: String,
-    reply: Subject(Result(Loop, StoreError)),
-  )
-  ClaimLoop(
-    id: String,
-    owner: String,
-    current: fn() -> Bool,
-    reply: Subject(Result(Nil, StoreError)),
-  )
-  ReplaceOwned(
-    previous: Loop,
-    next: Loop,
-    owner: String,
-    children: List(ChildWrite),
-    reply: Subject(Result(Loop, StoreError)),
-  )
-  WriteUnownedChildren(List(ChildWrite), Subject(Result(Nil, StoreError)))
-  ReserveEffect(
-    loop: Loop,
-    owner: String,
-    key: String,
-    now: Int,
-    duration_ms: Int,
-    reply: Subject(Result(Bool, StoreError)),
-  )
-  GetLoop(id: String, reply: Subject(Result(#(Loop, String), StoreError)))
-  ListLoops(reply: Subject(Result(List(Loop), StoreError)))
-  PutSignal(
-    signal: Signal,
-    owner: Option(String),
-    reply: Subject(Result(Signal, StoreError)),
-  )
-  ListSignals(loop_id: String, reply: Subject(Result(List(Signal), StoreError)))
-  PutSuggestion(
-    suggestion: Suggestion,
-    owner: Option(String),
-    reply: Subject(Result(Suggestion, StoreError)),
-  )
-  ListSuggestions(
-    loop_id: String,
-    reply: Subject(Result(List(Suggestion), StoreError)),
-  )
-  PutSolution(
-    solution: Solution,
-    owner: Option(String),
-    reply: Subject(Result(Solution, StoreError)),
-  )
-  ListSolutions(
-    loop_id: String,
-    reply: Subject(Result(List(Solution), StoreError)),
-  )
-  PutRun(
-    run: BuildRun,
-    owner: Option(String),
-    reply: Subject(Result(BuildRun, StoreError)),
-  )
-  ListRuns(loop_id: String, reply: Subject(Result(List(BuildRun), StoreError)))
-  PutReflection(
-    reflection: Reflection,
-    owner: Option(String),
-    reply: Subject(Result(Reflection, StoreError)),
-  )
-  ListReflections(
-    loop_id: String,
-    reply: Subject(Result(List(Reflection), StoreError)),
-  )
-  CheckHealth(reply: Subject(StoreHealth))
+type ReadTarget {
+  Listed(Entry)
+  Version(String)
 }
 
 pub fn prepare_dirs(data_dir: String) -> Result(Nil, StoreError) {
@@ -175,8 +112,8 @@ fn prepare_storage(storage: Storage) -> Result(Nil, StoreError) {
 fn migrate_loops_on_boot(
   storage: Storage,
   legacy_workspace: Option(String),
-) -> StoreState {
-  let #(migrated, skipped) = case json_keys(storage, "loops") {
+) -> #(Int, Int, Int) {
+  let #(migrated, skipped) = case json_entries(storage, "loops") {
     Error(error) -> {
       logging.log(
         logging.Warning,
@@ -184,9 +121,14 @@ fn migrate_loops_on_boot(
       )
       #(0, 1)
     }
-    Ok(paths) ->
-      list.fold(paths, #(0, 0), fn(counts, path) {
-        case migrate_loop(storage, path, legacy_workspace) {
+    Ok(entries) ->
+      entries
+      |> port.map_reads(fn(entry) {
+        #(entry.path, migrate_loop(storage, entry, legacy_workspace))
+      })
+      |> list.fold(#(0, 0), fn(counts, item) {
+        let #(path, migrated) = item
+        case migrated {
           Ok(True) -> #(counts.0 + 1, counts.1)
           Ok(False) | Error(NotFound) | Error(Conflict(_)) -> counts
           Error(error) -> {
@@ -203,26 +145,20 @@ fn migrate_loops_on_boot(
       })
   }
   let quarantined =
-    json_keys(storage, "quarantine/loops")
+    json_entries(storage, "quarantine/loops")
     |> result.map(list.length)
     |> result.unwrap(0)
-  StoreState(
-    storage:,
-    active_skipped_records: skipped,
-    quarantined_records: quarantined,
-    migrated_records: migrated,
-    last_probe_ms: 0,
-    last_writable: False,
-  )
+  #(migrated, skipped, quarantined)
 }
 
 fn migrate_loop(
   storage: Storage,
-  path: String,
+  entry: Entry,
   legacy_workspace: Option(String),
 ) -> Result(Bool, StoreError) {
+  let path = entry.path
   use object <- result.try(
-    storage.read_object(path) |> result.map_error(storage_error),
+    storage.read_listed(entry) |> result.map_error(storage_error),
   )
   case decode_object(object.bytes, model.loop_decoder()) {
     Ok(loop) if loop.schema_version >= model.current_schema_version -> Ok(False)
@@ -285,76 +221,20 @@ fn upgrade_loop(
   True
 }
 
-pub fn from_name(name: process.Name(Message)) -> Store {
-  from_name_with_mode(name, "local")
-}
-
-pub fn from_name_with_mode(
-  name: process.Name(Message),
-  storage_mode: String,
-) -> Store {
-  Store(subject: process.named_subject(name), storage_mode:, owner: None)
-}
-
-fn start_with_name(
-  storage: Storage,
-  legacy_workspace: Option(String),
-  name: Option(process.Name(Message)),
-) -> Result(actor.Started(Store), actor.StartError) {
-  use _ <- result.try(
-    prepare_storage(storage)
-    |> result.map_error(fn(e) { actor.InitFailed(string.inspect(e)) }),
-  )
-  let builder =
-    actor.new_with_initialiser(port.operation_timeout_ms + 15_000, fn(self) {
-      let store = Store(subject: self, storage_mode: storage.mode, owner: None)
-      actor.initialised(migrate_loops_on_boot(storage, legacy_workspace))
-      |> actor.returning(store)
-      |> Ok
-    })
-    |> actor.on_message(handle)
-  case name {
-    Some(n) -> builder |> actor.named(n) |> actor.start
-    None -> builder |> actor.start
-  }
-}
-
-pub fn start_actor(
-  data_dir: String,
-) -> Result(actor.Started(Store), actor.StartError) {
-  start_with_storage(local_fs.new(data_dir), None)
-}
-
 pub fn start_with_storage(
   storage: Storage,
   legacy_workspace: Option(String),
-) -> Result(actor.Started(Store), actor.StartError) {
-  start_with_name(storage, legacy_workspace, None)
-}
-
-pub fn supervised(
-  data_dir: String,
-  name: process.Name(Message),
-) -> supervision.ChildSpecification(Store) {
-  supervised_with_legacy_workspace(data_dir, name, None)
-}
-
-pub fn supervised_with_legacy_workspace(
-  data_dir: String,
-  name: process.Name(Message),
-  legacy_workspace: Option(String),
-) -> supervision.ChildSpecification(Store) {
-  supervised_with_storage(local_fs.new(data_dir), legacy_workspace, name)
-}
-
-pub fn supervised_with_storage(
-  storage: Storage,
-  legacy_workspace: Option(String),
-  name: process.Name(Message),
-) -> supervision.ChildSpecification(Store) {
-  supervision.worker(fn() {
-    start_with_name(storage, legacy_workspace, Some(name))
-  })
+) -> Result(Store, StoreError) {
+  use _ <- result.try(prepare_storage(storage))
+  let #(migrated, skipped, quarantined) =
+    migrate_loops_on_boot(storage, legacy_workspace)
+  Ok(Store(
+    storage:,
+    state: new_shared_state(skipped),
+    migrated_records: migrated,
+    quarantined_records: quarantined,
+    owner: None,
+  ))
 }
 
 pub fn open(data_dir: String) -> Result(Store, StoreError) {
@@ -362,11 +242,7 @@ pub fn open(data_dir: String) -> Result(Store, StoreError) {
 }
 
 pub fn start(data_dir: String) -> Result(Store, StoreError) {
-  start_actor(data_dir)
-  |> result.map(fn(started) { started.data })
-  |> result.map_error(fn(err) {
-    IoError("store actor start failed: " <> string.inspect(err))
-  })
+  start_with_storage(local_fs.new(data_dir), None)
 }
 
 pub fn valid_id(id: String) -> Bool {
@@ -385,32 +261,16 @@ fn check_id(id: String) -> Result(String, StoreError) {
   }
 }
 
-fn store_call(
-  store: Store,
-  build: fn(Subject(Result(a, StoreError))) -> Message,
-) -> Result(a, StoreError) {
-  let reply = process.new_subject()
-  process.send(store.subject, build(reply))
-  case process.receive(reply, port.operation_timeout_ms) {
-    Ok(res) -> res
-    Error(_) -> Error(IoError("storage request timed out"))
-  }
-}
-
 pub fn health(store: Store) -> StoreHealth {
-  let reply = process.new_subject()
-  process.send(store.subject, CheckHealth(reply:))
-  case process.receive(reply, port.operation_timeout_ms) {
-    Ok(h) -> h
-    Error(_) ->
-      StoreHealth(
-        writable: False,
-        storage_mode: store.storage_mode,
-        active_skipped_records: 0,
-        quarantined_records: 0,
-        migrated_records: 0,
-      )
-  }
+  StoreHealth(
+    writable: probe(store.state, health_probe_ttl_ms, fn() {
+      result.is_ok(store.storage.test_connection())
+    }),
+    storage_mode: store.storage.mode,
+    active_skipped_records: skipped_records(store.state),
+    quarantined_records: store.quarantined_records,
+    migrated_records: store.migrated_records,
+  )
 }
 
 /// Associate subsequent worker writes with a CAS-persisted lease generation.
@@ -420,13 +280,23 @@ pub fn claim_loop(
   owner: String,
   current: fn() -> Bool,
 ) -> Result(Store, StoreError) {
-  case store.storage_mode {
+  case store.storage.mode {
     "local" -> Ok(store)
     _ -> {
-      use _ <- result.map(
-        store_call(store, ClaimLoop(id:, owner:, current:, reply: _)),
-      )
-      Store(..store, owner: Some(owner))
+      use path <- result.try(loop_path(id))
+      use #(root, etag) <- result.try(read_root(store.storage, path))
+      case current() {
+        True ->
+          loop_fence.write(
+            store.storage,
+            path,
+            etag,
+            loop_fence.Root(..root, owner: Some(owner)),
+          )
+          |> result.map_error(storage_error)
+          |> result.replace(Store(..store, owner: Some(owner)))
+        False -> Error(Conflict("loop ownership changed"))
+      }
     }
   }
 }
@@ -440,20 +310,24 @@ pub fn reserve_effect(
 ) -> Result(Bool, StoreError) {
   case store.owner {
     None -> Ok(True)
-    Some(owner) ->
-      store_call(store, ReserveEffect(
-        loop:,
-        owner:,
-        key:,
-        now:,
-        duration_ms:,
-        reply: _,
-      ))
+    Some(owner) -> {
+      use path <- result.try(loop_path(loop.id))
+      loop_fence.reserve_effect(
+        store.storage,
+        path,
+        owner,
+        loop,
+        key,
+        now,
+        duration_ms,
+      )
+      |> result.map_error(storage_error)
+    }
   }
 }
 
 pub fn put_loop(store: Store, loop: Loop) -> Result(Loop, StoreError) {
-  store_call(store, PutLoop(loop:, reply: _))
+  create_loop(store.storage, loop)
 }
 
 pub fn get_loop(store: Store, id: String) -> Result(Loop, StoreError) {
@@ -464,7 +338,12 @@ pub fn get_loop_with_etag(
   store: Store,
   id: String,
 ) -> Result(#(Loop, String), StoreError) {
-  store_call(store, GetLoop(id:, reply: _))
+  use path <- result.try(loop_path(id))
+  use object <- result.try(
+    store.storage.read_object(path) |> result.map_error(storage_error),
+  )
+  use loop <- result.map(decode_object(object.bytes, model.loop_decoder()))
+  #(loop, object.etag)
 }
 
 pub fn put_loop_if_match(
@@ -472,41 +351,65 @@ pub fn put_loop_if_match(
   loop: Loop,
   etag: String,
 ) -> Result(Loop, StoreError) {
-  store_call(store, PutLoopIfMatch(loop:, etag:, reply: _))
+  use path <- result.try(loop_path(loop.id))
+  use #(root, current_etag) <- result.try(read_root(store.storage, path))
+  case etag == current_etag {
+    False -> Error(Conflict("stored record has changed"))
+    True ->
+      loop_fence.write(
+        store.storage,
+        path,
+        etag,
+        loop_fence.update_loop(root, loop),
+      )
+      |> result.map_error(storage_error)
+      |> result.replace(loop)
+  }
 }
 
-/// Replace the exact Loop snapshot used to calculate the transition.
+/// Publish the new Loop and all of its staged children in one CAS.
 pub fn replace_loop(
   store: Store,
   previous: Loop,
   next: Loop,
   children: List(ChildWrite),
 ) -> Result(Loop, StoreError) {
-  case store.owner {
+  let storage = store.storage
+  use path <- result.try(loop_path(previous.id))
+  use #(root, etag) <- result.try(
+    loop_fence.read(storage, path) |> result.map_error(storage_error),
+  )
+  use _ <- result.try(case store.owner {
     Some(owner) ->
-      store_call(store, ReplaceOwned(
-        previous:,
-        next:,
-        owner:,
-        children:,
-        reply: _,
-      ))
-    None -> {
-      use _ <- result.try(case children {
-        [] -> Ok(Nil)
-        _ -> store_call(store, WriteUnownedChildren(children, _))
-      })
-      case store.storage_mode, previous == next {
-        "local", True -> Ok(next)
-        "local", False -> put_loop(store, next)
-        _, _ ->
-          update_loop_cas(store, previous.id, fn(current) {
-            case current == previous {
-              True -> Ok(next)
-              False -> Error(Conflict("stored record has changed"))
-            }
+      loop_fence.check(root, owner) |> result.map_error(storage_error)
+    None -> Ok(Nil)
+  })
+  case root.loop == previous && previous.id == next.id {
+    False -> Error(Conflict("stored record has changed"))
+    True if storage.mode == "local" && previous == next && children == [] ->
+      Ok(next)
+    True -> {
+      use root <- result.try(
+        list.try_fold(children, root, fn(root, child) {
+          use id <- result.try(check_id(child.id))
+          use _ <- result.try(case child.loop_id == previous.id {
+            True -> Ok(Nil)
+            False -> Error(InvalidId(child.loop_id))
           })
-      }
+          let key =
+            child.directory <> "/" <> previous.id <> "/" <> id <> ".json"
+          loop_fence.stage_child(
+            storage,
+            root,
+            key,
+            json.to_string(child.payload),
+          )
+          |> result.map_error(storage_error)
+        }),
+      )
+      loop_fence.write(storage, path, etag, loop_fence.update_loop(root, next))
+      |> result.map_error(storage_error)
+      |> result.replace(next)
     }
   }
 }
@@ -516,403 +419,52 @@ pub fn update_loop_cas(
   id: String,
   update: fn(Loop) -> Result(Loop, StoreError),
 ) -> Result(Loop, StoreError) {
-  use #(current, etag) <- result.try(get_loop_with_etag(store, id))
-  use next <- result.try(update(current))
+  use path <- result.try(loop_path(id))
+  use #(root, etag) <- result.try(read_root(store.storage, path))
+  use next <- result.try(update(root.loop))
   case next.id == id {
-    True -> put_loop_if_match(store, next, etag)
+    True ->
+      loop_fence.write(
+        store.storage,
+        path,
+        etag,
+        loop_fence.update_loop(root, next),
+      )
+      |> result.map_error(storage_error)
+      |> result.replace(next)
     False -> Error(InvalidId(next.id))
   }
 }
 
 pub fn list_loops(store: Store) -> Result(List(Loop), StoreError) {
-  store_call(store, ListLoops(reply: _))
-}
-
-pub fn put_signal(store: Store, signal: Signal) -> Result(Signal, StoreError) {
-  store_call(store, PutSignal(signal:, owner: store.owner, reply: _))
-}
-
-pub fn list_signals(
-  store: Store,
-  loop_id: String,
-) -> Result(List(Signal), StoreError) {
-  store_call(store, ListSignals(loop_id:, reply: _))
-}
-
-pub fn put_suggestion(
-  store: Store,
-  suggestion: Suggestion,
-) -> Result(Suggestion, StoreError) {
-  store_call(store, PutSuggestion(suggestion:, owner: store.owner, reply: _))
-}
-
-pub fn list_suggestions(
-  store: Store,
-  loop_id: String,
-) -> Result(List(Suggestion), StoreError) {
-  store_call(store, ListSuggestions(loop_id:, reply: _))
-}
-
-pub fn put_solution(
-  store: Store,
-  solution: Solution,
-) -> Result(Solution, StoreError) {
-  store_call(store, PutSolution(solution:, owner: store.owner, reply: _))
-}
-
-pub fn list_solutions(
-  store: Store,
-  loop_id: String,
-) -> Result(List(Solution), StoreError) {
-  store_call(store, ListSolutions(loop_id:, reply: _))
-}
-
-pub fn put_run(store: Store, run: BuildRun) -> Result(BuildRun, StoreError) {
-  store_call(store, PutRun(run:, owner: store.owner, reply: _))
-}
-
-pub fn list_runs(
-  store: Store,
-  loop_id: String,
-) -> Result(List(BuildRun), StoreError) {
-  store_call(store, ListRuns(loop_id:, reply: _))
-}
-
-pub fn put_reflection(
-  store: Store,
-  reflection: Reflection,
-) -> Result(Reflection, StoreError) {
-  store_call(store, PutReflection(reflection:, owner: store.owner, reply: _))
-}
-
-pub fn list_reflections(
-  store: Store,
-  loop_id: String,
-) -> Result(List(Reflection), StoreError) {
-  store_call(store, ListReflections(loop_id:, reply: _))
-}
-
-fn handle(state: StoreState, msg: Message) -> actor.Next(StoreState, Message) {
-  let storage = state.storage
-  case msg {
-    CheckHealth(reply) -> {
-      let now = now_ms()
-      let #(writable, next_probe_ms) = case
-        state.last_probe_ms > 0
-        && now - state.last_probe_ms < health_probe_ttl_ms
-      {
-        True -> #(state.last_writable, state.last_probe_ms)
-        False -> {
-          let ok = result.is_ok(storage.test_connection())
-          #(ok, now)
-        }
-      }
-      let next_state =
-        StoreState(
-          ..state,
-          last_probe_ms: next_probe_ms,
-          last_writable: writable,
-        )
-      process.send(
-        reply,
-        StoreHealth(
-          writable:,
-          storage_mode: storage.mode,
-          active_skipped_records: next_state.active_skipped_records,
-          quarantined_records: next_state.quarantined_records,
-          migrated_records: next_state.migrated_records,
-        ),
-      )
-      actor.continue(next_state)
-    }
-    PutLoop(loop, reply) -> {
-      process.send(reply, create_loop(storage, loop))
-      actor.continue(state)
-    }
-    PutLoopIfMatch(loop, etag, reply) -> {
-      process.send(reply, write_loop_if_match(storage, loop, etag))
-      actor.continue(state)
-    }
-    ClaimLoop(id, owner, current, reply) -> {
-      let saved = {
-        use path <- result.try(loop_path(id))
-        use #(root, etag) <- result.try(
-          loop_fence.read(storage, path) |> result.map_error(storage_error),
-        )
-        case current() {
-          True ->
-            loop_fence.write(
-              storage,
-              path,
-              etag,
-              loop_fence.Root(..root, owner: Some(owner)),
-            )
-            |> result.map_error(storage_error)
-          False -> Error(Conflict("loop ownership changed"))
-        }
-      }
-      process.send(reply, saved)
-      actor.continue(state)
-    }
-    WriteUnownedChildren(children, reply) -> {
-      let persisted =
-        list.try_each(children, fn(child) {
-          write_child(
-            storage,
-            None,
-            child.directory,
-            child.loop_id,
-            child.id,
-            child.payload,
-            fn(payload) { payload },
-          )
-          |> result.replace(Nil)
-        })
-      process.send(reply, persisted)
-      actor.continue(state)
-    }
-    ReplaceOwned(previous, next, owner, children, reply) -> {
-      let saved = {
-        use path <- result.try(loop_path(previous.id))
-        use #(root, etag) <- result.try(
-          loop_fence.read(storage, path) |> result.map_error(storage_error),
-        )
-        use _ <- result.try(
-          loop_fence.check(root, owner) |> result.map_error(storage_error),
-        )
-        case root.loop == previous && previous.id == next.id {
-          False -> Error(Conflict("stored record has changed"))
-          True -> {
-            use root <- result.try(
-              list.try_fold(children, root, fn(root, child) {
-                use id <- result.try(check_id(child.id))
-                use _ <- result.try(case child.loop_id == previous.id {
-                  True -> Ok(Nil)
-                  False -> Error(InvalidId(child.loop_id))
-                })
-                let key =
-                  child.directory <> "/" <> previous.id <> "/" <> id <> ".json"
-                loop_fence.stage_child(
-                  storage,
-                  root,
-                  key,
-                  json.to_string(child.payload),
-                )
-                |> result.map_error(storage_error)
-              }),
-            )
-            loop_fence.write(
-              storage,
-              path,
-              etag,
-              loop_fence.update_loop(root, next),
-            )
-            |> result.map_error(storage_error)
-            |> result.replace(next)
-          }
-        }
-      }
-      process.send(reply, saved)
-      actor.continue(state)
-    }
-    ReserveEffect(loop, owner, key, now, duration_ms, reply) -> {
-      let reserved = {
-        use path <- result.try(loop_path(loop.id))
-        loop_fence.reserve_effect(
-          storage,
-          path,
-          owner,
-          loop,
-          key,
-          now,
-          duration_ms,
-        )
-        |> result.map_error(storage_error)
-      }
-      process.send(reply, reserved)
-      actor.continue(state)
-    }
-    GetLoop(id, reply) -> {
-      process.send(
-        reply,
-        read_entity(storage, "loops", id, model.loop_decoder()),
-      )
-      actor.continue(state)
-    }
-    ListLoops(reply) -> {
-      let #(res, skipped) =
-        list_entities(storage, "loops", model.loop_decoder())
-      process.send(reply, res)
-      let next_skipped = case res {
-        Ok(_) -> skipped
-        Error(_) -> int.max(1, state.active_skipped_records)
-      }
-      actor.continue(StoreState(..state, active_skipped_records: next_skipped))
-    }
-    PutSignal(s, owner, reply) -> {
-      process.send(
-        reply,
-        write_child(
-          storage,
-          owner,
-          "signals",
-          s.loop_id,
-          s.id,
-          s,
-          model.signal_to_json,
-        ),
-      )
-      actor.continue(state)
-    }
-    ListSignals(loop_id, reply) -> {
-      let #(res, _) =
-        list_children(storage, "signals", loop_id, model.signal_decoder())
-      process.send(reply, res)
-      actor.continue(state)
-    }
-    PutSuggestion(s, owner, reply) -> {
-      process.send(
-        reply,
-        write_child(
-          storage,
-          owner,
-          "suggestions",
-          s.loop_id,
-          s.id,
-          s,
-          model.suggestion_to_json,
-        ),
-      )
-      actor.continue(state)
-    }
-    ListSuggestions(loop_id, reply) -> {
-      let #(res, _) =
-        list_children(
-          storage,
-          "suggestions",
-          loop_id,
-          model.suggestion_decoder(),
-        )
-      process.send(reply, res)
-      actor.continue(state)
-    }
-    PutSolution(s, owner, reply) -> {
-      process.send(
-        reply,
-        write_child(
-          storage,
-          owner,
-          "solutions",
-          s.loop_id,
-          s.id,
-          s,
-          model.solution_to_json,
-        ),
-      )
-      actor.continue(state)
-    }
-    ListSolutions(loop_id, reply) -> {
-      let #(res, _) =
-        list_children(storage, "solutions", loop_id, model.solution_decoder())
-      process.send(reply, res)
-      actor.continue(state)
-    }
-    PutRun(r, owner, reply) -> {
-      process.send(
-        reply,
-        write_child(
-          storage,
-          owner,
-          "runs",
-          r.loop_id,
-          r.id,
-          r,
-          model.build_run_to_json,
-        ),
-      )
-      actor.continue(state)
-    }
-    ListRuns(loop_id, reply) -> {
-      let #(res, _) =
-        list_children(storage, "runs", loop_id, model.build_run_decoder())
-      process.send(reply, res)
-      actor.continue(state)
-    }
-    PutReflection(r, owner, reply) -> {
-      process.send(
-        reply,
-        write_child(
-          storage,
-          owner,
-          "reflections",
-          r.loop_id,
-          r.id,
-          r,
-          model.reflection_to_json,
-        ),
-      )
-      actor.continue(state)
-    }
-    ListReflections(loop_id, reply) -> {
-      let #(res, _) =
-        list_children(
-          storage,
-          "reflections",
-          loop_id,
-          model.reflection_decoder(),
-        )
-      process.send(reply, res)
-      actor.continue(state)
-    }
+  let storage = store.storage
+  let #(loops, skipped) =
+    list_paths(
+      storage,
+      json_entries(storage, "loops") |> result.map(list.map(_, Listed)),
+      model.loop_decoder(),
+    )
+  case loops {
+    Ok(_) -> set_skipped_records(store.state, skipped)
+    Error(_) -> mark_scan_failed(store.state)
   }
-}
-
-fn write_entity(
-  storage: Storage,
-  dir: String,
-  id: String,
-  value: a,
-  encode: fn(a) -> Json,
-) -> Result(a, StoreError) {
-  use safe_id <- result.try(check_id(id))
-  let payload = json.to_string(encode(value))
-  use _ <- result.try(
-    storage.write_atomic(dir <> "/" <> safe_id <> ".json", <<payload:utf8>>)
-    |> result.map_error(storage_error),
-  )
-  Ok(value)
+  loops
 }
 
 fn create_loop(storage: Storage, loop: Loop) -> Result(Loop, StoreError) {
-  case storage.mode {
-    "local" -> write_entity(storage, "loops", loop.id, loop, model.loop_to_json)
-    _ -> {
-      use path <- result.try(loop_path(loop.id))
-      let payload = json.to_string(model.loop_to_json(loop))
-      storage.put_if_none_match(path, <<payload:utf8>>)
+  use path <- result.try(loop_path(loop.id))
+  let payload = json.to_string(model.loop_to_json(loop))
+  case storage.put_if_none_match(path, <<payload:utf8>>), storage.mode {
+    Error(port.PreconditionFailed), "local" -> {
+      // Local callers historically use put_loop to replace an existing Loop.
+      use #(root, etag) <- result.try(read_root(storage, path))
+      loop_fence.write(storage, path, etag, loop_fence.update_loop(root, loop))
       |> result.map_error(storage_error)
       |> result.replace(loop)
     }
+    written, _ ->
+      written |> result.map_error(storage_error) |> result.replace(loop)
   }
-}
-
-fn write_loop_if_match(
-  storage: Storage,
-  loop: Loop,
-  etag: String,
-) -> Result(Loop, StoreError) {
-  use path <- result.try(loop_path(loop.id))
-  let written = case storage.mode {
-    "local" -> {
-      let payload = json.to_string(model.loop_to_json(loop))
-      storage.put_if_match(path, etag, <<payload:utf8>>) |> result.replace(Nil)
-    }
-    _ -> {
-      use #(root, _) <- result.try(loop_fence.read(storage, path))
-      loop_fence.write(storage, path, etag, loop_fence.update_loop(root, loop))
-    }
-  }
-  written |> result.map_error(storage_error) |> result.replace(loop)
 }
 
 fn loop_path(loop_id: String) -> Result(String, StoreError) {
@@ -920,48 +472,32 @@ fn loop_path(loop_id: String) -> Result(String, StoreError) {
   "loops/" <> id <> ".json"
 }
 
-fn write_child(
+fn read_root(
   storage: Storage,
-  owner: Option(String),
-  root: String,
+  path: String,
+) -> Result(#(loop_fence.Root, String), StoreError) {
+  loop_fence.read(storage, path) |> result.map_error(storage_error)
+}
+
+fn write_child(
+  store: Store,
+  directory: String,
   loop_id: String,
   id: String,
   value: a,
   encode: fn(a) -> Json,
 ) -> Result(a, StoreError) {
-  use safe_loop <- result.try(check_id(loop_id))
-  let directory = root <> "/" <> safe_loop
-  case storage.mode {
-    "local" -> write_entity(storage, directory, id, value, encode)
-    _ -> {
-      use safe_id <- result.try(check_id(id))
-      use path <- result.try(loop_path(safe_loop))
-      loop_fence.write_child(
-        storage,
-        path,
-        owner,
-        directory <> "/" <> safe_id <> ".json",
-        encode(value),
-      )
-      |> result.map_error(storage_error)
-      |> result.replace(value)
-    }
-  }
-}
-
-fn read_entity(
-  storage: Storage,
-  dir: String,
-  id: String,
-  decoder: Decoder(a),
-) -> Result(#(a, String), StoreError) {
   use safe_id <- result.try(check_id(id))
-  use object <- result.try(
-    storage.read_object(dir <> "/" <> safe_id <> ".json")
-    |> result.map_error(storage_error),
+  use path <- result.try(loop_path(loop_id))
+  loop_fence.write_child(
+    store.storage,
+    path,
+    store.owner,
+    directory <> "/" <> loop_id <> "/" <> safe_id <> ".json",
+    encode(value),
   )
-  use value <- result.map(decode_object(object.bytes, decoder))
-  #(value, object.etag)
+  |> result.map_error(storage_error)
+  |> result.replace(value)
 }
 
 fn decode_object(
@@ -976,47 +512,44 @@ fn decode_object(
   |> result.map_error(fn(e) { DecodeError(string.inspect(e)) })
 }
 
-fn json_keys(
+fn json_entries(
   storage: Storage,
   dir: String,
-) -> Result(List(String), StoreError) {
+) -> Result(List(Entry), StoreError) {
   use entries <- result.map(
     storage.list(dir) |> result.map_error(storage_error),
   )
-  list.filter_map(entries, fn(entry) {
-    case !entry.is_dir && string.ends_with(entry.path, ".json") {
-      True -> Ok(entry.path)
-      False -> Error(Nil)
-    }
+  list.filter(entries, fn(entry) {
+    !entry.is_dir && string.ends_with(entry.path, ".json")
   })
-}
-
-fn list_entities(
-  storage: Storage,
-  dir: String,
-  decoder: Decoder(a),
-) -> #(Result(List(a), StoreError), Int) {
-  list_paths(storage, json_keys(storage, dir), decoder)
 }
 
 fn list_paths(
   storage: Storage,
-  paths: Result(List(String), StoreError),
+  paths: Result(List(ReadTarget), StoreError),
   decoder: Decoder(a),
 ) -> #(Result(List(a), StoreError), Int) {
   case paths {
     Error(error) -> #(Error(error), 0)
     Ok(paths) -> {
       let #(items, skipped) =
-        list.fold(paths, #([], 0), fn(acc, path) {
+        paths
+        |> port.map_reads(fn(target) {
+          let #(path, object) = case target {
+            Listed(entry) -> #(entry.path, storage.read_listed(entry))
+            Version(path) -> #(path, storage.read_object(path))
+          }
           let decoded =
-            storage.read_object(path)
+            object
             |> result.map_error(storage_error)
             |> result.try(fn(object) { decode_object(object.bytes, decoder) })
-          case decoded {
-            Ok(item) -> #([item, ..acc.0], acc.1)
-            Error(NotFound) -> acc
-            Error(error) -> {
+          #(path, decoded)
+        })
+        |> list.fold(#([], 0), fn(acc, item) {
+          case item {
+            #(_, Ok(item)) -> #([item, ..acc.0], acc.1)
+            #(_, Error(NotFound)) -> acc
+            #(path, Error(error)) -> {
               logging.log(
                 logging.Warning,
                 "skipping unreadable store file "
@@ -1035,50 +568,98 @@ fn list_paths(
 
 fn list_children(
   storage: Storage,
-  root: String,
+  directory: String,
   loop_id: String,
   decoder: Decoder(a),
-) -> #(Result(List(a), StoreError), Int) {
-  case check_id(loop_id) {
-    Error(e) -> #(Error(e), 0)
-    Ok(safe_loop) -> {
-      let directory = root <> "/" <> safe_loop
-      case storage.mode {
-        "local" -> list_entities(storage, directory, decoder)
-        _ ->
-          list_paths(
-            storage,
-            child_paths(storage, safe_loop, directory),
-            decoder,
-          )
-      }
-    }
+) -> Result(List(a), StoreError) {
+  use path <- result.try(loop_path(loop_id))
+  let children = case read_root(storage, path) {
+    Ok(#(root, _)) -> Ok(root.children)
+    Error(NotFound) -> Ok(dict.new())
+    Error(error) -> Error(error)
   }
+  use children <- result.try(children)
+  read_children(storage, directory <> "/" <> loop_id, children, decoder)
 }
 
-fn child_paths(
+fn read_children(
   storage: Storage,
-  id: String,
   directory: String,
-) -> Result(List(String), StoreError) {
-  use legacy <- result.try(json_keys(storage, directory))
-  use path <- result.try(loop_path(id))
-  case loop_fence.read(storage, path) {
-    Error(port.NotFound) -> Ok(legacy)
-    Error(err) -> Error(storage_error(err))
-    Ok(#(root, _)) -> {
-      let versions =
-        dict.filter(root.children, fn(path, _) {
-          string.starts_with(path, directory <> "/")
-        })
-      let keys =
-        list.unique(list.append(legacy, dict.keys(versions)))
-        |> list.sort(string.compare)
-      Ok(
-        list.map(keys, fn(key) { result.unwrap(dict.get(versions, key), key) }),
-      )
-    }
+  children: Dict(String, String),
+  decoder: Decoder(a),
+) -> Result(List(a), StoreError) {
+  let paths = {
+    use legacy <- result.map(json_entries(storage, directory))
+    let from_root =
+      dict.filter(children, fn(path, _) {
+        string.starts_with(path, directory <> "/")
+      })
+      |> dict.map_values(fn(_, version) { Version(version) })
+    let legacy =
+      list.map(legacy, fn(entry) { #(entry.path, Listed(entry)) })
+      |> dict.from_list
+    dict.merge(legacy, from_root)
+    |> dict.to_list
+    |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+    |> list.map(fn(entry) { entry.1 })
   }
+  list_paths(storage, paths, decoder).0
+}
+
+pub fn get_loop_snapshot(
+  store: Store,
+  id: String,
+) -> Result(LoopSnapshot, StoreError) {
+  use path <- result.try(loop_path(id))
+  use object <- result.try(
+    store.storage.read_object(path) |> result.map_error(storage_error),
+  )
+  use root <- result.map(decode_object(object.bytes, loop_fence.decoder()))
+  LoopSnapshot(id, root)
+}
+
+pub fn snapshot_loop(snapshot: LoopSnapshot) -> Loop {
+  snapshot.root.loop
+}
+
+pub fn snapshot_children(
+  store: Store,
+  snapshot: LoopSnapshot,
+) -> Result(LoopChildren, StoreError) {
+  let id = snapshot.id
+  let children = snapshot.root.children
+  let storage = store.storage
+  use signals <- result.try(read_children(
+    storage,
+    "signals/" <> id,
+    children,
+    model.signal_decoder(),
+  ))
+  use suggestions <- result.try(read_children(
+    storage,
+    "suggestions/" <> id,
+    children,
+    model.suggestion_decoder(),
+  ))
+  use solutions <- result.try(read_children(
+    storage,
+    "solutions/" <> id,
+    children,
+    model.solution_decoder(),
+  ))
+  use runs <- result.try(read_children(
+    storage,
+    "runs/" <> id,
+    children,
+    model.build_run_decoder(),
+  ))
+  use reflections <- result.map(read_children(
+    storage,
+    "reflections/" <> id,
+    children,
+    model.reflection_decoder(),
+  ))
+  LoopChildren(signals:, suggestions:, solutions:, runs:, reflections:)
 }
 
 fn storage_error(error: StorageError) -> StoreError {
@@ -1091,5 +672,119 @@ fn storage_error(error: StorageError) -> StoreError {
   }
 }
 
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int
+@external(erlang, "open_loop_store_ffi", "new")
+fn new_shared_state(skipped: Int) -> SharedState
+
+@external(erlang, "open_loop_store_ffi", "probe")
+fn probe(state: SharedState, ttl_ms: Int, check: fn() -> Bool) -> Bool
+
+@external(erlang, "open_loop_store_ffi", "skipped")
+fn skipped_records(state: SharedState) -> Int
+
+@external(erlang, "open_loop_store_ffi", "set_skipped")
+fn set_skipped_records(state: SharedState, skipped: Int) -> Nil
+
+@external(erlang, "open_loop_store_ffi", "mark_scan_failed")
+fn mark_scan_failed(state: SharedState) -> Nil
+
+pub fn put_signal(store: Store, signal: Signal) -> Result(Signal, StoreError) {
+  write_child(
+    store,
+    "signals",
+    signal.loop_id,
+    signal.id,
+    signal,
+    model.signal_to_json,
+  )
+}
+
+pub fn list_signals(
+  store: Store,
+  loop_id: String,
+) -> Result(List(Signal), StoreError) {
+  list_children(store.storage, "signals", loop_id, model.signal_decoder())
+}
+
+pub fn put_suggestion(
+  store: Store,
+  suggestion: Suggestion,
+) -> Result(Suggestion, StoreError) {
+  write_child(
+    store,
+    "suggestions",
+    suggestion.loop_id,
+    suggestion.id,
+    suggestion,
+    model.suggestion_to_json,
+  )
+}
+
+pub fn list_suggestions(
+  store: Store,
+  loop_id: String,
+) -> Result(List(Suggestion), StoreError) {
+  list_children(
+    store.storage,
+    "suggestions",
+    loop_id,
+    model.suggestion_decoder(),
+  )
+}
+
+pub fn put_solution(
+  store: Store,
+  solution: Solution,
+) -> Result(Solution, StoreError) {
+  write_child(
+    store,
+    "solutions",
+    solution.loop_id,
+    solution.id,
+    solution,
+    model.solution_to_json,
+  )
+}
+
+pub fn list_solutions(
+  store: Store,
+  loop_id: String,
+) -> Result(List(Solution), StoreError) {
+  list_children(store.storage, "solutions", loop_id, model.solution_decoder())
+}
+
+pub fn put_run(store: Store, run: BuildRun) -> Result(BuildRun, StoreError) {
+  write_child(store, "runs", run.loop_id, run.id, run, model.build_run_to_json)
+}
+
+pub fn list_runs(
+  store: Store,
+  loop_id: String,
+) -> Result(List(BuildRun), StoreError) {
+  list_children(store.storage, "runs", loop_id, model.build_run_decoder())
+}
+
+pub fn put_reflection(
+  store: Store,
+  reflection: Reflection,
+) -> Result(Reflection, StoreError) {
+  write_child(
+    store,
+    "reflections",
+    reflection.loop_id,
+    reflection.id,
+    reflection,
+    model.reflection_to_json,
+  )
+}
+
+pub fn list_reflections(
+  store: Store,
+  loop_id: String,
+) -> Result(List(Reflection), StoreError) {
+  list_children(
+    store.storage,
+    "reflections",
+    loop_id,
+    model.reflection_decoder(),
+  )
+}

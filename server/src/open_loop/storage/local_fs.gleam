@@ -1,8 +1,9 @@
 import gleam/list
+import gleam/option.{type Option}
 import gleam/result
 import gleam/string
 import open_loop/storage/port.{
-  type Entry, type Storage, type StorageError, type StoredObject, Storage,
+  type Entry, type Storage, type StorageError, type StoredObject,
 }
 
 pub fn new(root: String) -> Storage {
@@ -10,7 +11,7 @@ pub fn new(root: String) -> Storage {
     "local://" <> root -> root
     _ -> root
   }
-  Storage(
+  port.new(
     mode: "local",
     list: fn(path) {
       use _ <- result.try(port.validate(path))
@@ -21,26 +22,15 @@ pub fn new(root: String) -> Storage {
       })
       |> list.sort(fn(a, b) { string.compare(a.path, b.path) })
     },
-    read_object: fn(path) {
-      use _ <- result.try(port.validate(path))
-      read(root, path)
+    read: fn(path, previous) { read(root, path, previous) },
+    write: fn(path, condition, bytes) {
+      case condition {
+        port.Overwrite -> write(root, path, "overwrite", "", bytes)
+        port.Match(etag) -> write(root, path, "match", etag, bytes)
+        port.Absent -> write(root, path, "create", "", bytes)
+      }
     },
-    write_atomic: fn(path, bytes) {
-      use _ <- result.try(port.validate(path))
-      write(root, path, "overwrite", "", bytes)
-    },
-    put_if_match: fn(path, etag, bytes) {
-      use _ <- result.try(port.validate(path))
-      write(root, path, "match", etag, bytes)
-    },
-    put_if_none_match: fn(path, bytes) {
-      use _ <- result.try(port.validate(path))
-      write(root, path, "create", "", bytes)
-    },
-    delete: fn(path) {
-      use _ <- result.try(port.validate(path))
-      remove(root, path)
-    },
+    delete: fn(path) { remove(root, path) },
     mkdir_p: fn(path) {
       use _ <- result.try(port.validate(path))
       mkdir(root, path)
@@ -53,7 +43,11 @@ pub fn new(root: String) -> Storage {
 fn list_dir(root: String, path: String) -> Result(List(Entry), StorageError)
 
 @external(erlang, "open_loop_local_fs", "read")
-fn read(root: String, path: String) -> Result(StoredObject, StorageError)
+fn read(
+  root: String,
+  path: String,
+  previous: Option(String),
+) -> Result(Option(StoredObject), StorageError)
 
 @external(erlang, "open_loop_local_fs", "write")
 fn write(

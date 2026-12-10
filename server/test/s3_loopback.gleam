@@ -39,3 +39,5 @@ pub fn requests(server: Server) -> Int
 /// LISTs, Loop GETs, Loop PUTs and the subset of PUTs that only changed the lease owner.
 @external(erlang, "open_loop_s3_loopback", "loop_requests")
 pub fn loop_requests(server: Server) -> #(Int, Int, Int, Int)
+@external(erlang, "open_loop_s3_loopback", "not_modified")
+pub fn not_modified(server: Server) -> Int

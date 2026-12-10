@@ -148,7 +148,6 @@ fn start_server() -> Nil {
   }
 
   let broker = broker.named(broker_config)
-  let store_name = process.new_name("open_loop_store")
   let ws_name = process.new_name("open_loop_workspaces")
   let hub_name = process.new_name("open_loop_events")
   let connector_name = process.new_name("open_loop_connector")
@@ -156,7 +155,12 @@ fn start_server() -> Nil {
   let rec_name = process.new_name("open_loop_recommendations")
   let reg_name = process.new_name("open_loop_registry")
 
-  let st = store.from_name_with_mode(store_name, storage.mode)
+  let st = case
+    store.start_with_storage(storage, opt_env("OPEN_LOOP_LEGACY_WORKSPACE_ID"))
+  {
+    Ok(store) -> store
+    Error(error) -> fail("could not prepare storage: " <> string.inspect(error))
+  }
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name_with_broker(connector_name, broker)
@@ -297,9 +301,8 @@ fn start_server() -> Nil {
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
-  let legacy_ws_opt = opt_env("OPEN_LOOP_LEGACY_WORKSPACE_ID")
   // Single-root OTP RestForOne supervision tree:
-  //   [broker] -> store -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
+  //   [broker] -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
   let root = supervisor.new(supervisor.RestForOne)
   let root = case broker_config {
     broker_config.Local -> root
@@ -307,13 +310,7 @@ fn start_server() -> Nil {
       supervisor.add(root, broker.supervised(connection))
   }
   let sup0 =
-    root
-    |> supervisor.add(store.supervised_with_storage(
-      storage,
-      legacy_ws_opt,
-      store_name,
-    ))
-    |> supervisor.add(workspace.supervised_with_storage(storage, ws_name))
+    supervisor.add(root, workspace.supervised_with_storage(storage, ws_name))
   let sup1 = case gh_app_cfg {
     Some(cfg) ->
       supervisor.add(
