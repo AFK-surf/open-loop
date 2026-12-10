@@ -179,6 +179,7 @@ jobs:
         uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
         with:
           mode: save
+          save-on-pr: true
 
       # Keyed by source hash, ~1.3 GB: pull requests restore only, main keeps it warm.
       - name: Save Gleam packages, build and beamc objects
