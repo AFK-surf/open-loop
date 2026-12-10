@@ -103,14 +103,20 @@ jobs:
           restore-keys: |
             server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
 
-      - name: Restore Pion object cache
-        id: pion-cas
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Pin the Pion toolchain identity
+        run: |
+          source scripts/pion-env.sh
+          echo "PION_REV=$PION_REV" >> "$GITHUB_ENV"
+
+      # Same keys as ci.yml's setup-pion restore; ci.yml on main is the only writer.
+      - name: Restore Pion CAS and git dependency cache
+        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
         with:
-          path: ~/.cache/open-loop/cas
-          key: pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-${{ hashFiles('ui/**/pion.toml', 'ui/**/pion.lock', 'ui/**/*.pion') }}
-          restore-keys: |
-            pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+          slot: open-loop
+          locks: ui/**/pion.lock
+          cas-dir: ~/.cache/open-loop/cas
 
       - name: Ensure static OpenSSL link libraries
         run: |
@@ -147,13 +153,6 @@ jobs:
             ~/.cache/open-loop/pion-*
             ~/.cache/open-loop/invar-*
           key: ${{ steps.pion.outputs.cache-primary-key }}
-
-      - name: Save Pion object cache (web seed)
-        if: steps.pion-cas.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/open-loop/cas
-          key: ${{ steps.pion-cas.outputs.cache-primary-key }}-web
 
       - name: Gate - the file alone in an empty directory
         run: |
