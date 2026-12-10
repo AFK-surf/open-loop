@@ -1,11 +1,12 @@
 -module(open_loop_s3_ffi).
 -behaviour(gen_server).
--export([amz_date/0, request/6, start/1]).
+-export([amz_date/0, request/6, start/1, log_failure/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(IDLE_MS, 10000).
+-define(LOG_INTERVAL_MS, 1000).
 
--record(pool, {idle, waiting = queue:new(), leased = #{}}).
+-record(pool, {idle, waiting = queue:new(), leased = #{}, failures = #{}}).
 
 amz_date() ->
     {{Y, M, D}, {H, Min, S}} = calendar:universal_time(),
@@ -25,13 +26,16 @@ request(Method, Url, Headers, Body, ConnectMs, RequestMs) ->
         Result
     catch
         exit:{timeout, _} ->
-            logger:warning("S3 transport failure: timeout"),
+            log_failure(timeout),
             gen_server:cast(Pool, {checkin, Owner, Ticket, discard}),
             {error, nil};
         _:_ ->
             gen_server:cast(Pool, {checkin, Owner, Ticket, discard}),
             {error, nil}
     end.
+
+log_failure(Category) ->
+    gen_server:cast(?MODULE, {log_failure, Category}).
 
 start(Size) ->
     case gen_server:start_link({local, ?MODULE}, ?MODULE, {pool, Size}, []) of
@@ -67,7 +71,22 @@ handle_cast({checkin, Owner, Ticket, Disposition}, #pool{leased = Leased} = Stat
                     {noreply, Next}
             end;
         _ -> {noreply, State}
-    end.
+    end;
+handle_cast({log_failure, Category}, #pool{failures = Failures} = State) ->
+    Now = now_ms(),
+    {Last, Suppressed} = maps:get(Category, Failures, {Now - ?LOG_INTERVAL_MS, 0}),
+    Entry = case Now - Last >= ?LOG_INTERVAL_MS of
+        true ->
+            Prefix = <<"S3 transport failure: ", (atom_to_binary(Category))/binary>>,
+            Message = case Suppressed of
+                0 -> Prefix;
+                _ -> <<Prefix/binary, " (suppressed ", (integer_to_binary(Suppressed))/binary, ")">>
+            end,
+            logger:warning(Message),
+            {Now, 0};
+        false -> {Last, Suppressed + 1}
+    end,
+    {noreply, State#pool{failures = Failures#{Category => Entry}}}.
 
 handle_info({'DOWN', Monitor, process, Owner, _}, #pool{leased = Leased} = State) ->
     case maps:find(Owner, Leased) of

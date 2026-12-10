@@ -216,7 +216,7 @@ check_body_size(Size) when Size =< ?BODY_LIMIT -> ok;
 check_body_size(_) -> error(body_too_large).
 
 failure(Reason) ->
-    logger:warning("S3 transport failure: ~p", [failure_category(Reason)]),
+    open_loop_s3_ffi:log_failure(failure_category(Reason)),
     {{error, nil}, none}.
 
 failure_category(headers_too_large) -> headers_too_large;
