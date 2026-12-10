@@ -9,7 +9,9 @@ import gleam/int
 import gleam/io
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
+import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import logging
@@ -27,6 +29,7 @@ import open_loop/recommendations
 import open_loop/registry
 import open_loop/smoke
 import open_loop/storage/config as storage_config
+import open_loop/storage/port as storage_port
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
@@ -147,8 +150,53 @@ fn start_server() -> Nil {
     _ -> Nil
   }
 
+  let application =
+    supervision.supervisor(fn() {
+      start_application(
+        bind,
+        port,
+        is_loopback,
+        auth_cfg,
+        broker_config,
+        storage,
+      )
+    })
+    |> supervision.restart(supervision.Temporary)
+    |> supervision.significant(True)
+  case
+    supervisor.new(supervisor.OneForOne)
+    |> supervisor.auto_shutdown(supervisor.AnySignificant)
+    // The application's migration reads can fill the cache immediately.
+    // Restarting the cache leaves the application subtree running.
+    |> supervisor.add(storage_port.cache_supervised())
+    |> supervisor.add(application)
+    |> supervisor.start
+  {
+    Ok(started) -> {
+      let mon = process.monitor(started.pid)
+      let down =
+        process.new_selector()
+        |> process.select_specific_monitor(mon, fn(d) { d })
+        |> process.selector_receive_forever
+      logging.log(
+        logging.Error,
+        "root supervision tree exited unexpectedly: " <> string.inspect(down),
+      )
+      halt(1)
+    }
+    Error(err) -> fail("cannot start supervision tree: " <> string.inspect(err))
+  }
+}
+
+fn start_application(
+  bind: String,
+  port: Int,
+  is_loopback: Bool,
+  auth_cfg: auth.AuthConfig,
+  broker_config: broker_config.Config,
+  storage: storage_port.Storage,
+) -> actor.StartResult(supervisor.Supervisor) {
   let broker = broker.named(broker_config)
-  let store_name = process.new_name("open_loop_store")
   let ws_name = process.new_name("open_loop_workspaces")
   let hub_name = process.new_name("open_loop_events")
   let connector_name = process.new_name("open_loop_connector")
@@ -156,7 +204,12 @@ fn start_server() -> Nil {
   let rec_name = process.new_name("open_loop_recommendations")
   let reg_name = process.new_name("open_loop_registry")
 
-  let st = store.from_name_with_mode(store_name, storage.mode)
+  let st = case
+    store.start_with_storage(storage, opt_env("OPEN_LOOP_LEGACY_WORKSPACE_ID"))
+  {
+    Ok(store) -> store
+    Error(error) -> fail("could not prepare storage: " <> string.inspect(error))
+  }
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name_with_broker(connector_name, broker)
@@ -297,9 +350,8 @@ fn start_server() -> Nil {
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
-  let legacy_ws_opt = opt_env("OPEN_LOOP_LEGACY_WORKSPACE_ID")
-  // Single-root OTP RestForOne supervision tree:
-  //   [broker] -> store -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
+  // Dependent application services retain their RestForOne startup order.
+  //   [broker] -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
   let root = supervisor.new(supervisor.RestForOne)
   let root = case broker_config {
     broker_config.Local -> root
@@ -307,13 +359,7 @@ fn start_server() -> Nil {
       supervisor.add(root, broker.supervised(connection))
   }
   let sup0 =
-    root
-    |> supervisor.add(store.supervised_with_storage(
-      storage,
-      legacy_ws_opt,
-      store_name,
-    ))
-    |> supervisor.add(workspace.supervised_with_storage(storage, ws_name))
+    supervisor.add(root, workspace.supervised_with_storage(storage, ws_name))
   let sup1 = case gh_app_cfg {
     Some(cfg) ->
       supervisor.add(
@@ -322,7 +368,7 @@ fn start_server() -> Nil {
       )
     None -> sup0
   }
-  case
+  use started <- result.map(
     sup1
     |> supervisor.add(events.supervised_with_broker(hub_name, broker))
     |> supervisor.add(connector.supervised_with_broker(
@@ -349,40 +395,27 @@ fn start_server() -> Nil {
       |> mist.port(port)
       |> mist.supervised,
     )
-    |> supervisor.start
-  {
-    Ok(started) -> {
-      logging.log(
-        logging.Info,
-        "open-loop "
-          <> version()
-          <> " listening on "
-          <> bind
-          <> ":"
-          <> int.to_string(port)
-          <> " (storage: "
-          <> storage.mode
-          <> ", broker: "
-          <> broker.mode
-          <> ", monoid: "
-          <> monoid_client.name
-          <> ", vcs: "
-          <> vcs_provider.name
-          <> ")",
-      )
-      let mon = process.monitor(started.pid)
-      let down =
-        process.new_selector()
-        |> process.select_specific_monitor(mon, fn(d) { d })
-        |> process.selector_receive_forever
-      logging.log(
-        logging.Error,
-        "root supervision tree exited unexpectedly: " <> string.inspect(down),
-      )
-      halt(1)
-    }
-    Error(err) -> fail("cannot start supervision tree: " <> string.inspect(err))
-  }
+    |> supervisor.start,
+  )
+  logging.log(
+    logging.Info,
+    "open-loop "
+      <> version()
+      <> " listening on "
+      <> bind
+      <> ":"
+      <> int.to_string(port)
+      <> " (storage: "
+      <> storage.mode
+      <> ", broker: "
+      <> broker.mode
+      <> ", monoid: "
+      <> monoid_client.name
+      <> ", vcs: "
+      <> vcs_provider.name
+      <> ")",
+  )
+  started
 }
 
 fn fail(msg: String) -> a {

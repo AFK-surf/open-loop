@@ -985,6 +985,12 @@ fn read_workspace_key(
   use object <- result.try(
     storage.read_object(key) |> result.map_error(ws_error),
   )
+  decode_workspace(object)
+}
+
+fn decode_workspace(
+  object: port.StoredObject,
+) -> Result(#(Workspace, String), WorkspaceError) {
   case object.bytes {
     bytes if bytes == tombstone -> Error(WsNotFound("workspace not found"))
     bytes -> {
@@ -1003,8 +1009,14 @@ fn read_all(storage: Storage) -> Result(List(Workspace), WorkspaceError) {
       !entry.is_dir && string.ends_with(entry.path, ".json")
     })
   use workspaces <- result.map(
-    list.try_fold(files, [], fn(workspaces, entry) {
-      case read_workspace_key(storage, entry.path) {
+    files
+    |> port.map_reads(fn(entry) {
+      storage.read_listed(entry)
+      |> result.map_error(ws_error)
+      |> result.try(decode_workspace)
+    })
+    |> list.try_fold([], fn(workspaces, decoded) {
+      case decoded {
         Ok(#(w, _)) -> Ok([w, ..workspaces])
         Error(WsNotFound(_)) -> Ok(workspaces)
         Error(error) -> Error(error)

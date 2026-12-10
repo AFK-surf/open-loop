@@ -1,5 +1,6 @@
 -module(open_loop_s3_loopback).
--export([start/1, stop/1, fail_next/3, requests/1, loop_requests/1, native_smoke/2, native_broker_smoke/2]).
+-export([start/1, stop/1, fail_next/3, fail_next_loop_get/3, requests/1, loop_requests/1, not_modified/1,
+         native_smoke/2, native_broker_smoke/2]).
 
 -define(ID, <<"fixture-access-key">>).
 -define(SECRET, <<"fixture-secret-key">>).
@@ -13,7 +14,7 @@ start(PageSize) ->
                                             {ip, {127, 0, 0, 1}}, {reuseaddr, true}]),
         {ok, Port} = inet:port(Listener),
         Parent ! {self(), Port},
-        loop(Listener, PageSize, #{}, [], {0, 0, 0, 0, 0})
+        loop(Listener, PageSize, #{}, [], {0, 0, 0, 0, 0}, 0)
     end),
     receive
         {Pid, Port} -> {Pid, <<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>}
@@ -28,7 +29,11 @@ stop(Server) ->
 fail_next(Server, Count, Status) ->
     call(Server, {fail_next, lists:duplicate(Count, Status)}).
 
+fail_next_loop_get(Server, Count, Status) ->
+    call(Server, {fail_next, lists:duplicate(Count, {get_loop, Status})}).
+
 requests(Server) -> call(Server, requests).
+not_modified(Server) -> call(Server, not_modified).
 
 loop_requests(Server) -> call(Server, loop_requests).
 
@@ -37,24 +42,28 @@ call(Server, Request) ->
     Server ! {self(), Ref, Request},
     receive {Ref, Value} -> Value after 2000 -> error(loopback_call_timeout) end.
 
-loop(Listener, PageSize, Objects, Faults, {Count, Lists, Gets, Puts, Claims} = Counts) ->
+loop(Listener, PageSize, Objects, Faults, {Count, Lists, Gets, Puts, Claims} = Counts, NotModified) ->
     receive
         {Caller, Ref, {fail_next, Statuses}} ->
             Caller ! {Ref, nil},
-            loop(Listener, PageSize, Objects, Statuses, Counts);
+            loop(Listener, PageSize, Objects, Statuses, Counts, NotModified);
         {Caller, Ref, requests} ->
             Caller ! {Ref, Count},
-            loop(Listener, PageSize, Objects, Faults, Counts);
+            loop(Listener, PageSize, Objects, Faults, Counts, NotModified);
         {Caller, Ref, loop_requests} ->
             Caller ! {Ref, {Lists, Gets, Puts, Claims}},
-            loop(Listener, PageSize, Objects, Faults, Counts)
+            loop(Listener, PageSize, Objects, Faults, Counts, NotModified);
+        {Caller, Ref, not_modified} ->
+            Caller ! {Ref, NotModified},
+            loop(Listener, PageSize, Objects, Faults, Counts, NotModified)
     after 0 ->
         case gen_tcp:accept(Listener, 20) of
             {ok, Socket} ->
-                {Next, Rest, Kind} = handle(Socket, PageSize, Objects, Faults),
+                {Next, Rest, Kind, Status} = handle(Socket, PageSize, Objects, Faults),
                 gen_tcp:close(Socket),
-                loop(Listener, PageSize, Next, Rest, count_request(Kind, Counts));
-            {error, timeout} -> loop(Listener, PageSize, Objects, Faults, Counts)
+                Hits = case Status of 304 -> NotModified + 1; _ -> NotModified end,
+                loop(Listener, PageSize, Next, Rest, count_request(Kind, Counts), Hits);
+            {error, timeout} -> loop(Listener, PageSize, Objects, Faults, Counts, NotModified)
         end
     end.
 
@@ -62,20 +71,28 @@ handle(Socket, PageSize, Objects, Faults) ->
     try
         {Method, Target, Headers, Body} = request(Socket),
         {Path, Query} = verify(Method, Target, Headers, Body),
-        case Faults of
-            [Status | Rest] ->
+        case next_fault(Method, Path, Query, Objects, Faults) of
+            {Status, Rest} ->
                 reply(Socket, Method, Status, [], <<>>),
-                {Objects, Rest, other};
-            [] ->
+                {Objects, Rest, other, Status};
+            none ->
                 {Status, ResponseHeaders, ResponseBody, Next} =
                     route(Method, Path, Query, Headers, Body, PageSize, Objects),
                 reply(Socket, Method, Status, ResponseHeaders, ResponseBody),
-                {Next, [], request_kind(Method, Path, Query, Objects, Next)}
+                {Next, Faults, request_kind(Method, Path, Query, Objects, Next), Status}
         end
     catch
         _:_ ->
             reply(Socket, <<"GET">>, 403, [], error_xml(<<"SignatureDoesNotMatch">>)),
-            {Objects, Faults, other}
+            {Objects, Faults, other, 403}
+    end.
+
+next_fault(_, _, _, _, []) -> none;
+next_fault(_, _, _, _, [Status | Rest]) when is_integer(Status) -> {Status, Rest};
+next_fault(Method, Path, Query, Objects, [{Kind, Status} | Rest]) ->
+    case request_kind(Method, Path, Query, Objects, Objects) of
+        Kind -> {Status, Rest};
+        _ -> none
     end.
 
 request_kind(<<"GET">>, <<"/test-bucket">>, #{<<"list-type">> := <<"2">>, <<"prefix">> := Prefix}, _, _) ->
@@ -109,7 +126,8 @@ owner_only_change(<<"/test-bucket/", Key/binary>>, Before, After) ->
     end.
 
 without_owner(Root) ->
-    Defaults = #{<<"_child_versions">> => #{}, <<"_effect_reservations">> => #{}},
+    Defaults = #{<<"_child_versions">> => #{}, <<"_effect_reservations">> => #{},
+                 <<"_legacy_children_imported">> => false},
     maps:merge(Defaults, maps:remove(<<"_lease_owner">>, Root)).
 
 count_request(Kind, {Count, Lists, Gets, Puts, Claims}) ->
@@ -202,8 +220,10 @@ route(Method, <<"/test-bucket/", Key/binary>>, _, Headers, Body, _, Objects) ->
 route(_, _, _, _, _, _, Objects) ->
     {404, [], error_xml(<<"NoSuchBucket">>), Objects}.
 
-object(Method, _, Existing, _, _, Objects) when Method =:= <<"GET">>; Method =:= <<"HEAD">> ->
+object(Method, _, Existing, Headers, _, Objects) when Method =:= <<"GET">>; Method =:= <<"HEAD">> ->
+    Previous = maps:get(<<"if-none-match">>, Headers, none),
     case Existing of
+        {ok, {_, Previous}} -> {304, [{<<"etag">>, Previous}], <<>>, Objects};
         {ok, {Bytes, Etag}} -> {200, [{<<"etag">>, Etag}], Bytes, Objects};
         error -> {404, [], error_xml(<<"NoSuchKey">>), Objects}
     end;
@@ -234,13 +254,13 @@ list_xml(Query, PageSize, Objects) ->
             [<<"cursor">>, Count] = binary:split(Number, <<"+/=">>),
             binary_to_integer(Count)
     end,
-    EntryMap = maps:fold(fun(Key, {Body, _}, Acc) ->
+    EntryMap = maps:fold(fun(Key, {Body, Etag}, Acc) ->
         Size = byte_size(Prefix),
         case Key of
             <<Prefix:Size/binary, Rest/binary>> ->
                 case Delimiter =/= <<>> andalso binary:split(Rest, Delimiter) of
                     [Dir, _] -> maps:put(<<Prefix/binary, Dir/binary, Delimiter/binary>>, directory, Acc);
-                    _ -> maps:put(Key, byte_size(Body), Acc)
+                    _ -> maps:put(Key, {byte_size(Body), Etag}, Acc)
                 end;
             _ -> Acc
         end
@@ -265,9 +285,10 @@ form_encode_key(Name) ->
     binary:replace(uri_string:quote(Name, "/"), <<"%20">>, <<"+">>, [global]).
 
 entry_xml(Key, directory) -> ["<CommonPrefixes><Prefix>", Key, "</Prefix></CommonPrefixes>"];
-entry_xml(Key, Size) ->
+entry_xml(Key, {Size, Etag}) ->
     ["<Contents><Key>", Key, "</Key><Size>", integer_to_binary(Size),
-     "</Size><LastModified>2026-01-02T03:04:05.123Z</LastModified></Contents>"].
+     "</Size><ETag>", escape(Etag),
+     "</ETag><LastModified>2026-01-02T03:04:05.123Z</LastModified></Contents>"].
 
 escape(Value) ->
     lists:foldl(fun({From, To}, Acc) -> binary:replace(Acc, From, To, [global]) end,
@@ -302,7 +323,9 @@ native_smoke(Bin, Directory) ->
             [LoopId | _] = binary:split(Id, <<"\"">>),
             {Second, SecondUrl} = start_native(Bin, Directory, Env),
             try
+                Before = not_modified(Server),
                 {ok, 200, Record} = web_request(get, SecondUrl ++ "/api/v1/loops/" ++ binary_to_list(LoopId), ""),
+                true = not_modified(Server) =:= Before + 1,
                 {_, _} = binary:match(Record, <<"\"name\":\"Native S3\"">>),
                 false = filelib:is_dir(Directory ++ "/must-not-exist"),
                 io:format("smoke-beamc: S3 fail-fast, readiness and shared native persistence ok~n")

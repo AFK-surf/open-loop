@@ -2130,23 +2130,20 @@ fn run_loop_get(
   args: Dict(String, Dynamic),
 ) -> Result(OpResult, Failure) {
   use id <- result.try(req_string_bounded(args, "id", 96))
-  use loop <- result.try(authorize_loop(ctx, id))
-  use signals <- result.try(
-    store.list_signals(ctx.store, id) |> result.map_error(map_store_error),
+  use snapshot <- result.try(
+    store.get_loop_snapshot(ctx.store, id) |> result.map_error(map_store_error),
   )
-  use suggestions <- result.try(
-    store.list_suggestions(ctx.store, id) |> result.map_error(map_store_error),
+  let loop = store.snapshot_loop(snapshot)
+  use _ <- result.try(case can_access_workspace(ctx, loop.workspace_id) {
+    True -> Ok(Nil)
+    False -> Error(NotFound("resource not found"))
+  })
+  use children <- result.try(
+    store.snapshot_children(ctx.store, snapshot)
+    |> result.map_error(map_store_error),
   )
-  use solutions <- result.try(
-    store.list_solutions(ctx.store, id) |> result.map_error(map_store_error),
-  )
-  use runs <- result.try(
-    store.list_runs(ctx.store, id) |> result.map_error(map_store_error),
-  )
-  use reflections <- result.try(
-    store.list_reflections(ctx.store, id) |> result.map_error(map_store_error),
-  )
-  let recent = signals |> list.reverse |> list.take(200) |> list.reverse
+  let recent =
+    children.signals |> list.reverse |> list.take(200) |> list.reverse
   let gh_connected = ctx.can_merge_repo(loop.workspace_id, loop.repo)
   Ok(OpResult(
     status: 200,
@@ -2155,10 +2152,16 @@ fn run_loop_get(
       #("github_connected", json.bool(gh_connected)),
       #("vcs_mode", json.string(ctx.vcs_mode)),
       #("signals", json.array(recent, model.signal_to_json)),
-      #("suggestions", json.array(suggestions, model.suggestion_to_json)),
-      #("solutions", json.array(solutions, model.solution_to_json)),
-      #("runs", json.array(runs, model.build_run_to_json)),
-      #("reflections", json.array(reflections, model.reflection_to_json)),
+      #(
+        "suggestions",
+        json.array(children.suggestions, model.suggestion_to_json),
+      ),
+      #("solutions", json.array(children.solutions, model.solution_to_json)),
+      #("runs", json.array(children.runs, model.build_run_to_json)),
+      #(
+        "reflections",
+        json.array(children.reflections, model.reflection_to_json),
+      ),
     ]),
   ))
 }

@@ -5,6 +5,8 @@
 import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
+import gleam/erlang/process
+import gleam/int
 import gleam/json.{type Json}
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -18,7 +20,12 @@ pub type Root {
     owner: Option(String),
     children: Dict(String, String),
     effects: Dict(String, Int),
+    legacy_children_imported: Bool,
   )
+}
+
+pub fn new(loop: Loop) -> Root {
+  Root(loop, None, dict.new(), dict.new(), True)
 }
 
 pub fn read(
@@ -37,7 +44,11 @@ pub fn read(
   #(root, object.etag)
 }
 
-fn decoder() -> decode.Decoder(Root) {
+pub fn decoder() -> decode.Decoder(Root) {
+  decoder_for(model.loop_decoder())
+}
+
+pub fn decoder_for(loop_decoder: decode.Decoder(Loop)) -> decode.Decoder(Root) {
   use owner <- decode.optional_field(
     "_lease_owner",
     None,
@@ -53,8 +64,19 @@ fn decoder() -> decode.Decoder(Root) {
     dict.new(),
     decode.dict(decode.string, decode.int),
   )
-  use loop <- decode.then(model.loop_decoder())
-  decode.success(Root(loop:, owner:, children:, effects:))
+  use legacy_children_imported <- decode.optional_field(
+    "_legacy_children_imported",
+    False,
+    decode.bool,
+  )
+  use loop <- decode.then(loop_decoder)
+  decode.success(Root(
+    loop:,
+    owner:,
+    children:,
+    effects:,
+    legacy_children_imported:,
+  ))
 }
 
 pub fn write(
@@ -63,9 +85,14 @@ pub fn write(
   etag: String,
   root: Root,
 ) -> Result(Nil, StorageError) {
+  storage.put_if_match(path, etag, encode(root)) |> result.replace(Nil)
+}
+
+pub fn encode(root: Root) -> BitArray {
   let payload =
     json.object([
       #("_lease_owner", json.nullable(root.owner, json.string)),
+      #("_legacy_children_imported", json.bool(root.legacy_children_imported)),
       #(
         "_child_versions",
         json.dict(root.children, fn(key) { key }, json.string),
@@ -77,7 +104,7 @@ pub fn write(
       ..model.loop_fields(root.loop)
     ])
     |> json.to_string
-  storage.put_if_match(path, etag, <<payload:utf8>>) |> result.replace(Nil)
+  <<payload:utf8>>
 }
 
 pub fn update_loop(root: Root, next: Loop) -> Root {
@@ -105,20 +132,83 @@ pub fn write_child(
   owner: Option(String),
   key: String,
   value: Json,
+  deadline_ms: Int,
 ) -> Result(Nil, StorageError) {
   let payload = json.to_string(value)
-  case read(storage, loop_path), owner {
-    Error(port.NotFound), None | Ok(#(Root(owner: None, ..), _)), None ->
-      storage.write_atomic(key, <<payload:utf8>>) |> result.replace(Nil)
-    Error(error), _ -> Error(error)
-    Ok(#(root, etag)), owner -> {
-      use _ <- result.try(case owner {
-        Some(token) -> check(root, token)
-        None -> Ok(Nil)
+  use #(root, etag) <- result.try(read(storage, loop_path))
+  use _ <- result.try(check_owner(root, owner))
+  use version <- result.try(
+    stage_version(storage, root.loop.id, <<payload:utf8>>),
+  )
+  publish_child(
+    storage,
+    loop_path,
+    owner,
+    key,
+    version,
+    root,
+    etag,
+    deadline_ms,
+    1,
+  )
+}
+
+fn publish_child(
+  storage: Storage,
+  path: String,
+  owner: Option(String),
+  key: String,
+  version: String,
+  root: Root,
+  etag: String,
+  deadline_ms: Int,
+  backoff_ms: Int,
+) -> Result(Nil, StorageError) {
+  use _ <- result.try(within_deadline(deadline_ms))
+  let updated = Root(..root, children: dict.insert(root.children, key, version))
+  case write(storage, path, etag, updated) {
+    Error(port.PreconditionFailed) -> {
+      let remaining = deadline_ms - monotonic_ms()
+      use _ <- result.try(case remaining > 0 {
+        True -> Ok(process.sleep(jitter(int.min(backoff_ms, remaining))))
+        False -> Error(port.PreconditionFailed)
       })
-      use updated <- result.try(stage_child(storage, root, key, payload))
-      write(storage, loop_path, etag, updated)
+      use _ <- result.try(within_deadline(deadline_ms))
+      use #(current, etag) <- result.try(read(storage, path))
+      use _ <- result.try(check_owner(current, owner))
+      // Changes elsewhere in the root can be preserved. A concurrent
+      // version of this child must not be overwritten by a stale retry.
+      case dict.get(current.children, key) == dict.get(root.children, key) {
+        True ->
+          publish_child(
+            storage,
+            path,
+            owner,
+            key,
+            version,
+            current,
+            etag,
+            deadline_ms,
+            int.min(100, backoff_ms * 2),
+          )
+        False -> Error(port.PreconditionFailed)
+      }
     }
+    outcome -> outcome
+  }
+}
+
+fn within_deadline(deadline_ms: Int) -> Result(Nil, StorageError) {
+  case monotonic_ms() < deadline_ms {
+    True -> Ok(Nil)
+    False -> Error(port.PreconditionFailed)
+  }
+}
+
+fn check_owner(root: Root, owner: Option(String)) -> Result(Nil, StorageError) {
+  case owner {
+    Some(token) -> check(root, token)
+    None -> Ok(Nil)
   }
 }
 
@@ -129,10 +219,20 @@ pub fn stage_child(
   key: String,
   payload: String,
 ) -> Result(Root, StorageError) {
-  let version =
-    "loop_versions/" <> root.loop.id <> "/" <> random_hex(16) <> ".json"
-  use _ <- result.map(storage.put_if_none_match(version, <<payload:utf8>>))
+  use version <- result.map(
+    stage_version(storage, root.loop.id, <<payload:utf8>>),
+  )
   Root(..root, children: dict.insert(root.children, key, version))
+}
+
+pub fn stage_version(
+  storage: Storage,
+  loop_id: String,
+  payload: BitArray,
+) -> Result(String, StorageError) {
+  let version = "loop_versions/" <> loop_id <> "/" <> random_hex(16) <> ".json"
+  use _ <- result.map(storage.put_if_none_match(version, payload))
+  version
 }
 
 /// Reserve the attempt before calling a provider. An ambiguous delivery can
@@ -171,3 +271,9 @@ pub fn reserve_effect(
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
+
+@external(erlang, "open_loop_ffi", "monotonic_ms")
+pub fn monotonic_ms() -> Int
+
+@external(erlang, "rand", "uniform")
+fn jitter(up_to: Int) -> Int

@@ -49,7 +49,40 @@ import wisp
 import wisp/simulate
 
 pub fn main() -> Nil {
+  let assert Ok(_) = storage_port.start_cache()
   gleeunit.main()
+}
+
+pub fn exhausted_child_cas_returns_http_conflict_test() {
+  let root = "/tmp/open_loop_test_" <> random_hex(6)
+  let disk = local_fs.new(root)
+  let contested =
+    storage_port.Storage(..disk, put_if_match: fn(_, _, _) {
+      Error(storage_port.PreconditionFailed)
+    })
+  let #(ctx, _) =
+    start_test_replica(
+      contested,
+      broker.local(),
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop = sample_loop()
+  assert store.put_loop(ctx.store, loop) == Ok(loop)
+  let response =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop.id <> "/suggestions",
+      "{\"title\":\"Try A\",\"rationale\":\"r\",\"expected_impact\":\"-50\"}",
+      json_headers(),
+    )
+  assert response.status == 409
+  assert store.list_suggestions(ctx.store, loop.id) == Ok([])
+  let _ = remove_dir_erl(root)
 }
 
 fn sample_loop() -> Loop {
@@ -130,14 +163,13 @@ fn start_test_replica(
   monoid_client: monoid.MonoidClient,
   vcs_provider: vcs.VcsProvider,
 ) -> #(ops.Context, process.Pid) {
-  let store_name = process.new_name("ol_test_store_" <> random_hex(4))
   let ws_name = process.new_name("ol_test_ws_" <> random_hex(4))
   let hub_name = process.new_name("ol_test_hub_" <> random_hex(4))
   let conn_name = process.new_name("ol_test_conn_" <> random_hex(4))
   let sup_name = process.new_name("ol_test_sup_" <> random_hex(4))
   let reg_name = process.new_name("ol_test_reg_" <> random_hex(4))
   let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
-  let st = store.from_name_with_mode(store_name, storage.mode)
+  let assert Ok(st) = store.start_with_storage(storage, None)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name_with_broker(conn_name, broker)
@@ -151,7 +183,6 @@ fn start_test_replica(
     )
   let assert Ok(root) =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised_with_storage(storage, None, store_name))
     |> supervisor.add(workspace.supervised_with_storage(storage, ws_name))
     |> supervisor.add(events.supervised_with_broker(hub_name, broker))
     |> supervisor.add(connector.supervised_with_broker(
@@ -785,15 +816,18 @@ pub fn full_autonomous_monoid_chat_and_auto_merge_test() {
   assert json.parse(pr_body, decode.at(["run", "log_excerpt"], decode.string))
     == Ok(string.repeat("x", 16_384))
 
-  // 8. Fully autonomous AUTO-MERGE: next advance squash-merges PR and enters Reflecting (0 manual merge!)
+  // 8. A scheduled tick or advance auto-merges the PR and enters Reflecting.
   let adv_merge =
     http_req(ctx, ghttp.Post, "/api/v1/loops/" <> loop_id <> "/advance", "", [])
   assert adv_merge.status == 200
   let merge_body = simulate.read_body(adv_merge)
-  assert string.contains(merge_body, "pr_auto_merged")
   let assert Ok(ref_stage) =
     json.parse(merge_body, decode.at(["loop", "stage"], decode.string))
   assert ref_stage == "reflecting"
+  let assert Ok([merged]) = store.list_runs(ctx.store, loop_id)
+  assert merged.id == run_id
+  assert merged.status == "merged"
+  let assert Some(_) = merged.merge_commit_sha
 
   // 9. Monoid Agent measures post-merge metric & submits Reflection -> Converged + chat_archive!
   let sig2 =
@@ -4574,14 +4608,13 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
 
   // Boot test context using workspace-scoped GitHub App VCS provider
   let tmp_dir = "/tmp/open_loop_gh_app_test_" <> int.to_string(auth.now_ms())
-  let store_name = process.new_name("test_gh_store")
   let ws_name = process.new_name("test_gh_ws")
   let hub_name = process.new_name("test_gh_hub")
   let conn_name = process.new_name("test_gh_conn")
   let sup_name = process.new_name("test_gh_sup")
   let reg_name = process.new_name("test_gh_reg")
   let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
-  let st = store.from_name(store_name)
+  let assert Ok(st) = store.start(tmp_dir)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name(conn_name)
@@ -4596,7 +4629,6 @@ pub fn github_app_workspace_isolation_fork_guard_and_manual_policy_test() {
     )
   let assert Ok(_) =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
@@ -5604,14 +5636,13 @@ pub fn github_app_install_without_code_chains_oauth_test() {
 
   let tmp_dir =
     "/tmp/open_loop_gh_oauth_chain_test_" <> int.to_string(auth.now_ms())
-  let store_name = process.new_name("test_gh_chain_store")
   let ws_name = process.new_name("test_gh_chain_ws")
   let hub_name = process.new_name("test_gh_chain_hub")
   let conn_name = process.new_name("test_gh_chain_conn")
   let sup_name = process.new_name("test_gh_chain_sup")
   let reg_name = process.new_name("test_gh_chain_reg")
   let rec_name = process.new_name("open_loop_recommendations" <> random_hex(4))
-  let st = store.from_name(store_name)
+  let assert Ok(st) = store.start(tmp_dir)
   let ws_store = workspace.from_name(ws_name)
   let hub = events.from_name(hub_name)
   let conn_hub = connector.from_name(conn_name)
@@ -5626,7 +5657,6 @@ pub fn github_app_install_without_code_chains_oauth_test() {
     )
   let assert Ok(_) =
     supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(store.supervised(tmp_dir, store_name))
     |> supervisor.add(workspace.supervised(tmp_dir, ws_name))
     |> supervisor.add(events.supervised(hub_name))
     |> supervisor.add(connector.supervised(tmp_dir, conn_name))
@@ -6981,7 +7011,7 @@ pub fn ha_discovery_skips_foreign_leases_and_idle_loop_puts_test() {
     })
   list.each(ids, fn(id) {
     let loop = Loop(..sample_loop(), id:, cadence_ms: 60_000)
-    assert store.put_loop(seed.data, loop) == Ok(loop)
+    assert store.put_loop(seed, loop) == Ok(loop)
     let assert Ok(lease.Acquired(_)) = lease.acquire(owner, id, lease.ttl_ms)
   })
   let #(_, root) =
@@ -7001,10 +7031,9 @@ pub fn ha_discovery_skips_foreign_leases_and_idle_loop_puts_test() {
     150,
   )
   let #(next_lists, next_gets, next_puts, _) = s3_loopback.loop_requests(s3)
-  // The first or last LIST can straddle a counter sample. Each complete
-  // store.list_loops still loads one root per Loop until listing uses ETags.
+  // LIST calls can straddle a counter sample. Warm roots use their LIST ETags.
   assert next_lists >= lists + 3
-  assert next_gets - gets <= { next_lists - lists + 1 } * list.length(ids)
+  assert next_gets == gets
   assert redis_mock.lease_requests(redis).1 == attempts
   assert next_puts == puts
 
@@ -7034,12 +7063,15 @@ pub fn worker_timeout_reports_unknown_and_does_not_replay_committed_signal_test(
   let #(s3, endpoint) = s3_loopback.start(100)
   let storage = s3_loopback.storage(endpoint, "timeout")
   let writing = process.new_subject()
+  let committed = process.new_subject()
   let storage =
     storage_port.Storage(..storage, put_if_match: fn(path, etag, body) {
       let release = process.new_subject()
       process.send(writing, release)
       let assert Ok(Nil) = process.receive(release, 4000)
-      storage.put_if_match(path, etag, body)
+      let outcome = storage.put_if_match(path, etag, body)
+      process.send(committed, outcome)
+      outcome
     })
   let #(ctx, root) =
     start_test_replica(
@@ -7084,6 +7116,7 @@ pub fn worker_timeout_reports_unknown_and_does_not_replay_committed_signal_test(
     "\"code\":\"outcome_unknown\"",
   )
   process.send(release, Nil)
+  let assert Ok(Ok(_)) = process.receive(committed, 2000)
   let assert Ok(signals) = store.list_signals(ctx.store, loop.id)
   assert list.length(signals) == 1
   stop_replica(root)
@@ -7156,7 +7189,7 @@ pub fn ha_dependency_failure_and_handoff_deadline_are_retryable_test() {
     )
   }
 
-  s3_loopback.fail_next(s3, 4, 503)
+  s3_loopback.fail_next_loop_get(s3, 4, 503)
   assert_unavailable(post(ctx))
 
   let assert Ok(lease.Acquired(held)) =

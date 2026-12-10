@@ -110,7 +110,7 @@ pub fn s3_xml_list_and_error_test() {
     <> "<LastModified>1970-01-01T00:00:01.234Z</LastModified></Contents>"
     <> "<CommonPrefixes><Prefix>some/&#x3b2;/</Prefix></CommonPrefixes></ListBucketResult>"
   let assert Ok(page) = s3_xml.parse_list(data)
-  assert page.objects == [s3_xml.Object("some/a&b<☃", 24, 1234)]
+  assert page.objects == [s3_xml.Object("some/a&b<☃", 24, 1234, None)]
   assert page.prefixes == ["some/β/"]
   assert page.next == Some("abc+/=&A")
   assert !page.url_encoded
@@ -191,6 +191,188 @@ pub fn s3_signature_rejection_and_retry_test() {
     == Error(port.IoError("S3 HTTP 429"))
   assert s3_loopback.requests(server) == before + 1
   assert storage.read_object("new.json") == Error(port.NotFound)
+  s3_loopback.stop(server)
+}
+
+pub fn s3_cached_reads_revalidate_and_reuse_list_etags_test() {
+  let #(server, endpoint) = s3_loopback.start(1)
+  let replica = s3_loopback.storage(endpoint, "cache")
+  let other = s3_loopback.storage(endpoint, "cache")
+  let assert Ok(st) = store.start_with_storage(replica, None)
+  let loop = sample_loop("ws_local")
+  let next = model.Loop(..loop, id: "loop_second")
+  assert store.put_loop(st, loop) == Ok(loop)
+  assert store.put_loop(st, next) == Ok(next)
+  let before = s3_loopback.requests(server)
+  let hits = s3_loopback.not_modified(server)
+  assert store.get_loop(st, loop.id) == Ok(loop)
+  assert s3_loopback.requests(server) == before + 1
+  assert s3_loopback.not_modified(server) == hits + 1
+
+  let before = s3_loopback.requests(server)
+  assert store.list_loops(st) == Ok([loop, next])
+  assert s3_loopback.requests(server) == before + 2
+
+  let changed = model.Loop(..loop, current_value: 15)
+  let path = "loops/" <> loop.id <> ".json"
+  let assert Ok(original) = other.read_object(path)
+  let raw = json.to_string(model.loop_to_json(changed))
+  let assert Ok(_) = other.put_if_match(path, original.etag, <<raw:utf8>>)
+  let before = s3_loopback.requests(server)
+  assert store.list_loops(st) == Ok([changed, next])
+  assert s3_loopback.requests(server) == before + 3
+  let before = s3_loopback.requests(server)
+  let hits = s3_loopback.not_modified(server)
+  assert store.get_loop(st, loop.id) == Ok(changed)
+  assert s3_loopback.requests(server) == before + 1
+  assert s3_loopback.not_modified(server) == hits + 1
+
+  let latest = model.Loop(..changed, current_value: 11)
+  let raw = json.to_string(model.loop_to_json(latest))
+  let assert Ok(_) = other.write_atomic(path, <<raw:utf8>>)
+  assert store.get_loop(st, loop.id) == Ok(latest)
+  s3_loopback.stop(server)
+}
+
+pub fn concurrent_replace_publishes_only_winning_children_test() {
+  let root = "/tmp/open-loop-storage-" <> random_hex(12)
+  let assert Ok(st) = store.start(root)
+  let loop = sample_loop("ws_local")
+  assert store.put_loop(st, loop) == Ok(loop)
+  let signal = fn(id, value) {
+    model.Signal(
+      id,
+      loop.id,
+      "manual",
+      "Observed",
+      Some(value),
+      dict.new(),
+      "info",
+      1,
+    )
+  }
+  let a = signal("signal_a", 15)
+  let b = signal("signal_b", 11)
+  let results = process.new_subject()
+  let ready = process.new_subject()
+  list.each([a, b], fn(child) {
+    let _ =
+      process.spawn(fn() {
+        let assert Ok(previous) = store.get_loop(st, loop.id)
+        let gate = process.new_subject()
+        process.send(ready, gate)
+        let assert Ok(Nil) = process.receive(gate, 2000)
+        let assert Some(current_value) = child.metric_value
+        let next = model.Loop(..previous, current_value:)
+        let outcome =
+          store.replace_loop(st, previous, next, [store.signal_write(child)])
+        process.send(results, #(child, outcome))
+      })
+    Nil
+  })
+  let assert Ok(first_gate) = process.receive(ready, 2000)
+  let assert Ok(second_gate) = process.receive(ready, 2000)
+  process.send(first_gate, Nil)
+  process.send(second_gate, Nil)
+  let assert Ok(first) = process.receive(results, 2000)
+  let assert Ok(second) = process.receive(results, 2000)
+  assert exactly_one_success(
+    first.1,
+    second.1,
+    store.Conflict("stored record has changed"),
+  )
+  let winner = case first.1 {
+    Ok(_) -> first
+    Error(_) -> second
+  }
+  assert store.get_loop(st, loop.id) == winner.1
+  assert store.list_signals(st, loop.id) == Ok([winner.0])
+  let _ = remove_root(root)
+}
+
+pub fn standalone_child_preserves_a_concurrent_root_update_test() {
+  let root = "/tmp/open-loop-storage-" <> random_hex(12)
+  let disk = local_fs.new(root)
+  let loop = sample_loop("ws_local")
+  let edited = model.Loop(..loop, name: "Changed concurrently")
+  let edit = process.new_subject()
+  let storage =
+    port.Storage(..disk, put_if_match: fn(path, etag, bytes) {
+      case process.receive(edit, 0) {
+        Ok(name) -> {
+          let raw =
+            json.to_string(model.loop_to_json(model.Loop(..loop, name:)))
+          let assert Ok(_) = disk.put_if_match(path, etag, <<raw:utf8>>)
+          Nil
+        }
+        Error(Nil) -> Nil
+      }
+      disk.put_if_match(path, etag, bytes)
+    })
+  let assert Ok(st) = store.start_with_storage(storage, None)
+  assert store.put_loop(st, loop) == Ok(loop)
+  let signal =
+    model.Signal(
+      "signal_fixture",
+      loop.id,
+      "manual",
+      "Observed",
+      Some(15),
+      dict.new(),
+      "info",
+      1,
+    )
+  list.each(
+    ["First", "Second", "Third", "Fourth", "Fifth", edited.name],
+    fn(name) { process.send(edit, name) },
+  )
+  assert store.put_signal(st, signal) == Ok(signal)
+  assert store.get_loop(st, loop.id) == Ok(edited)
+  assert store.list_signals(st, loop.id) == Ok([signal])
+  let _ = remove_root(root)
+}
+
+pub fn migrated_and_new_loop_snapshots_skip_legacy_lists_test() {
+  let #(server, endpoint) = s3_loopback.start(10)
+  let storage = s3_loopback.storage(endpoint, "legacy-children")
+  let legacy = sample_loop("ws_local")
+  let raw = json.to_string(model.loop_to_json(legacy))
+  let assert Ok(_) =
+    storage.write_atomic("loops/" <> legacy.id <> ".json", <<raw:utf8>>)
+  let signal = fn(id, loop_id) {
+    model.Signal(
+      id,
+      loop_id,
+      "manual",
+      "Observed",
+      Some(15),
+      dict.new(),
+      "info",
+      1,
+    )
+  }
+  let legacy_signal = signal("legacy_signal", legacy.id)
+  let raw = json.to_string(model.signal_to_json(legacy_signal))
+  let assert Ok(_) =
+    storage.write_atomic("signals/" <> legacy.id <> "/legacy_signal.json", <<
+      raw:utf8,
+    >>)
+  let assert Ok(st) = store.start_with_storage(storage, None)
+  let new = model.Loop(..legacy, id: "loop_new")
+  let new_signal = signal("new_signal", new.id)
+  assert store.put_loop(st, new) == Ok(new)
+  assert store.put_signal(st, new_signal) == Ok(new_signal)
+
+  list.each([#(legacy, legacy_signal), #(new, new_signal)], fn(pair) {
+    let #(loop, signal) = pair
+    let before = s3_loopback.requests(server)
+    let hits = s3_loopback.not_modified(server)
+    let assert Ok(snapshot) = store.get_loop_snapshot(st, loop.id)
+    let assert Ok(children) = store.snapshot_children(st, snapshot)
+    assert children.signals == [signal]
+    assert s3_loopback.requests(server) == before + 1
+    assert s3_loopback.not_modified(server) == hits + 1
+  })
   s3_loopback.stop(server)
 }
 
@@ -307,7 +489,7 @@ pub fn dual_instance_s3_ssot_test() {
   ))
 
   let loop = sample_loop(team.id)
-  assert store.put_loop(sa.data, loop) == Ok(loop)
+  assert store.put_loop(sa, loop) == Ok(loop)
   let signal =
     model.Signal(
       "signal_fixture",
@@ -319,22 +501,18 @@ pub fn dual_instance_s3_ssot_test() {
       "info",
       1,
     )
-  assert store.put_signal(sa.data, signal) == Ok(signal)
-  assert store.list_signals(sb.data, loop.id) == Ok([signal])
-  assert store.health(sb.data).storage_mode == "s3"
-  let assert Ok(#(left, old)) = store.get_loop_with_etag(sa.data, loop.id)
-  let assert Ok(#(right, same)) = store.get_loop_with_etag(sb.data, loop.id)
+  assert store.put_signal(sa, signal) == Ok(signal)
+  assert store.list_signals(sb, loop.id) == Ok([signal])
+  assert store.health(sb).storage_mode == "s3"
+  let assert Ok(#(left, old)) = store.get_loop_with_etag(sa, loop.id)
+  let assert Ok(#(right, same)) = store.get_loop_with_etag(sb, loop.id)
   assert old == same
   let results = process.new_subject()
   let _ =
     process.spawn(fn() {
       process.send(
         results,
-        store.put_loop_if_match(
-          sa.data,
-          model.Loop(..left, current_value: 15),
-          old,
-        ),
+        store.put_loop_if_match(sa, model.Loop(..left, current_value: 15), old),
       )
     })
   let _ =
@@ -342,7 +520,7 @@ pub fn dual_instance_s3_ssot_test() {
       process.send(
         results,
         store.put_loop_if_match(
-          sb.data,
+          sb,
           model.Loop(..right, current_value: 16),
           same,
         ),
@@ -359,9 +537,9 @@ pub fn dual_instance_s3_ssot_test() {
     Ok(w) -> Ok(w)
     Error(_) -> second
   }
-  assert store.get_loop(sa.data, loop.id) == winner
+  assert store.get_loop(sa, loop.id) == winner
   let assert Ok(next) =
-    store.update_loop_cas(sb.data, loop.id, fn(w) {
+    store.update_loop_cas(sb, loop.id, fn(w) {
       Ok(model.Loop(..w, current_value: 10))
     })
   assert next.current_value == 10

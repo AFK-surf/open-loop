@@ -10,7 +10,7 @@ import gleam/result
 import gleam/string
 import gleam/uri
 import open_loop/storage/port.{
-  type Storage, type StorageError, Entry, Storage, StoredObject,
+  type Storage, type StorageError, Entry, StoredObject,
 }
 import open_loop/storage/s3_sigv4.{type Credentials, Credentials, Request}
 import open_loop/storage/s3_xml
@@ -149,26 +149,34 @@ pub fn new(config: Config) -> Result(Storage, String) {
       region: config.region,
       credentials: config.credentials,
     )
-  Ok(Storage(
+  Ok(port.new(
     mode: "s3",
     list: fn(path) { list_directory(client, path) },
-    read_object: fn(path) {
-      use _ <- result.try(port.validate(path))
+    read: fn(path, previous) {
+      let conditions = case previous {
+        None -> []
+        Some(previous) -> [#("if-none-match", previous)]
+      }
       use response <- result.try(
-        send(client, Get, Some(key(client, path)), [], [], <<>>),
+        send(client, Get, Some(key(client, path)), [], conditions, <<>>),
       )
-      use etag <- result.map(etag(response))
-      StoredObject(bytes: response.body, etag:)
+      case response.status {
+        304 -> Ok(None)
+        _ -> {
+          use etag <- result.map(etag(response))
+          Some(StoredObject(bytes: response.body, etag:))
+        }
+      }
     },
-    write_atomic: fn(path, bytes) { put(client, path, [], bytes) },
-    put_if_match: fn(path, expected, bytes) {
-      put(client, path, [#("if-match", expected)], bytes)
-    },
-    put_if_none_match: fn(path, bytes) {
-      put(client, path, [#("if-none-match", "*")], bytes)
+    write: fn(path, condition, bytes) {
+      let conditions = case condition {
+        port.Overwrite -> []
+        port.Match(etag) -> [#("if-match", etag)]
+        port.Absent -> [#("if-none-match", "*")]
+      }
+      put(client, path, conditions, bytes)
     },
     delete: fn(path) {
-      use _ <- result.try(port.validate(path))
       let object = Some(key(client, path))
       // DeleteObject is idempotent and by itself reports success for missing keys.
       use _ <- result.try(send(client, Head, object, [], [], <<>>))
@@ -201,7 +209,6 @@ fn put(
   conditions: List(#(String, String)),
   bytes: BitArray,
 ) -> Result(String, StorageError) {
-  use _ <- result.try(port.validate(path))
   use response <- result.try(send(
     client,
     Put,
@@ -262,12 +269,19 @@ fn list_all(
         is_dir: False,
         size: object.size,
         mtime_ms: object.mtime_ms,
+        etag: object.etag,
       )
     })
   let directories =
     list.filter_map(page.prefixes, fn(raw) {
       use child <- result.map(child_name(raw, prefix, True, page.url_encoded))
-      Entry(path: path <> "/" <> child, is_dir: True, size: 0, mtime_ms: 0)
+      Entry(
+        path: path <> "/" <> child,
+        is_dir: True,
+        size: 0,
+        mtime_ms: 0,
+        etag: None,
+      )
     })
   let entries = list.append(files, list.append(directories, entries))
   case page.next {
@@ -386,8 +400,9 @@ fn send(
       headers: conditions,
       payload_hash: s3_sigv4.hash(body),
     )
+  let conditional_write = method == Put && conditions != []
   use response <- result.try(
-    attempt(conditions == [], retry_count, initial_backoff_ms, fn() {
+    attempt(!conditional_write, retry_count, initial_backoff_ms, fn() {
       let headers =
         s3_sigv4.sign(request, client.credentials, client.region, amz_date())
       http_request(
@@ -397,12 +412,14 @@ fn send(
         body,
         connect_timeout_ms,
         request_timeout_ms,
+        port.read_concurrency,
       )
     }),
   )
   case response.status {
     status if status >= 200 && status < 300 -> Ok(response)
-    _ -> Error(http_error(response, conditions != []))
+    304 if method == Get && conditions != [] -> Ok(response)
+    _ -> Error(http_error(response, conditional_write))
   }
 }
 
@@ -458,6 +475,7 @@ fn http_request(
   body: BitArray,
   connect_ms: Int,
   request_ms: Int,
+  max_sessions: Int,
 ) -> Result(#(Int, List(#(String, String)), BitArray), Nil)
 
 @external(erlang, "open_loop_s3_ffi", "amz_date")
