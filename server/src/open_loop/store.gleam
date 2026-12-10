@@ -1,7 +1,7 @@
 //// Durable JSON records, with I/O performed by each caller.
 
 import gleam/bit_array
-import gleam/dict.{type Dict}
+import gleam/dict
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json.{type Json}
 import gleam/list
@@ -19,6 +19,17 @@ import open_loop/storage/port.{type Entry, type Storage, type StorageError}
 
 /// Minimum interval between readiness probes.
 const health_probe_ttl_ms = 5000
+
+// Keep contention retries within the shortest worker request budget.
+const child_write_budget_ms = 3000
+
+const child_directories = [
+  "signals",
+  "suggestions",
+  "solutions",
+  "runs",
+  "reflections",
+]
 
 pub opaque type Store {
   Store(
@@ -161,8 +172,7 @@ fn migrate_loop(
     storage.read_listed(entry) |> result.map_error(storage_error),
   )
   case decode_object(object.bytes, model.loop_decoder()) {
-    Ok(loop) if loop.schema_version >= model.current_schema_version -> Ok(False)
-    Ok(loop) -> upgrade_loop(storage, path, object.etag, loop)
+    Ok(loop) -> upgrade_loop(storage, path, object, loop)
     Error(_) -> {
       let target = case legacy_workspace {
         Some(workspace_id) if workspace_id != "" -> workspace_id
@@ -177,7 +187,7 @@ fn migrate_loop(
             _, Paused | _, Converged | _, Exhausted -> loop
             _, stage -> Loop(..loop, stage: Paused, paused_from: Some(stage))
           }
-          upgrade_loop(storage, path, object.etag, loop)
+          upgrade_loop(storage, path, object, loop)
         }
         Error(_) -> {
           use _ <- result.try(
@@ -209,16 +219,75 @@ fn migrate_loop(
 fn upgrade_loop(
   storage: Storage,
   path: String,
-  etag: String,
+  object: port.StoredObject,
   loop: Loop,
 ) -> Result(Bool, StoreError) {
-  let upgraded = Loop(..loop, schema_version: model.current_schema_version)
-  let payload = json.to_string(model.loop_to_json(upgraded))
-  use _ <- result.map(
-    storage.put_if_match(path, etag, <<payload:utf8>>)
-    |> result.map_error(storage_error),
-  )
-  True
+  use root <- result.try(decode_object(
+    object.bytes,
+    loop_fence.decoder_for(decode.success(loop)),
+  ))
+  let migrated = loop.schema_version < model.current_schema_version
+  case root.legacy_children_imported && !migrated {
+    True -> Ok(False)
+    False -> {
+      use root <- result.try(import_legacy_children(storage, path, root))
+      let upgraded = case migrated {
+        True -> Loop(..loop, schema_version: model.current_schema_version)
+        False -> loop
+      }
+      use _ <- result.map(
+        loop_fence.write(
+          storage,
+          path,
+          object.etag,
+          loop_fence.Root(..root, loop: upgraded),
+        )
+        |> result.map_error(storage_error),
+      )
+      migrated
+    }
+  }
+}
+
+fn import_legacy_children(
+  storage: Storage,
+  path: String,
+  root: loop_fence.Root,
+) -> Result(loop_fence.Root, StoreError) {
+  use expected_path <- result.try(loop_path(root.loop.id))
+  use _ <- result.try(case expected_path == path {
+    True -> Ok(Nil)
+    False -> Error(DecodeError("Loop identifier does not match its key"))
+  })
+  case root.legacy_children_imported {
+    True -> Ok(root)
+    False -> {
+      use children <- result.map(
+        list.try_fold(child_directories, root.children, fn(children, directory) {
+          use files <- result.try(json_entries(
+            storage,
+            directory <> "/" <> root.loop.id,
+          ))
+          list.try_fold(files, children, fn(children, entry) {
+            case dict.has_key(children, entry.path) {
+              True -> Ok(children)
+              False -> {
+                use object <- result.try(
+                  storage.read_listed(entry) |> result.map_error(storage_error),
+                )
+                use version <- result.map(
+                  loop_fence.stage_version(storage, root.loop.id, object.bytes)
+                  |> result.map_error(storage_error),
+                )
+                dict.insert(children, entry.path, version)
+              }
+            }
+          })
+        }),
+      )
+      loop_fence.Root(..root, children:, legacy_children_imported: True)
+    }
+  }
 }
 
 pub fn start_with_storage(
@@ -453,8 +522,8 @@ pub fn list_loops(store: Store) -> Result(List(Loop), StoreError) {
 
 fn create_loop(storage: Storage, loop: Loop) -> Result(Loop, StoreError) {
   use path <- result.try(loop_path(loop.id))
-  let payload = json.to_string(model.loop_to_json(loop))
-  case storage.put_if_none_match(path, <<payload:utf8>>), storage.mode {
+  let payload = loop_fence.new(loop) |> loop_fence.encode
+  case storage.put_if_none_match(path, payload), storage.mode {
     Error(port.PreconditionFailed), "local" -> {
       // Local callers historically use put_loop to replace an existing Loop.
       use #(root, etag) <- result.try(read_root(storage, path))
@@ -495,6 +564,7 @@ fn write_child(
     store.owner,
     directory <> "/" <> loop_id <> "/" <> safe_id <> ".json",
     encode(value),
+    loop_fence.monotonic_ms() + child_write_budget_ms,
   )
   |> result.map_error(storage_error)
   |> result.replace(value)
@@ -573,32 +643,40 @@ fn list_children(
   decoder: Decoder(a),
 ) -> Result(List(a), StoreError) {
   use path <- result.try(loop_path(loop_id))
-  let children = case read_root(storage, path) {
-    Ok(#(root, _)) -> Ok(root.children)
-    Error(NotFound) -> Ok(dict.new())
+  use root <- result.try(case read_root(storage, path) {
+    Ok(#(root, _)) -> Ok(Some(root))
+    Error(NotFound) -> Ok(None)
     Error(error) -> Error(error)
-  }
-  use children <- result.try(children)
-  read_children(storage, directory <> "/" <> loop_id, children, decoder)
+  })
+  read_children(storage, directory <> "/" <> loop_id, root, decoder)
 }
 
 fn read_children(
   storage: Storage,
   directory: String,
-  children: Dict(String, String),
+  root: Option(loop_fence.Root),
   decoder: Decoder(a),
 ) -> Result(List(a), StoreError) {
   let paths = {
-    use legacy <- result.map(json_entries(storage, directory))
-    let from_root =
-      dict.filter(children, fn(path, _) {
-        string.starts_with(path, directory <> "/")
-      })
-      |> dict.map_values(fn(_, version) { Version(version) })
-    let legacy =
-      list.map(legacy, fn(entry) { #(entry.path, Listed(entry)) })
-      |> dict.from_list
-    dict.merge(legacy, from_root)
+    let from_root = case root {
+      Some(root) ->
+        dict.filter(root.children, fn(path, _) {
+          string.starts_with(path, directory <> "/")
+        })
+        |> dict.map_values(fn(_, version) { Version(version) })
+      None -> dict.new()
+    }
+    use children <- result.map(case root {
+      Some(root) if root.legacy_children_imported -> Ok(from_root)
+      _ -> {
+        use legacy <- result.map(json_entries(storage, directory))
+        let legacy =
+          list.map(legacy, fn(entry) { #(entry.path, Listed(entry)) })
+          |> dict.from_list
+        dict.merge(legacy, from_root)
+      }
+    })
+    children
     |> dict.to_list
     |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
     |> list.map(fn(entry) { entry.1 })
@@ -627,36 +705,36 @@ pub fn snapshot_children(
   snapshot: LoopSnapshot,
 ) -> Result(LoopChildren, StoreError) {
   let id = snapshot.id
-  let children = snapshot.root.children
+  let root = Some(snapshot.root)
   let storage = store.storage
   use signals <- result.try(read_children(
     storage,
     "signals/" <> id,
-    children,
+    root,
     model.signal_decoder(),
   ))
   use suggestions <- result.try(read_children(
     storage,
     "suggestions/" <> id,
-    children,
+    root,
     model.suggestion_decoder(),
   ))
   use solutions <- result.try(read_children(
     storage,
     "solutions/" <> id,
-    children,
+    root,
     model.solution_decoder(),
   ))
   use runs <- result.try(read_children(
     storage,
     "runs/" <> id,
-    children,
+    root,
     model.build_run_decoder(),
   ))
   use reflections <- result.map(read_children(
     storage,
     "reflections/" <> id,
-    children,
+    root,
     model.reflection_decoder(),
   ))
   LoopChildren(signals:, suggestions:, solutions:, runs:, reflections:)

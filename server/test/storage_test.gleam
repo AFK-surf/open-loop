@@ -3,7 +3,7 @@ import gleam/dict
 import gleam/erlang/process
 import gleam/json
 import gleam/list
-import gleam/option.{type Option, None, Some}
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import open_loop/model
@@ -299,8 +299,9 @@ pub fn standalone_child_preserves_a_concurrent_root_update_test() {
   let storage =
     port.Storage(..disk, put_if_match: fn(path, etag, bytes) {
       case process.receive(edit, 0) {
-        Ok(Nil) -> {
-          let raw = json.to_string(model.loop_to_json(edited))
+        Ok(name) -> {
+          let raw =
+            json.to_string(model.loop_to_json(model.Loop(..loop, name:)))
           let assert Ok(_) = disk.put_if_match(path, etag, <<raw:utf8>>)
           Nil
         }
@@ -321,67 +322,59 @@ pub fn standalone_child_preserves_a_concurrent_root_update_test() {
       "info",
       1,
     )
-  process.send(edit, Nil)
+  list.each(
+    ["First", "Second", "Third", "Fourth", "Fifth", edited.name],
+    fn(name) { process.send(edit, name) },
+  )
   assert store.put_signal(st, signal) == Ok(signal)
   assert store.get_loop(st, loop.id) == Ok(edited)
   assert store.list_signals(st, loop.id) == Ok([signal])
   let _ = remove_root(root)
 }
 
-pub fn object_cache_evicts_at_capacity_test() {
-  let cache = small_cache(2)
-  let object = fn(key) { port.StoredObject(bit_array.from_string(key), key) }
-  let read = fn(key, _) { Ok(Some(object(key))) }
-  list.each(["one", "two", "three"], fn(key) {
-    assert cached_read(cache, key, None, read) == Ok(object(key))
+pub fn migrated_and_new_loop_snapshots_skip_legacy_lists_test() {
+  let #(server, endpoint) = s3_loopback.start(10)
+  let storage = s3_loopback.storage(endpoint, "legacy-children")
+  let legacy = sample_loop("ws_local")
+  let raw = json.to_string(model.loop_to_json(legacy))
+  let assert Ok(_) =
+    storage.write_atomic("loops/" <> legacy.id <> ".json", <<raw:utf8>>)
+  let signal = fn(id, loop_id) {
+    model.Signal(
+      id,
+      loop_id,
+      "manual",
+      "Observed",
+      Some(15),
+      dict.new(),
+      "info",
+      1,
+    )
+  }
+  let legacy_signal = signal("legacy_signal", legacy.id)
+  let raw = json.to_string(model.signal_to_json(legacy_signal))
+  let assert Ok(_) =
+    storage.write_atomic("signals/" <> legacy.id <> "/legacy_signal.json", <<
+      raw:utf8,
+    >>)
+  let assert Ok(st) = store.start_with_storage(storage, None)
+  let new = model.Loop(..legacy, id: "loop_new")
+  let new_signal = signal("new_signal", new.id)
+  assert store.put_loop(st, new) == Ok(new)
+  assert store.put_signal(st, new_signal) == Ok(new_signal)
+
+  list.each([#(legacy, legacy_signal), #(new, new_signal)], fn(pair) {
+    let #(loop, signal) = pair
+    let before = s3_loopback.requests(server)
+    let hits = s3_loopback.not_modified(server)
+    let assert Ok(snapshot) = store.get_loop_snapshot(st, loop.id)
+    let assert Ok(children) = store.snapshot_children(st, snapshot)
+    assert children.signals == [signal]
+    assert s3_loopback.requests(server) == before + 1
+    assert s3_loopback.not_modified(server) == hits + 1
   })
-  assert table_info(cache.0, Size) == 2
+  s3_loopback.stop(server)
 }
-
-pub fn object_cache_releases_a_dead_reader_test() {
-  let cache = small_cache(2)
-  let entered = process.new_subject()
-  let reader =
-    process.spawn_unlinked(fn() {
-      cached_read(cache, "same", None, fn(_, _) {
-        process.send(entered, Nil)
-        process.sleep_forever()
-        Error(port.NotFound)
-      })
-    })
-  let assert Ok(Nil) = process.receive(entered, 2000)
-  let finished = process.new_subject()
-  let object = port.StoredObject(<<"body":utf8>>, "etag")
-  let _ =
-    process.spawn(fn() {
-      let outcome =
-        cached_read(cache, "same", None, fn(_, _) { Ok(Some(object)) })
-      process.send(finished, outcome)
-    })
-  process.kill(reader)
-  assert process.receive(finished, 2000) == Ok(Ok(object))
-}
-
-type CacheTable
-
-type TableInfo {
-  Size
-}
-
-@external(erlang, "open_loop_storage_cache", "new")
-fn small_cache(capacity: Int) -> #(CacheTable, process.Pid)
-
-@external(erlang, "open_loop_storage_cache", "read")
-fn cached_read(
-  cache: #(CacheTable, process.Pid),
-  path: String,
-  etag: Option(String),
-  read: fn(String, Option(String)) ->
-    Result(Option(port.StoredObject), port.StorageError),
-) -> Result(port.StoredObject, port.StorageError)
-
-@external(erlang, "ets", "info")
-fn table_info(table: CacheTable, info: TableInfo) -> Int
 
 pub fn local_storage_path_etag_and_cas_test() {
   let root = "/tmp/open-loop-storage-" <> random_hex(12)

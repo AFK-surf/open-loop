@@ -5,6 +5,7 @@
     web_asset/2,
     web_asset_from_dir/3,
     now_ms/0,
+    monotonic_ms/0,
     random_hex/1,
     ensure_dir/1,
     write_atomic/2,
@@ -30,6 +31,9 @@ version() ->
 
 now_ms() ->
     erlang:system_time(millisecond).
+
+monotonic_ms() ->
+    erlang:monotonic_time(millisecond).
 
 random_hex(Bytes) ->
     binary:encode_hex(crypto:strong_rand_bytes(Bytes), lowercase).

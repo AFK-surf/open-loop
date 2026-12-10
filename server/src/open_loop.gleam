@@ -27,6 +27,7 @@ import open_loop/recommendations
 import open_loop/registry
 import open_loop/smoke
 import open_loop/storage/config as storage_config
+import open_loop/storage/port as storage_port
 import open_loop/store
 import open_loop/vcs
 import open_loop/worker
@@ -302,7 +303,7 @@ fn start_server() -> Nil {
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
   // Single-root OTP RestForOne supervision tree:
-  //   [broker] -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
+  //   [broker] -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist -> cache
   let root = supervisor.new(supervisor.RestForOne)
   let root = case broker_config {
     broker_config.Local -> root
@@ -346,6 +347,8 @@ fn start_server() -> Nil {
       |> mist.port(port)
       |> mist.supervised,
     )
+    // Restart the cache independently of all callers.
+    |> supervisor.add(storage_port.cache_supervised())
     |> supervisor.start
   {
     Ok(started) -> {

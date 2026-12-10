@@ -2,6 +2,8 @@
 
 import gleam/list
 import gleam/option.{type Option, None}
+import gleam/otp/actor
+import gleam/otp/supervision
 import gleam/result
 import gleam/string
 
@@ -67,7 +69,7 @@ pub fn new(
   mkdir_p mkdir_p: fn(String) -> Result(Nil, StorageError),
   test_connection test_connection: fn() -> Result(String, StorageError),
 ) -> Storage {
-  let cache = new_cache(8192)
+  let cache = new_cache()
   let put = fn(path, condition, bytes) {
     use _ <- result.try(validate(path))
     write_cached(cache, path, bytes, fn() { write(path, condition, bytes) })
@@ -97,8 +99,15 @@ pub fn new(
 
 type Cache
 
+pub fn cache_supervised() -> supervision.ChildSpecification(Nil) {
+  supervision.worker(start_cache)
+}
+
+@external(erlang, "open_loop_storage_cache", "start")
+pub fn start_cache() -> Result(actor.Started(Nil), actor.StartError)
+
 @external(erlang, "open_loop_storage_cache", "new")
-fn new_cache(capacity: Int) -> Cache
+fn new_cache() -> Cache
 
 @external(erlang, "open_loop_storage_cache", "read")
 fn read_cached(

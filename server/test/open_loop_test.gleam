@@ -49,7 +49,40 @@ import wisp
 import wisp/simulate
 
 pub fn main() -> Nil {
+  let assert Ok(_) = storage_port.start_cache()
   gleeunit.main()
+}
+
+pub fn exhausted_child_cas_returns_http_conflict_test() {
+  let root = "/tmp/open_loop_test_" <> random_hex(6)
+  let disk = local_fs.new(root)
+  let contested =
+    storage_port.Storage(..disk, put_if_match: fn(_, _, _) {
+      Error(storage_port.PreconditionFailed)
+    })
+  let #(ctx, _) =
+    start_test_replica(
+      contested,
+      broker.local(),
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop = sample_loop()
+  assert store.put_loop(ctx.store, loop) == Ok(loop)
+  let response =
+    http_req(
+      ctx,
+      ghttp.Post,
+      "/api/v1/loops/" <> loop.id <> "/suggestions",
+      "{\"title\":\"Try A\",\"rationale\":\"r\",\"expected_impact\":\"-50\"}",
+      json_headers(),
+    )
+  assert response.status == 409
+  assert store.list_suggestions(ctx.store, loop.id) == Ok([])
+  let _ = remove_dir_erl(root)
 }
 
 fn sample_loop() -> Loop {
