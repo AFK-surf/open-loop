@@ -7,6 +7,7 @@ import sys
 CI = ".github/workflows/ci.yml"
 DEPLOY = ".github/workflows/deploy.yml"
 LANES = "scripts/ci-lanes.sh"
+LINTER = "scripts/ci-policy/pion-check-ci-policy.sh"
 BEAMC = "scripts/fetch-beamc.sh"
 BUILD = "scripts/build-server-beamc.sh"
 OTP_SRC = "scripts/fetch-otp-src.sh"
@@ -22,6 +23,7 @@ FILES = [
     CI,
     DEPLOY,
     LANES,
+    LINTER,
     BEAMC,
     BUILD,
     OTP_SRC,
@@ -59,7 +61,31 @@ def check(files: dict[str, str]) -> list[str]:
 
     ci, deploy, lanes, agents = files[CI], files[DEPLOY], files[LANES], files[AGENTS]
     jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)
-    need(jobs == ["ci"], f"ci.yml must have single job `ci`, found {jobs}")
+    need(jobs == ["ci-policy", "ci"], f"ci.yml must have the `ci-policy` gate and single job `ci`, found {jobs}")
+
+    # `ci-policy` only calls the org-wide linter; it runs the same AFK-surf/pion revision as the
+    # vendored copy that scripts/check-ci-policy.sh runs locally, with the same arguments.
+    policy = re.search(
+        r"^  ci-policy:\n    uses: AFK-surf/pion/\.github/workflows/reusable-ci-policy\.yml@([0-9a-f]{40})\n"
+        r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 10\n      forbid-pr-cache-save: true\n\n",
+        ci,
+        re.M,
+    )
+    need(policy is not None, "ci.yml `ci-policy` must call reusable-ci-policy.yml@<sha> with policy-ref, max-timeout: 10, forbid-pr-cache-save: true")
+    if policy:
+        sha = policy.group(1)
+        need(policy.group(2) == sha, "ci.yml `ci-policy` policy-ref must equal the reusable workflow sha")
+        need(
+            f"AFK-surf/pion scripts/check-ci-policy.sh @ {sha} (MIT)" in files[LINTER],
+            f"{LINTER} must be vendored from the `ci-policy` sha {sha}",
+        )
+        for wf_name, wf_text in ((CI, ci), (DEPLOY, deploy)):
+            pins = set(re.findall(r"uses: AFK-surf/pion/\.github/actions/setup-pion@(\S+)", wf_text))
+            need(pins == {sha}, f"{wf_name} setup-pion must be pinned to the `ci-policy` sha {sha}, found {pins}")
+    need(
+        "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" in ci,
+        "ci.yml must never cancel runs on main (they keep the caches warm)",
+    )
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "ci.yml must not use strategy/matrix")
     need(re.findall(r"timeout-minutes: *(\S+)", ci) == ["3"], "ci.yml timeout-minutes must be 3")
     need("continue-on-error" not in ci, "ci.yml must not use continue-on-error")
@@ -159,6 +185,13 @@ def self_test(root: pathlib.Path) -> int:
 
     muts = [
         ("matrix rejected", CI, lambda s: s + "\n    strategy:\n      matrix: { a: [1] }\n"),
+        ("second ci job rejected", CI, lambda s: s + "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("ci-policy unpinned rejected", CI, lambda s: re.sub(r"reusable-ci-policy\.yml@\w+", "reusable-ci-policy.yml@main", s)),
+        ("ci-policy ref drift rejected", CI, lambda s: re.sub(r"policy-ref: \w+", "policy-ref: " + "0" * 40, s)),
+        ("ci-policy PR saves allowed rejected", CI, lambda s: s.replace("forbid-pr-cache-save: true", "forbid-pr-cache-save: false")),
+        ("setup-pion drift rejected", DEPLOY, lambda s: re.sub(r"setup-pion@\w+", "setup-pion@main", s)),
+        ("vendored linter drift rejected", LINTER, lambda s: s.replace(" @ ", " @ x", 1)),
+        ("main cancellation rejected", CI, lambda s: s.replace("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", "cancel-in-progress: true")),
         ("timeout > 3 rejected", CI, lambda s: s.replace("timeout-minutes: 3", "timeout-minutes: 10")),
         ("deploy on PR rejected", DEPLOY, lambda s: s.replace("  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n")),
         ("deploy on any branch rejected", DEPLOY, lambda s: s.replace("    branches: [main]\n", "    branches: ['**']\n")),

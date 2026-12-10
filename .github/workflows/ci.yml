@@ -1,6 +1,7 @@
 name: ci
 
-# Single-job <= 3m CI (AGENTS.md §1.5). Never split this job or add a matrix.
+# Single-job <= 3m CI (AGENTS.md §1.5). Never split this job or add a matrix. `ci-policy`
+# is not a CI shard: it only calls the org-wide static workflow linter pinned below.
 
 on:
   push:
@@ -12,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   OTP_VERSION: "29.1.2"
@@ -20,6 +21,15 @@ env:
   REBAR3_VERSION: "3.27.3"
 
 jobs:
+  # Org-wide CI policy gate (AFK-surf/pion). It lints every workflow, deploy.yml included, so
+  # max-timeout is deploy's 10; open_loop_rules.py still holds the ci job to 3 minutes.
+  ci-policy:
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+    with:
+      policy-ref: 2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+      max-timeout: 10
+      forbid-pr-cache-save: true
+
   ci:
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -96,14 +106,21 @@ jobs:
           restore-keys: |
             server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
 
-      - name: Restore Pion object cache
-        id: pion-cas
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Pin the Pion toolchain identity
+        run: |
+          source scripts/pion-env.sh
+          echo "PION_REV=$PION_REV" >> "$GITHUB_ENV"
+
+      # pionc may only be built inside the ui lane (toolchain cache miss), so the CAS key uses the
+      # pinned PION_REV as pion-id instead of hashing pionc. Saves run on main only (save step).
+      - name: Restore Pion CAS and git dependency cache
+        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
         with:
-          path: ~/.cache/open-loop/cas
-          key: pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-${{ hashFiles('ui/**/pion.toml', 'ui/**/pion.lock', 'ui/**/*.pion') }}
-          restore-keys: |
-            pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+          slot: open-loop
+          locks: ui/**/pion.lock
+          cas-dir: ~/.cache/open-loop/cas
 
       - name: Server ∥ UI
         id: lanes
@@ -158,8 +175,14 @@ jobs:
             ~/.cache/open-loop/invar-*
           key: ${{ steps.pion.outputs.cache-primary-key }}
 
+      - name: Save Pion CAS and git dependency cache (main only, within the job time budget)
+        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+        with:
+          mode: save
+
+      # Keyed by source hash, ~1.3 GB: pull requests restore only, main keeps it warm.
       - name: Save Gleam packages, build and beamc objects
-        if: steps.server-build.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.server-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -169,13 +192,6 @@ jobs:
             ~/.cache/gleam
             ~/.cache/rebar3
           key: ${{ steps.server-build.outputs.cache-primary-key }}
-
-      - name: Save Pion object cache
-        if: steps.pion-cas.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/open-loop/cas
-          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
       - name: Check 60s duration target
         if: always()
