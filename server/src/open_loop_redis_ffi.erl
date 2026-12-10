@@ -6,13 +6,16 @@
 -export([parse_url/1, valid_prefix/1, named/0, start/2, health/1, stop/1,
          command/2, cast_command/2, subscribe/3, unsubscribe/2, json_value/1, owner_alive_after/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
--export([encode/1, parse/1, now_ms/0]).
+-export([encode/1, parse/1, now_ms/0, max_array_items/0]).
 
 -define(COMMAND, open_loop_redis_command).
 -define(SUBSCRIBER, open_loop_redis_subscriber).
 -define(TIMEOUT, 1800).
 -define(HEARTBEAT, 5000).
 -define(MAX_FRAME, 4194304).
+-define(MAX_ARRAY_ITEMS, 16384).
+
+max_array_items() -> ?MAX_ARRAY_ITEMS.
 
 valid_prefix(Prefix) ->
     case re:run(Prefix, <<"^[A-Za-z0-9_.-]{1,64}$">>, [dollar_endonly]) of
@@ -490,7 +493,7 @@ parse_line($$, Line, Tail, _) ->
 parse_line($*, Line, Tail, Depth) ->
     case number(Line) of
         -1 -> {ok, null, Tail};
-        N when is_integer(N), N >= 0, N =< 16384 -> parse_items(N, Tail, Depth + 1, []);
+        N when is_integer(N), N >= 0, N =< ?MAX_ARRAY_ITEMS -> parse_items(N, Tail, Depth + 1, []);
         _ -> error
     end;
 parse_line(_, _, _, _) -> error.

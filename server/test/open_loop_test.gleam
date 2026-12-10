@@ -5940,7 +5940,10 @@ pub fn agent_metric_recommendation_roundtrip_test() {
 
   let events_sub = process.new_subject()
   events.subscribe(ctx.hub, process.self(), fn(ev) {
-    process.send(events_sub, ev)
+    case string.starts_with(ev.event.kind, "recommendation.") {
+      True -> process.send(events_sub, ev)
+      False -> Nil
+    }
   })
   let dispatch = process.new_subject()
   let _ =
@@ -6895,6 +6898,10 @@ pub fn registry_routes_hot_worker_while_another_start_is_blocked_test() {
       process.send(hot_lookup, registry.worker_for(ctx.registry, hot.id))
     })
   assert process.receive(hot_lookup, 1000) == Ok(Ok(w))
+  let limited =
+    registry.with_deadline(ctx.registry, broker.monotonic_ms() + 250)
+  let assert Error(worker.WorkerUnavailable(_)) =
+    registry.worker_for(limited, blocked_id)
   process.send(release, Nil)
   let assert Ok(Ok(_)) = process.receive(started, 2000)
   stop_replica(root)
@@ -7188,3 +7195,92 @@ pub fn ha_dependency_failure_and_handoff_deadline_are_retryable_test() {
   redis_mock.stop(redis)
   s3_loopback.stop(s3)
 }
+
+pub fn ha_yield_keeps_owner_writable_until_prompt_finishes_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let a_broker = redis_mock.broker_on(port, "prompt-yield")
+  let b_broker = redis_mock.broker_on(port, "prompt-yield")
+  let storage = s3_loopback.storage(endpoint, "prompt-yield")
+  let prompting = process.new_subject()
+  let monoid = monoid.local_client()
+  let #(a, root_a) =
+    start_test_replica(
+      storage,
+      a_broker,
+      5000,
+      None,
+      [],
+      monoid.MonoidClient(..monoid, send_turn: fn(_, _) {
+        let release = process.new_subject()
+        process.send(prompting, release)
+        let assert Ok(Nil) = process.receive(release, 4000)
+        Ok(Nil)
+      }),
+      vcs.dry_run_vcs_provider(),
+    )
+  let #(b, root_b) =
+    start_test_replica(
+      storage,
+      b_broker,
+      5000,
+      None,
+      [],
+      monoid,
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop = Loop(..sample_loop(), monoid_chat: Some("monoid://local/fixture"))
+  let assert Ok(_) = store.put_loop(a.store, loop)
+  let assert Ok(w) = registry.worker_for(a.registry, loop.id)
+  let assert Ok(pid) = worker.owner_pid(w)
+  let assert Ok(_) = worker.advance(w)
+  let assert Ok(release) = process.receive(prompting, 2000)
+  trace_receive(pid)
+  let path = "/api/v1/loops/" <> loop.id <> "/signals"
+  let remote = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        remote,
+        http_req(
+          b,
+          ghttp.Post,
+          path,
+          "{\"summary\":\"Follower write\"}",
+          json_headers(),
+        ).status,
+      )
+    })
+  assert await_worker_yield(pid, 2000)
+
+  let a =
+    ops.Context(
+      ..a,
+      registry: registry.with_deadline(a.registry, broker.monotonic_ms() + 1000),
+    )
+  assert http_req(
+      a,
+      ghttp.Post,
+      path,
+      "{\"summary\":\"Owner write\"}",
+      json_headers(),
+    ).status
+    == 201
+  assert has_loop_lease(a_broker, loop.id)
+  process.send(release, Nil)
+  assert process.receive(remote, 3000) == Ok(201)
+  let assert Ok(signals) = store.list_signals(b.store, loop.id)
+  assert list.length(signals) == 2
+  stop_replica(root_a)
+  stop_replica(root_b)
+  broker.stop(a_broker)
+  broker.stop(b_broker)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+@external(erlang, "open_loop_test_ffi", "trace_receive")
+fn trace_receive(pid: process.Pid) -> Nil
+
+@external(erlang, "open_loop_test_ffi", "await_worker_yield")
+fn await_worker_yield(pid: process.Pid, timeout: Int) -> Bool

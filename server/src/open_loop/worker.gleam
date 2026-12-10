@@ -92,6 +92,9 @@ pub type AdvanceOutcome {
 }
 
 type Message {
+  Adopt
+  AdoptionExpired
+  StopUnclaimed
   Request(deadline: Int, message: Message)
   IngestSignal(
     source: String,
@@ -187,6 +190,7 @@ type State {
     deps: RuntimeDeps,
     coordination: Option(#(broker.Broker, lease.Lease)),
     self: Subject(Message),
+    adoption: Option(#(Loop, process.Timer)),
     last_prompt_key: Option(String),
     prompt_in_flight: Option(String),
     chat_url_resolving: Bool,
@@ -202,25 +206,20 @@ type State {
 }
 
 /// Entrypoint for `factory_supervisor.worker_child(worker.start_supervised)`.
-/// Arms the autonomous cadence timer when `model.is_autonomous_active(loop)` is true.
+/// A starter can die after the factory has created this child. Arm cadence and
+/// renewal only after the registry has adopted it.
 pub fn start_supervised(
   arg: StartArgs,
 ) -> Result(actor.Started(Worker), actor.StartError) {
   let StartArgs(loop, deps, coordination) = arg
   actor.new_with_initialiser(2000, fn(self) {
-    case coordination {
-      Some(#(broker, held)) ->
-        lease.keep_alive(broker, held, process.self(), fn() {
-          process.send(self, LeaseLost)
-        })
-      None -> Nil
-    }
-    schedule_if_autonomous(self, deps, loop, 1, 0)
+    let timer = process.send_after(self, 2000, AdoptionExpired)
     actor.initialised(State(
       loop_id: loop.id,
       deps:,
       coordination:,
       self:,
+      adoption: Some(#(loop, timer)),
       last_prompt_key: None,
       prompt_in_flight: None,
       chat_url_resolving: False,
@@ -281,8 +280,11 @@ fn call_operation(
   message: fn(Subject(Result(a, WorkerError))) -> Message,
 ) -> Result(a, WorkerError) {
   let now = broker.monotonic_ms()
+  // Count individual store calls, including the standalone S3 path where
+  // replacing a Loop with children is a child write followed by GET and CAS.
+  // Allow Redis checks around each durable step in the leased path.
   let deadline =
-    now + storage_calls * storage.operation_timeout_ms + other_io_ms
+    now + storage_calls * { storage.operation_timeout_ms + 2000 } + other_io_ms
   let deadline = case worker.deadline {
     Some(caller_deadline) -> int.min(deadline, caller_deadline)
     None -> deadline
@@ -318,7 +320,7 @@ pub fn ingest_signal(
   metrics: Dict(String, Int),
   severity: String,
 ) -> Result(#(Signal, Loop), WorkerError) {
-  call_operation(worker, 2, 4000, IngestSignal(
+  call_operation(worker, 4, 4000, IngestSignal(
     source:,
     summary:,
     metric_value:,
@@ -336,7 +338,7 @@ pub fn create_suggestion(
   confidence_pct: Int,
   signal_ids: List(String),
 ) -> Result(#(Loop, Suggestion), WorkerError) {
-  call_operation(worker, 4, 4000, CreateSuggestion(
+  call_operation(worker, 5, 4000, CreateSuggestion(
     title:,
     rationale:,
     expected_impact:,
@@ -350,7 +352,7 @@ pub fn select_suggestion(
   worker: Worker,
   suggestion_id: String,
 ) -> Result(#(Loop, Suggestion), WorkerError) {
-  call_operation(worker, 6, 25_000, SelectSuggestion(suggestion_id:, reply: _))
+  call_operation(worker, 6, 120_000, SelectSuggestion(suggestion_id:, reply: _))
 }
 
 pub fn create_solution(
@@ -362,7 +364,7 @@ pub fn create_solution(
   files_scope: List(String),
   verification_plan: String,
 ) -> Result(#(Loop, Solution), WorkerError) {
-  call_operation(worker, 5, 4000, CreateSolution(
+  call_operation(worker, 6, 4000, CreateSolution(
     suggestion_id:,
     title:,
     summary:,
@@ -377,7 +379,7 @@ pub fn approve_solution(
   worker: Worker,
   solution_id: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
-  call_operation(worker, 8, 25_000, ApproveSolution(solution_id:, reply: _))
+  call_operation(worker, 10, 120_000, ApproveSolution(solution_id:, reply: _))
 }
 
 pub fn report_pr(
@@ -389,7 +391,7 @@ pub fn report_pr(
   test_summary: String,
   log_excerpt: String,
 ) -> Result(#(Loop, BuildRun), WorkerError) {
-  call_operation(worker, 8, 60_000, ReportPr(
+  call_operation(worker, 8, 180_000, ReportPr(
     run_id:,
     pr_url:,
     pr_number:,
@@ -405,7 +407,11 @@ pub fn record_merge(
   run_id: String,
   commit_sha: Option(String),
 ) -> Result(Loop, WorkerError) {
-  call_operation(worker, 12, 90_000, RecordMerge(run_id:, commit_sha:, reply: _))
+  call_operation(worker, 14, 180_000, RecordMerge(
+    run_id:,
+    commit_sha:,
+    reply: _,
+  ))
 }
 
 pub fn create_reflection(
@@ -415,7 +421,7 @@ pub fn create_reflection(
   metric_after: Option(Int),
   metrics_after: Dict(String, Int),
 ) -> Result(#(Loop, Reflection), WorkerError) {
-  call_operation(worker, 4, 4000, CreateReflection(
+  call_operation(worker, 5, 4000, CreateReflection(
     learning:,
     next_action:,
     metric_after:,
@@ -428,11 +434,11 @@ pub fn update_loop(
   worker: Worker,
   patch: LoopPatch,
 ) -> Result(Loop, WorkerError) {
-  call_operation(worker, 2, 4000, UpdateLoop(patch:, reply: _))
+  call_operation(worker, 3, 4000, UpdateLoop(patch:, reply: _))
 }
 
 pub fn pause(worker: Worker) -> Result(Loop, WorkerError) {
-  call_operation(worker, 2, 4000, Pause(reply: _))
+  call_operation(worker, 5, 4000, Pause(reply: _))
 }
 
 pub fn owner_pid(worker: Worker) -> Result(Pid, Nil) {
@@ -440,15 +446,23 @@ pub fn owner_pid(worker: Worker) -> Result(Pid, Nil) {
 }
 
 pub fn resume(worker: Worker) -> Result(Loop, WorkerError) {
-  call_operation(worker, 2, 4000, Resume(reply: _))
+  call_operation(worker, 3, 4000, Resume(reply: _))
 }
 
 pub fn advance(worker: Worker) -> Result(AdvanceOutcome, WorkerError) {
-  call_operation(worker, 15, 90_000, Advance(reply: _))
+  call_operation(worker, 18, 180_000, Advance(reply: _))
 }
 
 pub fn rebind_chat(worker: Worker) -> Result(Loop, WorkerError) {
-  call_operation(worker, 6, 45_000, RebindChat(reply: _))
+  call_operation(worker, 8, 120_000, RebindChat(reply: _))
+}
+
+pub fn adopt(worker: Worker) -> Nil {
+  process.send(worker.subject, Adopt)
+}
+
+pub fn stop_unclaimed(worker: Worker) -> Nil {
+  process.send(worker.subject, StopUnclaimed)
 }
 
 pub fn yield_lease(worker: Worker) -> Nil {
@@ -464,19 +478,46 @@ fn lease_is_current(state: State) -> Bool {
 
 fn release_lease(state: State) -> actor.Next(State, Message) {
   case state.coordination {
-    None -> actor.continue(state)
+    None -> Nil
     Some(#(broker, held)) -> {
       let _ = lease.release(broker, held)
-      actor.stop()
+      Nil
     }
   }
+  actor.stop()
 }
 
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
+  case msg, state.adoption {
+    Adopt, Some(#(loop, timer)) -> {
+      let _ = process.cancel_timer(timer)
+      let self = state.self
+      case state.coordination {
+        Some(#(broker, held)) ->
+          lease.keep_alive(broker, held, process.self(), fn() {
+            process.send(self, LeaseLost)
+          })
+        None -> Nil
+      }
+      schedule_if_autonomous(state.self, state.deps, loop, state.tick_epoch, 0)
+      actor.continue(State(..state, adoption: None))
+    }
+    AdoptionExpired, Some(_) | StopUnclaimed, _ -> release_lease(state)
+    Adopt, None | AdoptionExpired, None -> actor.continue(state)
+    Request(_, message), Some(_) -> {
+      reject_without_lease(message)
+      actor.continue(state)
+    }
+    _, Some(_) -> actor.continue(state)
+    _, None -> handle_owned(state, msg)
+  }
+}
+
+fn handle_owned(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg, state.coordination {
     Request(deadline, message), _ ->
       case broker.monotonic_ms() < deadline {
-        True -> handle(state, message)
+        True -> handle_owned(state, message)
         False -> {
           reject_without_lease(message)
           actor.continue(state)
@@ -739,7 +780,12 @@ fn handle_operation(state: State, msg: Message) -> actor.Next(State, Message) {
     ChatUrlResolved(expected_ref, outcome) ->
       actor.continue(on_chat_url_resolved(state, expected_ref, outcome))
     Tick(epoch) -> actor.continue(on_tick(state, epoch))
-    YieldLease | LeaseLost | Request(..) -> actor.continue(state)
+    YieldLease
+    | LeaseLost
+    | Adopt
+    | AdoptionExpired
+    | StopUnclaimed
+    | Request(..) -> actor.continue(state)
   }
 }
 

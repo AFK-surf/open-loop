@@ -30,6 +30,7 @@ pub opaque type Registry {
 pub opaque type Message {
   GetOrStart(loop_id: String, demand: Bool, reply: Option(Reply))
   StartComplete(loop_id: String, pid: Pid, result: StartResult)
+  StartExpired(loop_id: String, pid: Pid)
   BootAutonomous
   YieldLease(loop_id: String)
   ProcessDown(process.Down)
@@ -46,9 +47,8 @@ type StartResult {
 }
 
 type Entry {
-  Starting(Pid, demand: Bool, waiters: List(Reply))
-  Running(Pid, Worker)
-  Yielding(Pid)
+  Starting(Pid, timer: process.Timer, demand: Bool, waiters: List(Reply))
+  Running(Pid, Worker, yield_requested: Bool)
 }
 
 type State {
@@ -65,6 +65,8 @@ type State {
 }
 
 const retry_delay_ms = 125
+
+const discovery_parallelism = 8
 
 // Lookup, fence and load the claimed snapshot, including the Redis round trips.
 fn start_timeout_ms() -> Int {
@@ -222,30 +224,25 @@ fn request_worker(
   handoff_deadline: Int,
   run: fn(Worker) -> Result(a, WorkerError),
 ) -> Result(a, WorkerError) {
-  let now = broker.monotonic_ms()
-  let timeout = case registry.deadline {
-    None -> start_timeout_ms()
-    Some(deadline) -> int.clamp(deadline - now, min: 0, max: start_timeout_ms())
+  let deadline = case registry.deadline {
+    Some(deadline) -> int.min(handoff_deadline, deadline)
+    None -> handoff_deadline
   }
-  case timeout {
-    0 -> Error(worker.WorkerBusy)
-    _ -> {
-      let outcome = {
-        use worker <- result.try(lookup(
-          registry.subject,
-          loop_id,
-          True,
-          timeout,
-        ))
-        let worker = case registry.deadline {
-          Some(deadline) -> worker.with_deadline(worker, deadline)
-          None -> worker
+  let remaining = deadline - broker.monotonic_ms()
+  case remaining <= 0 {
+    True -> Error(worker.WorkerBusy)
+    False -> {
+      let route = lookup(registry.subject, loop_id, True, remaining)
+      let outcome = case route, broker.monotonic_ms() < deadline {
+        Ok(worker), True -> {
+          let worker = case registry.deadline {
+            Some(deadline) -> worker.with_deadline(worker, deadline)
+            None -> worker
+          }
+          run(worker)
         }
-        run(worker)
-      }
-      let deadline = case registry.deadline {
-        Some(deadline) -> int.min(handoff_deadline, deadline)
-        None -> handoff_deadline
+        Ok(_), False -> Error(worker.WorkerBusy)
+        Error(error), _ -> Error(error)
       }
       case outcome, deadline - broker.monotonic_ms() {
         Error(worker.WorkerBusy), remaining if remaining > 0 -> {
@@ -271,8 +268,8 @@ fn lookup(
   {
     Ok(outcome) -> outcome
     Error(actor_call.TimedOut) ->
-      Error(worker.WorkerOutcomeUnknown(
-        "timed out waiting for the loop registry",
+      Error(worker.WorkerUnavailable(
+        "timed out waiting for a loop worker; retry the request",
       ))
     Error(_) -> Error(worker.WorkerBusy)
   }
@@ -288,6 +285,21 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(route(state, loop_id, demand, reply))
     StartComplete(loop_id, pid, outcome) ->
       actor.continue(finish_start(state, loop_id, pid, outcome))
+    StartExpired(loop_id, pid) ->
+      case dict.get(state.workers, loop_id) {
+        Ok(Starting(starter, ..)) if starter == pid -> {
+          process.kill(pid)
+          actor.continue(finish_start(
+            state,
+            loop_id,
+            pid,
+            Failed(worker.WorkerUnavailable(
+              "loop startup timed out; retry the request",
+            )),
+          ))
+        }
+        _ -> actor.continue(state)
+      }
     BootAutonomous -> {
       let State(self:, deps:, broker:, scan_ms:, ..) = state
       let _ =
@@ -311,12 +323,16 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
     }
     YieldLease(loop_id) ->
       case dict.get(state.workers, loop_id) {
-        Ok(Running(pid, w)) -> {
+        Ok(Running(pid, w, False)) -> {
           worker.yield_lease(w)
           actor.continue(
             State(
               ..state,
-              workers: dict.insert(state.workers, loop_id, Yielding(pid)),
+              workers: dict.insert(
+                state.workers,
+                loop_id,
+                Running(pid, w, True),
+              ),
             ),
           )
         }
@@ -347,16 +363,30 @@ fn scan(
   }
   case candidates {
     Ok(ids) ->
-      // The store serializes these operations. Keep one speculative start in
-      // flight per scan so a cold boot cannot queue a start for every Loop
-      // ahead of requests. Each demand start still runs independently.
-      list.each(ids, fn(id) {
-        let _ = lookup(self, id, False, start_timeout_ms())
-        Nil
-      })
+      ids
+      |> list.sized_chunk(into: discovery_parallelism)
+      |> list.each(discover_batch(self, _))
     Error(err) ->
       logging.log(logging.Warning, "boot_autonomous skipped: " <> err)
   }
+}
+
+/// Cold discovery admits a bounded number of speculative starts at once.
+fn discover_batch(self: Subject(Message), ids: List(String)) -> Nil {
+  let done = process.new_subject()
+  let deadline = broker.monotonic_ms() + start_timeout_ms() + 2000
+  list.each(ids, fn(id) {
+    let _ =
+      process.spawn_unlinked(fn() {
+        let _ = lookup(self, id, False, start_timeout_ms())
+        process.send(done, Nil)
+      })
+    Nil
+  })
+  list.each(ids, fn(_) {
+    let _ = process.receive(done, int.max(0, deadline - broker.monotonic_ms()))
+    Nil
+  })
 }
 
 fn route(
@@ -366,16 +396,13 @@ fn route(
   reply: Option(Reply),
 ) -> State {
   case dict.get(state.workers, loop_id) {
-    Ok(Running(_, w)) -> {
+    Ok(Running(_, w, _)) -> {
       send_reply(reply, Ok(w))
       state
     }
-    Ok(Yielding(_)) -> {
-      send_reply(reply, Error(worker.WorkerBusy))
-      state
-    }
-    Ok(Starting(pid, wanted, waiters)) -> {
-      let entry = Starting(pid, wanted || demand, add_waiter(waiters, reply))
+    Ok(Starting(pid, timer, wanted, waiters)) -> {
+      let entry =
+        Starting(pid, timer, wanted || demand, add_waiter(waiters, reply))
       State(..state, workers: dict.insert(state.workers, loop_id, entry))
     }
     Error(_) -> {
@@ -444,9 +471,15 @@ fn launch(
       process.send(self, StartComplete(loop_id, process.self(), outcome))
     })
   let _ = process.monitor(pid)
+  let timer =
+    process.send_after(self, start_timeout_ms(), StartExpired(loop_id, pid))
   State(
     ..state,
-    workers: dict.insert(state.workers, loop_id, Starting(pid, demand, waiters)),
+    workers: dict.insert(
+      state.workers,
+      loop_id,
+      Starting(pid, timer, demand, waiters),
+    ),
     by_pid: dict.insert(state.by_pid, pid, loop_id),
   )
 }
@@ -458,15 +491,21 @@ fn finish_start(
   outcome: StartResult,
 ) -> State {
   case dict.get(state.workers, loop_id) {
-    Ok(Starting(starter, demand, waiters)) if starter == pid -> {
+    Ok(Starting(starter, timer, demand, waiters)) if starter == pid -> {
+      let _ = process.cancel_timer(timer)
       let state = remove_entry(state, loop_id, pid)
       case outcome {
         Started(pid, worker) -> {
           let _ = process.monitor(pid)
+          worker.adopt(worker)
           reply_all(waiters, Ok(worker))
           State(
             ..state,
-            workers: dict.insert(state.workers, loop_id, Running(pid, worker)),
+            workers: dict.insert(
+              state.workers,
+              loop_id,
+              Running(pid, worker, False),
+            ),
             by_pid: dict.insert(state.by_pid, pid, loop_id),
           )
         }
@@ -490,7 +529,13 @@ fn finish_start(
         }
       }
     }
-    _ -> state
+    _ -> {
+      case outcome {
+        Started(_, worker) -> worker.stop_unclaimed(worker)
+        _ -> Nil
+      }
+      state
+    }
   }
 }
 
@@ -523,7 +568,7 @@ fn process_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
               "loop worker starter exited: " <> string.inspect(reason),
             )),
           )
-        Ok(Yielding(_)) -> {
+        Ok(Running(_, _, True)) -> {
           let cleaned = remove_entry(state, loop_id, pid)
           let until = broker.monotonic_ms() + int.max(state.scan_ms, 1000)
           State(

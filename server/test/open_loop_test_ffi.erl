@@ -1,5 +1,5 @@
 -module(open_loop_test_ffi).
--export([free_port/0, ws_connect/3, ws_send_text/2, ws_recv_text/2, ws_close/1, generate_test_rsa_pem/0]).
+-export([free_port/0, ws_connect/3, ws_send_text/2, ws_recv_text/2, ws_close/1, generate_test_rsa_pem/0, trace_receive/1, await_worker_yield/2]).
 
 free_port() ->
     case gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]) of
@@ -135,3 +135,15 @@ mask_loop(<<>>, _M, _I, Acc) -> Acc;
 mask_loop(<<B, Rest/binary>>, M, I, Acc) ->
     Key = element((I rem 4) + 1, M),
     mask_loop(Rest, M, I + 1, <<Acc/binary, (B bxor Key)>>).
+
+trace_receive(Worker) ->
+    1 = erlang:trace(Worker, true, ['receive']),
+    nil.
+
+await_worker_yield(Worker, Timeout) ->
+    Received = receive
+        {trace, Worker, 'receive', {_Subject, yield_lease}} -> true
+    after Timeout -> false
+    end,
+    erlang:trace(Worker, false, ['receive']),
+    Received.
