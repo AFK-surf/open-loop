@@ -87,8 +87,10 @@ def check(files: dict[str, str]) -> list[str]:
         "ci.yml must never cancel runs on main (they keep the caches warm)",
     )
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "ci.yml must not use strategy/matrix")
-    need(re.findall(r"timeout-minutes: *(\S+)", ci) == ["3"], "ci.yml timeout-minutes must be 3")
-    need("continue-on-error" not in ci, "ci.yml must not use continue-on-error")
+    # The one step allowed a timeout of its own and continue-on-error is the best-effort cache prune.
+    prune = step_block(ci, "Prune superseded server build caches (main keeps 2)")
+    need(re.findall(r"timeout-minutes: *(\S+)", ci.replace(prune, "")) == ["3"], "ci.yml timeout-minutes must be 3")
+    need("continue-on-error" not in ci.replace(prune, ""), "ci.yml must not use continue-on-error")
     need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run bash scripts/ci-lanes.sh")
 
     # Source-keyed caches are written from main only: setup-pion saves the Pion CAS on the default
@@ -104,6 +106,39 @@ def check(files: dict[str, str]) -> list[str]:
         and re.search(r"^        if: github\.ref == 'refs/heads/main' &&", server_save.group(1), re.M) is not None,
         "ci.yml `Save Gleam packages, build and beamc objects` must save server/build/beamc-cache under `if: github.ref == 'refs/heads/main' && ...`",
     )
+
+    # The server build cache stays bounded: the trim keeps only the beamc objects this build used (marked
+    # right after the restore, trimmed before the save), and main keeps the newest 2 `server-v1-*` entries.
+    # The prune is best-effort (1 minute, continue-on-error), deletes on main only, and is the only reason
+    # for the job's `actions: write`.
+    restore_at = ci.find("      - name: Restore Gleam packages, build and beamc objects\n")
+    mark_at = ci.find("run: sh scripts/ci-trim-beamc-cache.sh mark ")
+    lanes_at = ci.find("run: bash scripts/ci-lanes.sh\n")
+    trim_at = ci.find("sh scripts/ci-trim-beamc-cache.sh trim ")
+    save_at = ci.find("      - name: Save Gleam packages, build and beamc objects\n")
+    need(-1 not in (restore_at, mark_at, lanes_at, trim_at, save_at)
+         and restore_at < mark_at < lanes_at < trim_at < save_at,
+         "ci.yml must mark server/build/beamc-cache after its restore and trim it after the lanes, before the save")
+    for cmd in ("run: sh scripts/ci-trim-beamc-cache.sh mark ", "sh scripts/ci-trim-beamc-cache.sh trim "):
+        line = ci[ci.find(cmd):].split("\n", 1)[0] if cmd in ci else ""
+        need("server/build/beamc-cache" in line, f"ci.yml: `{cmd.strip()}` must cover server/build/beamc-cache")
+    # The prune (up to ~50 s when the cache API is slow) runs after the Pion CAS save, never eating its budget.
+    pion_save_at = ci.find("      - name: Save Pion CAS and git dependency cache")
+    need(prune != "" and -1 < pion_save_at < ci.find(prune), "ci.yml: the cache prune must run after the Pion CAS save")
+    need(server_save is not None and "        id: server-save\n" in server_save.group(1),
+         "ci.yml: the server cache save step must have `id: server-save` (the prune's gate)")
+    need("        if: steps.server-save.outcome == 'success' || github.event_name == 'pull_request'\n" in prune
+         and "        continue-on-error: true\n" in prune
+         and "        timeout-minutes: 1\n" in prune
+         and "          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}\n" in prune
+         and 'run: sh scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 '
+             '"server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-"\n' in prune,
+         "ci.yml `Prune superseded server build caches (main keeps 2)` must keep 2 server-v1 entries per pins, "
+         "after a successful save (dry run on pull requests), within 1 minute and continue-on-error")
+    need(re.findall(r"^ *actions: *(\S+)", ci, re.M) == ["write"]
+         and "    permissions:\n      contents: read\n      actions: write" in ci
+         and "\npermissions:\n  contents: read\n\n" in ci,
+         "ci.yml: only the ci job gets `actions: write` (for the cache prune); the workflow stays contents: read")
 
     # deploy.yml is a deployment workflow (not PR CI): main + workflow_dispatch only,
     # fork-guarded, single job, non-cancelling concurrency, 10m timeout, never builds beamc.
@@ -193,6 +228,12 @@ def load_files(root: pathlib.Path) -> dict[str, str]:
     return files
 
 
+def step_block(text: str, name: str) -> str:
+    """The step `- name: <name>` of a workflow up to the next step ("" without it)."""
+    m = re.search(r"^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", text, re.M | re.S)
+    return m.group(0) if m else ""
+
+
 def self_test(root: pathlib.Path) -> int:
     base = load_files(root)
     assert not check(base), f"expected clean repo, got {check(base)}"
@@ -205,12 +246,25 @@ def self_test(root: pathlib.Path) -> int:
         ("ci-policy PR saves allowed rejected", CI, lambda s: s.replace("forbid-pr-cache-save: true", "forbid-pr-cache-save: false")),
         ("setup-pion PR CAS save rejected", CI, lambda s: s.replace("          mode: save\n", "          mode: save\n          save-on-pr: true\n", 1)),
         ("server cache save on PR rejected", CI, lambda s: s.replace("if: github.ref == 'refs/heads/main' && steps.server-build", "if: steps.server-build", 1)),
-        ("server cache save guard removed rejected", CI, lambda s: re.sub(r"(Save Gleam packages, build and beamc objects\n)        if: [^\n]*\n", r"\1", s, count=1)),
+        ("server cache save guard removed rejected", CI, lambda s: re.sub(r"(Save Gleam packages, build and beamc objects\n(?:        id: [^\n]*\n)?)        if: [^\n]*\n", r"\1", s, count=1)),
         ("server cache save step renamed rejected", CI, lambda s: s.replace("Save Gleam packages, build and beamc objects", "Save server cache", 1)),
         ("setup-pion drift rejected", DEPLOY, lambda s: re.sub(r"setup-pion@\w+", "setup-pion@main", s)),
         ("vendored linter drift rejected", LINTER, lambda s: s.replace(" @ ", " @ x", 1)),
         ("main cancellation rejected", CI, lambda s: s.replace("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", "cancel-in-progress: true")),
         ("timeout > 3 rejected", CI, lambda s: s.replace("timeout-minutes: 3", "timeout-minutes: 10")),
+        ("continue-on-error outside the prune rejected", CI, lambda s: s.replace("        id: lanes\n", "        id: lanes\n        continue-on-error: true\n", 1)),
+        ("step timeout outside the prune rejected", CI, lambda s: s.replace("        id: lanes\n", "        id: lanes\n        timeout-minutes: 2\n", 1)),
+        ("prune timeout raised rejected", CI, lambda s: s.replace("        timeout-minutes: 1\n", "        timeout-minutes: 3\n", 1)),
+        ("prune that fails the job rejected", CI, lambda s: s.replace("        continue-on-error: true\n", "", 1)),
+        ("prune deleting on pull requests rejected", CI, lambda s: s.replace("          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}\n", "", 1)),
+        ("prune keeping 1 rejected", CI, lambda s: s.replace('+ 50 ))" 2 "server-v1-', '+ 50 ))" 1 "server-v1-', 1)),
+        ("prune without a gate rejected", CI, lambda s: s.replace("        if: steps.server-save.outcome == 'success' || github.event_name == 'pull_request'\n", "", 1)),
+        ("server beamc cache unmarked rejected", CI, lambda s: s.replace('mark "$RUNNER_TEMP/beamc-cache-trim" server/build/beamc-cache', 'mark "$RUNNER_TEMP/beamc-cache-trim" other', 1)),
+        ("server beamc cache untrimmed rejected", CI, lambda s: s.replace('trim "$RUNNER_TEMP/beamc-cache-trim" server/build/beamc-cache', 'trim "$RUNNER_TEMP/beamc-cache-trim" other', 1)),
+        ("prune before the Pion CAS save rejected", CI, lambda s: s.replace("      - name: Save Pion CAS and git dependency cache", "      - name: Saved Pion CAS and git dependency cache", 1)),
+        ("trim removed rejected", CI, lambda s: s.replace("sh scripts/ci-trim-beamc-cache.sh trim ", "true ", 1)),
+        ("mark removed rejected", CI, lambda s: s.replace("run: sh scripts/ci-trim-beamc-cache.sh mark ", "run: true ", 1)),
+        ("actions: write for the workflow rejected", CI, lambda s: s.replace("\npermissions:\n  contents: read\n", "\npermissions:\n  contents: read\n  actions: write\n", 1)),
         ("deploy on PR rejected", DEPLOY, lambda s: s.replace("  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n")),
         ("deploy on any branch rejected", DEPLOY, lambda s: s.replace("    branches: [main]\n", "    branches: ['**']\n")),
         ("deploy from forks rejected", DEPLOY, lambda s: s.replace("    if: github.repository == 'AFK-surf/open-loop'\n", "")),
