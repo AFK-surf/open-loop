@@ -9,7 +9,9 @@ import gleam/int
 import gleam/io
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
+import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import logging
@@ -148,6 +150,52 @@ fn start_server() -> Nil {
     _ -> Nil
   }
 
+  let application =
+    supervision.supervisor(fn() {
+      start_application(
+        bind,
+        port,
+        is_loopback,
+        auth_cfg,
+        broker_config,
+        storage,
+      )
+    })
+    |> supervision.restart(supervision.Temporary)
+    |> supervision.significant(True)
+  case
+    supervisor.new(supervisor.OneForOne)
+    |> supervisor.auto_shutdown(supervisor.AnySignificant)
+    // The application's migration reads can fill the cache immediately.
+    // Restarting the cache leaves the application subtree running.
+    |> supervisor.add(storage_port.cache_supervised())
+    |> supervisor.add(application)
+    |> supervisor.start
+  {
+    Ok(started) -> {
+      let mon = process.monitor(started.pid)
+      let down =
+        process.new_selector()
+        |> process.select_specific_monitor(mon, fn(d) { d })
+        |> process.selector_receive_forever
+      logging.log(
+        logging.Error,
+        "root supervision tree exited unexpectedly: " <> string.inspect(down),
+      )
+      halt(1)
+    }
+    Error(err) -> fail("cannot start supervision tree: " <> string.inspect(err))
+  }
+}
+
+fn start_application(
+  bind: String,
+  port: Int,
+  is_loopback: Bool,
+  auth_cfg: auth.AuthConfig,
+  broker_config: broker_config.Config,
+  storage: storage_port.Storage,
+) -> actor.StartResult(supervisor.Supervisor) {
   let broker = broker.named(broker_config)
   let ws_name = process.new_name("open_loop_workspaces")
   let hub_name = process.new_name("open_loop_events")
@@ -302,8 +350,8 @@ fn start_server() -> Nil {
   let secret_key_base =
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
 
-  // Single-root OTP RestForOne supervision tree:
-  //   [broker] -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist -> cache
+  // Dependent application services retain their RestForOne startup order.
+  //   [broker] -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
   let root = supervisor.new(supervisor.RestForOne)
   let root = case broker_config {
     broker_config.Local -> root
@@ -320,7 +368,7 @@ fn start_server() -> Nil {
       )
     None -> sup0
   }
-  case
+  use started <- result.map(
     sup1
     |> supervisor.add(events.supervised_with_broker(hub_name, broker))
     |> supervisor.add(connector.supervised_with_broker(
@@ -347,42 +395,27 @@ fn start_server() -> Nil {
       |> mist.port(port)
       |> mist.supervised,
     )
-    // Restart the cache independently of all callers.
-    |> supervisor.add(storage_port.cache_supervised())
-    |> supervisor.start
-  {
-    Ok(started) -> {
-      logging.log(
-        logging.Info,
-        "open-loop "
-          <> version()
-          <> " listening on "
-          <> bind
-          <> ":"
-          <> int.to_string(port)
-          <> " (storage: "
-          <> storage.mode
-          <> ", broker: "
-          <> broker.mode
-          <> ", monoid: "
-          <> monoid_client.name
-          <> ", vcs: "
-          <> vcs_provider.name
-          <> ")",
-      )
-      let mon = process.monitor(started.pid)
-      let down =
-        process.new_selector()
-        |> process.select_specific_monitor(mon, fn(d) { d })
-        |> process.selector_receive_forever
-      logging.log(
-        logging.Error,
-        "root supervision tree exited unexpectedly: " <> string.inspect(down),
-      )
-      halt(1)
-    }
-    Error(err) -> fail("cannot start supervision tree: " <> string.inspect(err))
-  }
+    |> supervisor.start,
+  )
+  logging.log(
+    logging.Info,
+    "open-loop "
+      <> version()
+      <> " listening on "
+      <> bind
+      <> ":"
+      <> int.to_string(port)
+      <> " (storage: "
+      <> storage.mode
+      <> ", broker: "
+      <> broker.mode
+      <> ", monoid: "
+      <> monoid_client.name
+      <> ", vcs: "
+      <> vcs_provider.name
+      <> ")",
+  )
+  started
 }
 
 fn fail(msg: String) -> a {

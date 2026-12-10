@@ -66,6 +66,8 @@ type State {
 
 const retry_delay_ms = 125
 
+// Bounds speculative worker starts, including lease acquisition and the Loop
+// CAS. The scan's directory reads use the Storage port's own concurrency limit.
 const discovery_parallelism = 8
 
 // Lookup, fence and load the claimed snapshot, including the Redis round trips.

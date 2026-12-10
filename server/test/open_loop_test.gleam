@@ -7011,7 +7011,7 @@ pub fn ha_discovery_skips_foreign_leases_and_idle_loop_puts_test() {
     })
   list.each(ids, fn(id) {
     let loop = Loop(..sample_loop(), id:, cadence_ms: 60_000)
-    assert store.put_loop(seed.data, loop) == Ok(loop)
+    assert store.put_loop(seed, loop) == Ok(loop)
     let assert Ok(lease.Acquired(_)) = lease.acquire(owner, id, lease.ttl_ms)
   })
   let #(_, root) =
@@ -7031,10 +7031,9 @@ pub fn ha_discovery_skips_foreign_leases_and_idle_loop_puts_test() {
     150,
   )
   let #(next_lists, next_gets, next_puts, _) = s3_loopback.loop_requests(s3)
-  // The first or last LIST can straddle a counter sample. Each complete
-  // store.list_loops still loads one root per Loop until listing uses ETags.
+  // LIST calls can straddle a counter sample. Warm roots use their LIST ETags.
   assert next_lists >= lists + 3
-  assert next_gets - gets <= { next_lists - lists + 1 } * list.length(ids)
+  assert next_gets == gets
   assert redis_mock.lease_requests(redis).1 == attempts
   assert next_puts == puts
 
@@ -7064,12 +7063,15 @@ pub fn worker_timeout_reports_unknown_and_does_not_replay_committed_signal_test(
   let #(s3, endpoint) = s3_loopback.start(100)
   let storage = s3_loopback.storage(endpoint, "timeout")
   let writing = process.new_subject()
+  let committed = process.new_subject()
   let storage =
     storage_port.Storage(..storage, put_if_match: fn(path, etag, body) {
       let release = process.new_subject()
       process.send(writing, release)
       let assert Ok(Nil) = process.receive(release, 4000)
-      storage.put_if_match(path, etag, body)
+      let outcome = storage.put_if_match(path, etag, body)
+      process.send(committed, outcome)
+      outcome
     })
   let #(ctx, root) =
     start_test_replica(
@@ -7114,6 +7116,7 @@ pub fn worker_timeout_reports_unknown_and_does_not_replay_committed_signal_test(
     "\"code\":\"outcome_unknown\"",
   )
   process.send(release, Nil)
+  let assert Ok(Ok(_)) = process.receive(committed, 2000)
   let assert Ok(signals) = store.list_signals(ctx.store, loop.id)
   assert list.length(signals) == 1
   stop_replica(root)
@@ -7186,7 +7189,7 @@ pub fn ha_dependency_failure_and_handoff_deadline_are_retryable_test() {
     )
   }
 
-  s3_loopback.fail_next(s3, 4, 503)
+  s3_loopback.fail_next_loop_get(s3, 4, 503)
   assert_unavailable(post(ctx))
 
   let assert Ok(lease.Acquired(held)) =

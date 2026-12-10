@@ -1,5 +1,5 @@
 -module(open_loop_s3_loopback).
--export([start/1, stop/1, fail_next/3, requests/1, loop_requests/1, not_modified/1,
+-export([start/1, stop/1, fail_next/3, fail_next_loop_get/3, requests/1, loop_requests/1, not_modified/1,
          native_smoke/2, native_broker_smoke/2]).
 
 -define(ID, <<"fixture-access-key">>).
@@ -28,6 +28,9 @@ stop(Server) ->
 
 fail_next(Server, Count, Status) ->
     call(Server, {fail_next, lists:duplicate(Count, Status)}).
+
+fail_next_loop_get(Server, Count, Status) ->
+    call(Server, {fail_next, lists:duplicate(Count, {get_loop, Status})}).
 
 requests(Server) -> call(Server, requests).
 not_modified(Server) -> call(Server, not_modified).
@@ -68,20 +71,28 @@ handle(Socket, PageSize, Objects, Faults) ->
     try
         {Method, Target, Headers, Body} = request(Socket),
         {Path, Query} = verify(Method, Target, Headers, Body),
-        case Faults of
-            [Status | Rest] ->
+        case next_fault(Method, Path, Query, Objects, Faults) of
+            {Status, Rest} ->
                 reply(Socket, Method, Status, [], <<>>),
                 {Objects, Rest, other, Status};
-            [] ->
+            none ->
                 {Status, ResponseHeaders, ResponseBody, Next} =
                     route(Method, Path, Query, Headers, Body, PageSize, Objects),
                 reply(Socket, Method, Status, ResponseHeaders, ResponseBody),
-                {Next, [], request_kind(Method, Path, Query, Objects, Next), Status}
+                {Next, Faults, request_kind(Method, Path, Query, Objects, Next), Status}
         end
     catch
         _:_ ->
             reply(Socket, <<"GET">>, 403, [], error_xml(<<"SignatureDoesNotMatch">>)),
             {Objects, Faults, other, 403}
+    end.
+
+next_fault(_, _, _, _, []) -> none;
+next_fault(_, _, _, _, [Status | Rest]) when is_integer(Status) -> {Status, Rest};
+next_fault(Method, Path, Query, Objects, [{Kind, Status} | Rest]) ->
+    case request_kind(Method, Path, Query, Objects, Objects) of
+        Kind -> {Status, Rest};
+        _ -> none
     end.
 
 request_kind(<<"GET">>, <<"/test-bucket">>, #{<<"list-type">> := <<"2">>, <<"prefix">> := Prefix}, _, _) ->
@@ -115,7 +126,8 @@ owner_only_change(<<"/test-bucket/", Key/binary>>, Before, After) ->
     end.
 
 without_owner(Root) ->
-    Defaults = #{<<"_child_versions">> => #{}, <<"_effect_reservations">> => #{}},
+    Defaults = #{<<"_child_versions">> => #{}, <<"_effect_reservations">> => #{},
+                 <<"_legacy_children_imported">> => false},
     maps:merge(Defaults, maps:remove(<<"_lease_owner">>, Root)).
 
 count_request(Kind, {Count, Lists, Gets, Puts, Claims}) ->
@@ -311,7 +323,9 @@ native_smoke(Bin, Directory) ->
             [LoopId | _] = binary:split(Id, <<"\"">>),
             {Second, SecondUrl} = start_native(Bin, Directory, Env),
             try
+                Before = not_modified(Server),
                 {ok, 200, Record} = web_request(get, SecondUrl ++ "/api/v1/loops/" ++ binary_to_list(LoopId), ""),
+                true = not_modified(Server) =:= Before + 1,
                 {_, _} = binary:match(Record, <<"\"name\":\"Native S3\"">>),
                 false = filelib:is_dir(Directory ++ "/must-not-exist"),
                 io:format("smoke-beamc: S3 fail-fast, readiness and shared native persistence ok~n")
