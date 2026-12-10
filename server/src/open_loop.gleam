@@ -30,6 +30,7 @@ import open_loop/registry
 import open_loop/smoke
 import open_loop/storage/config as storage_config
 import open_loop/storage/port as storage_port
+import open_loop/storage/reclaimer
 import open_loop/storage/s3
 import open_loop/store
 import open_loop/vcs
@@ -402,6 +403,7 @@ fn start_application(
       |> mist.port(port)
       |> mist.supervised,
     )
+    |> supervisor.add(reclaimer.supervised(storage))
     |> supervisor.start,
   )
   logging.log(

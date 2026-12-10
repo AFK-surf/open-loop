@@ -127,7 +127,7 @@ owner_only_change(<<"/test-bucket/", Key/binary>>, Before, After) ->
 
 without_owner(Root) ->
     Defaults = #{<<"_child_versions">> => #{}, <<"_effect_reservations">> => #{},
-                 <<"_legacy_children_imported">> => false},
+                 <<"_legacy_children_imported">> => false, <<"_version_fence">> => null},
     maps:merge(Defaults, maps:remove(<<"_lease_owner">>, Root)).
 
 count_request(Kind, {Count, Lists, Gets, Puts, Claims}) ->

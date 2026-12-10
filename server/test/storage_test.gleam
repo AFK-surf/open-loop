@@ -9,7 +9,9 @@ import gleam/result
 import gleam/string
 import open_loop/model
 import open_loop/storage/local_fs
+import open_loop/storage/loop_fence
 import open_loop/storage/port
+import open_loop/storage/reclaimer
 import open_loop/storage/s3.{Config}
 import open_loop/storage/s3_sigv4.{Credentials, Request}
 import open_loop/storage/s3_xml
@@ -395,6 +397,330 @@ pub fn standalone_child_preserves_a_concurrent_root_update_test() {
   let _ = remove_root(root)
 }
 
+pub fn reclaims_old_versions_and_failed_cas_on_both_backends_test() {
+  let root = "/tmp/open-loop-storage-" <> random_hex(12)
+  let #(server, endpoint) = s3_loopback.start(4)
+  reclaim_history(local_fs.new(root), 36)
+  reclaim_history(s3_loopback.storage(endpoint, "reclaim-history"), 4)
+  s3_loopback.stop(server)
+  let _ = remove_root(root)
+}
+
+fn reclaim_history(storage: port.Storage, writes: Int) {
+  let loop = sample_loop("ws_local")
+  let id = loop.id
+  let assert Ok(st) = store.start_with_storage(storage, None)
+  assert store.put_loop(st, loop) == Ok(loop)
+  list.each(list.repeat(Nil, writes) |> list.index_map(fn(_, i) { i }), fn(i) {
+    let assert Ok(_) = store.put_signal(st, gc_signal(id, i))
+  })
+  let failed =
+    port.Storage(..storage, put_if_match: fn(_, _, _) {
+      Error(port.PreconditionFailed)
+    })
+  let assert Ok(failing_store) = store.start_with_storage(failed, None)
+  list.each([101, 102], fn(value) {
+    assert store.replace_loop(failing_store, loop, loop, [
+        store.signal_write(gc_signal(id, value)),
+      ])
+      == Error(store.Conflict("stored record has changed"))
+  })
+
+  let dir = loop_fence.version_directory(id)
+  let assert Ok(versions) = storage.list(dir)
+  assert list.length(versions) == writes + 2
+  let before = gc_visible_bytes(st, id)
+  let assert Ok(Some(plan)) =
+    reclaimer.plan_loop(storage, id, gc_time(storage, id))
+  let assert Ok(#(remaining, deleted)) = reclaimer.delete_batch(storage, plan)
+  assert deleted == int.min(32, writes + 1)
+  let assert Ok(#(_, deleted)) = reclaimer.delete_batch(storage, remaining)
+  assert deleted == int.max(0, writes + 1 - 32)
+  let assert Ok(#(root, _)) =
+    loop_fence.read(storage, "loops/" <> id <> ".json")
+  let assert Ok(retained) = storage.list(dir)
+  assert list.length(retained) == dict.size(root.children)
+  assert list.length(retained) == 1
+  assert gc_visible_bytes(st, id) == before
+}
+
+pub fn reclaimer_interleaves_safely_with_root_publication_test() {
+  let root = "/tmp/open-loop-storage-" <> random_hex(12)
+  let disk = local_fs.new(root)
+  let loop = sample_loop("ws_local")
+  let before_cas = process.new_subject()
+  let storage =
+    port.Storage(..disk, put_if_match: fn(path, etag, bytes) {
+      // Enter the collector after Store stages a version but before its CAS.
+      case process.receive(before_cas, 0) {
+        Ok(#(version_count, offset, expected_deleted)) -> {
+          let assert Ok(versions) =
+            disk.list(loop_fence.version_directory(loop.id))
+          assert list.length(versions) == version_count
+          let now = gc_time(disk, loop.id) - offset
+          let assert Ok(Some(plan)) = reclaimer.plan_loop(disk, loop.id, now)
+          let assert Ok(#(_, count)) = reclaimer.delete_batch(disk, plan)
+          assert count == expected_deleted
+        }
+        Error(Nil) -> Nil
+      }
+      disk.put_if_match(path, etag, bytes)
+    })
+  let assert Ok(st) = store.start_with_storage(storage, None)
+  assert store.put_loop(st, loop) == Ok(loop)
+  process.send(before_cas, #(1, 2, 0))
+  let signal = gc_signal(loop.id, 10)
+  assert store.put_signal(st, signal) == Ok(signal)
+  // The collector fences and deletes the delayed version. The caller stages
+  // a new one before retrying and publishes exactly one replacement signal.
+  process.send(before_cas, #(2, 0, 1))
+  let newest = gc_signal(loop.id, 20)
+  assert store.put_signal(st, newest) == Ok(newest)
+  let assert Ok(versions) = disk.list(loop_fence.version_directory(loop.id))
+  assert list.length(versions) == 2
+  assert store.list_signals(st, loop.id) == Ok([newest])
+  let _ = remove_root(root)
+}
+
+pub fn replicas_can_reclaim_the_same_version_and_missing_roots_are_skipped_test() {
+  let #(server, endpoint) = s3_loopback.start(4)
+  let a = s3_loopback.storage(endpoint, "reclaim-replicas")
+  let b = s3_loopback.storage(endpoint, "reclaim-replicas")
+  let assert Ok(st) = store.start_with_storage(a, None)
+  let loop = sample_loop("ws_local")
+  assert store.put_loop(st, loop) == Ok(loop)
+  let assert Ok(_) = store.put_signal(st, gc_signal(loop.id, 10))
+  let retained = gc_signal(loop.id, 20)
+  assert store.put_signal(st, retained) == Ok(retained)
+  let now = gc_time(a, loop.id)
+  // Both plans are made before either replica issues its delete.
+  let assert Ok(Some(first)) = reclaimer.plan_loop(a, loop.id, now)
+  let assert Ok(Some(second)) = reclaimer.plan_loop(b, loop.id, now)
+  let reports = process.new_subject()
+  list.each([#(a, first), #(b, second)], fn(pair) {
+    let _ =
+      process.spawn(fn() {
+        process.send(reports, reclaimer.delete_batch(pair.0, pair.1))
+      })
+    Nil
+  })
+  let assert Ok(Ok(#(_, 1))) = process.receive(reports, 2000)
+  let assert Ok(Ok(#(_, 1))) = process.receive(reports, 2000)
+  let assert Ok([_]) = a.list(loop_fence.version_directory(loop.id))
+  assert store.list_signals(st, loop.id) == Ok([retained])
+  let path = "loop_versions/no_root/retained.json"
+  let assert Ok(_) = a.put_if_none_match(path, <<>>)
+  assert reclaimer.plan_loop(a, "no_root", gc_time(a, "no_root")) == Ok(None)
+  let assert Ok(_) = a.read_object(path)
+  s3_loopback.stop(server)
+}
+
+pub fn reclaimer_continues_after_corrupt_roots_and_failed_deletes_test() {
+  let path = "/tmp/open-loop-storage-" <> random_hex(12)
+  let disk = local_fs.new(path)
+  let assert Ok(st) = store.start_with_storage(disk, None)
+  let bad = "loop_a_corrupt"
+  let blocked = "loop_b_blocked"
+  let clean = "loop_c_clean"
+  let loop = sample_loop("ws_local")
+  list.each([blocked, clean], fn(id) {
+    let assert Ok(_) = store.put_loop(st, model.Loop(..loop, id:))
+    Nil
+  })
+  let assert Ok(_) = disk.write_atomic("loops/" <> bad <> ".json", <<255>>)
+  let orphan = fn(id) { loop_fence.version_directory(id) <> "/orphan.json" }
+  list.each([bad, blocked, clean], fn(id) {
+    let assert Ok(_) = disk.put_if_none_match(orphan(id), <<>>)
+    Nil
+  })
+  let attempts = process.new_subject()
+  let storage =
+    port.Storage(..disk, delete: fn(path) {
+      process.send(attempts, path)
+      case path == orphan(blocked) {
+        True -> Error(port.PermissionDenied)
+        False -> disk.delete(path)
+      }
+    })
+  let cutoff = gc_time(disk, clean) + 1000
+  let state =
+    list.fold(list.repeat(Nil, 8), reclaimer.new_sweep(0), fn(state, _) {
+      let assert #(next, Ok(_)) = reclaimer.step(storage, state, cutoff, 0)
+      next
+    })
+  assert list.map(list.repeat(Nil, 4), fn(_) { process.receive(attempts, 0) })
+    == [
+      Ok(orphan(blocked)),
+      Ok(orphan(blocked)),
+      Ok(orphan(blocked)),
+      Ok(orphan(clean)),
+    ]
+  assert disk.read_object(orphan(clean)) == Error(port.NotFound)
+  let assert Ok(_) = disk.read_object(orphan(bad))
+  let assert Ok(_) = disk.read_object(orphan(blocked))
+  let assert #(_, Ok(_)) = reclaimer.step(storage, state, cutoff, 0)
+  let _ = remove_root(path)
+}
+
+pub fn repeated_delete_failures_defer_new_fences_across_sweeps_test() {
+  let path = "/tmp/open-loop-storage-" <> random_hex(12)
+  let disk = local_fs.new(path)
+  let assert Ok(st) = store.start_with_storage(disk, None)
+  let loop = sample_loop("ws_local")
+  assert store.put_loop(st, loop) == Ok(loop)
+  let orphan = loop_fence.version_directory(loop.id) <> "/orphan.json"
+  let assert Ok(_) = disk.put_if_none_match(orphan, <<>>)
+  let root_puts = process.new_subject()
+  let storage =
+    port.Storage(
+      ..disk,
+      put_if_match: fn(path, etag, bytes) {
+        process.send(root_puts, path)
+        disk.put_if_match(path, etag, bytes)
+      },
+      delete: fn(_) { Error(port.PermissionDenied) },
+    )
+  let cutoff = gc_time(disk, loop.id)
+  let tick = fn(state, monotonic_now) {
+    let assert #(next, Ok(_)) =
+      reclaimer.step(storage, state, cutoff, monotonic_now)
+    next
+  }
+  let deferred =
+    list.fold(list.repeat(Nil, 5), reclaimer.new_sweep(0), fn(state, _) {
+      tick(state, 0)
+    })
+  let root_path = "loops/" <> loop.id <> ".json"
+  assert process.receive(root_puts, 0) == Ok(root_path)
+  assert process.receive(root_puts, 0) == Error(Nil)
+
+  // Even a real root change must not cancel the delete cooldown.
+  let assert Ok(_) =
+    store.update_loop_cas(st, loop.id, fn(loop) {
+      Ok(model.Loop(..loop, name: "A longer name recorded during the cooldown"))
+    })
+  let deferred =
+    list.fold([60_000, 120_000, 180_000, 899_999], deferred, fn(state, at) {
+      tick(state, at) |> tick(at)
+    })
+  assert process.receive(root_puts, 0) == Error(Nil)
+  let assert Ok(_) = disk.read_object(orphan)
+
+  // Once the cooldown and scan interval have elapsed the Loop can retry.
+  let _ = tick(deferred, 960_000) |> tick(960_000)
+  assert process.receive(root_puts, 0) == Ok(root_path)
+  assert process.receive(root_puts, 0) == Error(Nil)
+  let _ = remove_root(path)
+}
+
+pub fn reclaimer_uses_the_root_committed_after_the_version_listing_test() {
+  let #(server, endpoint) = s3_loopback.start(4)
+  let reader = s3_loopback.storage(endpoint, "reclaim-fresh")
+  let writer = s3_loopback.storage(endpoint, "reclaim-fresh")
+  let assert Ok(st) = store.start_with_storage(reader, None)
+  let loop = sample_loop("ws_local")
+  let path = "loops/" <> loop.id <> ".json"
+  let dir = loop_fence.version_directory(loop.id)
+  assert store.put_loop(st, loop) == Ok(loop)
+  let assert Ok(_) = store.put_signal(st, gc_signal(loop.id, 1))
+  let assert Ok(#(root, etag)) = loop_fence.read(reader, path)
+  let newest = gc_signal(loop.id, 2)
+  let assert Ok(staged) =
+    loop_fence.stage_child(
+      writer,
+      root,
+      "signals/" <> loop.id <> "/" <> newest.id <> ".json",
+      json.to_string(model.signal_to_json(newest)),
+      loop_fence.publication_deadline(),
+    )
+  let now = gc_time(reader, loop.id)
+  let storage =
+    port.Storage(..reader, list: fn(path_to_list) {
+      let entries = reader.list(path_to_list)
+      case path_to_list == dir {
+        True -> {
+          assert loop_fence.write(writer, path, etag, staged) == Ok(Nil)
+        }
+        False -> Nil
+      }
+      entries
+    })
+  let assert Ok(Some(plan)) = reclaimer.plan_loop(storage, loop.id, now)
+  let assert Ok(#(_, 1)) = reclaimer.delete_batch(storage, plan)
+  let assert Ok([_]) = reader.list(dir)
+  assert store.list_signals(st, loop.id) == Ok([newest])
+  s3_loopback.stop(server)
+}
+
+pub fn reclaimed_legacy_children_preserve_visible_records_test() {
+  let root = "/tmp/open-loop-storage-" <> random_hex(12)
+  let storage = local_fs.new(root)
+  let loop = sample_loop("ws_local")
+  let loop_raw = json.to_string(model.loop_to_json(loop))
+  let signal = gc_signal(loop.id, 15)
+  let child_path = "signals/" <> loop.id <> "/" <> signal.id <> ".json"
+  let raw = json.to_string(model.signal_to_json(signal))
+  let assert Ok(_) =
+    storage.write_atomic("loops/" <> loop.id <> ".json", <<loop_raw:utf8>>)
+  let assert Ok(_) = storage.write_atomic(child_path, <<raw:utf8>>)
+  let assert Ok(Some(plan)) = reclaimer.plan_loop(storage, loop.id, 0)
+  let assert Ok(#(_, 0)) = reclaimer.delete_batch(storage, plan)
+  let assert Ok(_) = storage.read_object(child_path)
+
+  let assert Ok(st) = store.start_with_storage(storage, None)
+  let before = gc_visible_bytes(st, loop.id)
+  let stray = "signals/" <> loop.id <> "/not_imported.json"
+  let assert Ok(_) = storage.write_atomic(stray, <<raw:utf8>>)
+  let assert Ok(Some(plan)) =
+    reclaimer.plan_loop(storage, loop.id, gc_time(storage, loop.id))
+  let assert Ok(#(_, 1)) = reclaimer.delete_batch(storage, plan)
+  assert storage.read_object(child_path) == Error(port.NotFound)
+  let assert Ok(_) = storage.read_object(stray)
+  assert gc_visible_bytes(st, loop.id) == before
+  let _ = remove_root(root)
+}
+
+fn gc_time(storage: port.Storage, id: String) -> Int {
+  let assert Ok(entries) = storage.list(loop_fence.version_directory(id))
+  list.fold(entries, 0, fn(newest, entry) { int.max(newest, entry.mtime_ms) })
+  + loop_fence.reclamation_grace_ms()
+  + 1
+}
+
+fn gc_signal(loop_id: String, value: Int) -> model.Signal {
+  model.Signal(
+    "signal_gc",
+    loop_id,
+    "manual",
+    "Observed",
+    Some(value),
+    dict.new(),
+    "info",
+    1,
+  )
+}
+
+fn gc_visible_bytes(st: store.Store, id: String) -> String {
+  let assert Ok(snapshot) = store.get_loop_snapshot(st, id)
+  let assert Ok(#(_, children)) = store.snapshot_children(st, snapshot)
+  let assert Ok(signals) = store.list_signals(st, id)
+  let assert Ok(suggestions) = store.list_suggestions(st, id)
+  let assert Ok(solutions) = store.list_solutions(st, id)
+  let assert Ok(runs) = store.list_runs(st, id)
+  let assert Ok(reflections) = store.list_reflections(st, id)
+  assert children
+    == store.LoopChildren(signals, suggestions, solutions, runs, reflections)
+  json.object([
+    #("loop", model.loop_to_json(store.snapshot_loop(snapshot))),
+    #("signals", json.array(signals, model.signal_to_json)),
+    #("suggestions", json.array(suggestions, model.suggestion_to_json)),
+    #("solutions", json.array(solutions, model.solution_to_json)),
+    #("runs", json.array(runs, model.build_run_to_json)),
+    #("reflections", json.array(reflections, model.reflection_to_json)),
+  ])
+  |> json.to_string
+}
+
 pub fn migrated_and_new_loop_snapshots_skip_legacy_lists_test() {
   let #(server, endpoint) = s3_loopback.start(10)
   let storage = s3_loopback.storage(endpoint, "legacy-children")
@@ -431,7 +757,7 @@ pub fn migrated_and_new_loop_snapshots_skip_legacy_lists_test() {
     let before = s3_loopback.requests(server)
     let hits = s3_loopback.not_modified(server)
     let assert Ok(snapshot) = store.get_loop_snapshot(st, loop.id)
-    let assert Ok(children) = store.snapshot_children(st, snapshot)
+    let assert Ok(#(_, children)) = store.snapshot_children(st, snapshot)
     assert children.signals == [signal]
     assert s3_loopback.requests(server) == before + 1
     assert s3_loopback.not_modified(server) == hits + 1

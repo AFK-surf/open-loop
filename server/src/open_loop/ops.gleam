@@ -2399,14 +2399,24 @@ fn run_loop_get(
   use snapshot <- result.try(
     store.get_loop_snapshot(ctx.store, id) |> result.map_error(map_store_error),
   )
-  let loop = store.snapshot_loop(snapshot)
-  use _ <- result.try(case can_access_workspace(ctx, loop.workspace_id) {
+  let workspace_id = store.snapshot_loop(snapshot).workspace_id
+  use _ <- result.try(case can_access_workspace(ctx, workspace_id) {
     True -> Ok(Nil)
     False -> Error(NotFound("resource not found"))
   })
-  use children <- result.try(
+  use #(snapshot, children) <- result.try(
     store.snapshot_children(ctx.store, snapshot)
     |> result.map_error(map_store_error),
+  )
+  let loop = store.snapshot_loop(snapshot)
+  use _ <- result.try(
+    case
+      loop.workspace_id == workspace_id
+      || can_access_workspace(ctx, loop.workspace_id)
+    {
+      True -> Ok(Nil)
+      False -> Error(NotFound("resource not found"))
+    },
   )
   let recent =
     children.signals |> list.reverse |> list.take(200) |> list.reverse

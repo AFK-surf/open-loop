@@ -14,6 +14,9 @@ import gleam/string
 import open_loop/model.{type Loop}
 import open_loop/storage/port.{type Storage, type StorageError}
 
+pub const publication_interrupted =
+  "Loop publication did not commit; retry the request"
+
 pub type Root {
   Root(
     loop: Loop,
@@ -21,11 +24,12 @@ pub type Root {
     children: Dict(String, String),
     effects: Dict(String, Int),
     legacy_children_imported: Bool,
+    version_fence: Option(String),
   )
 }
 
 pub fn new(loop: Loop) -> Root {
-  Root(loop, None, dict.new(), dict.new(), True)
+  Root(loop, None, dict.new(), dict.new(), True, None)
 }
 
 pub fn read(
@@ -33,15 +37,18 @@ pub fn read(
   path: String,
 ) -> Result(#(Root, String), StorageError) {
   use object <- result.try(storage.read_object(path))
-  use raw <- result.try(
-    bit_array.to_string(object.bytes)
-    |> result.replace_error(port.IoError("invalid Loop record encoding")),
-  )
   use root <- result.map(
-    json.parse(raw, decoder())
-    |> result.replace_error(port.IoError("invalid Loop record")),
+    parse_root(object.bytes) |> result.map_error(port.IoError),
   )
   #(root, object.etag)
+}
+
+pub fn parse_root(bytes: BitArray) -> Result(Root, String) {
+  use raw <- result.try(
+    bit_array.to_string(bytes)
+    |> result.replace_error("invalid Loop record encoding"),
+  )
+  json.parse(raw, decoder()) |> result.replace_error("invalid Loop record")
 }
 
 pub fn decoder() -> decode.Decoder(Root) {
@@ -69,6 +76,11 @@ pub fn decoder_for(loop_decoder: decode.Decoder(Loop)) -> decode.Decoder(Root) {
     False,
     decode.bool,
   )
+  use version_fence <- decode.optional_field(
+    "_version_fence",
+    None,
+    decode.optional(decode.string),
+  )
   use loop <- decode.then(loop_decoder)
   decode.success(Root(
     loop:,
@@ -76,6 +88,7 @@ pub fn decoder_for(loop_decoder: decode.Decoder(Loop)) -> decode.Decoder(Root) {
     children:,
     effects:,
     legacy_children_imported:,
+    version_fence:,
   ))
 }
 
@@ -88,11 +101,88 @@ pub fn write(
   storage.put_if_match(path, etag, encode(root)) |> result.replace(Nil)
 }
 
+fn write_before(
+  storage: Storage,
+  path: String,
+  etag: String,
+  root: Root,
+  deadline_ms: Int,
+) -> Result(Nil, StorageError) {
+  let bytes = encode(root)
+  use _ <- result.try(retry_budget(deadline_ms))
+  storage.put_if_match(path, etag, bytes) |> result.replace(Nil)
+}
+
+/// Retry a root mutation once if reclamation was the only change. Rebuild
+/// from the refreshed root so no previously staged version crosses the fence.
+pub fn publish(
+  storage: Storage,
+  path: String,
+  root: Root,
+  etag: String,
+  deadline_ms: Int,
+  prepare: fn(Root) -> Result(Root, e),
+  map_error: fn(StorageError) -> e,
+) -> Result(Nil, e) {
+  let commit = fn(root, etag) {
+    use updated <- result.try(prepare(root))
+    case write_before(storage, path, etag, updated, deadline_ms) {
+      Error(port.PreconditionFailed) -> Ok(False)
+      Error(error) -> Error(map_error(error))
+      Ok(_) -> Ok(True)
+    }
+  }
+  use committed <- result.try(commit(root, etag))
+  case committed {
+    True -> Ok(Nil)
+    False -> {
+      use #(current, etag) <- result.try(
+        after_reclamation(storage, path, root) |> result.map_error(map_error),
+      )
+      use _ <- result.try(
+        retry_budget(deadline_ms) |> result.map_error(map_error),
+      )
+      use committed <- result.try(commit(current, etag))
+      case committed {
+        True -> Ok(Nil)
+        False -> {
+          use _ <- result.try(
+            after_reclamation(storage, path, current)
+            |> result.map_error(map_error),
+          )
+          Error(map_error(port.ConnectionFailed(publication_interrupted)))
+        }
+      }
+    }
+  }
+}
+
+fn after_reclamation(
+  storage: Storage,
+  path: String,
+  previous: Root,
+) -> Result(#(Root, String), StorageError) {
+  use #(current, etag) <- result.try(read(storage, path))
+  case
+    current.version_fence != previous.version_fence
+    && Root(..current, version_fence: previous.version_fence) == previous
+  {
+    True -> Ok(#(current, etag))
+    False -> Error(port.PreconditionFailed)
+  }
+}
+
+fn retry_budget(deadline_ms: Int) -> Result(Nil, StorageError) {
+  within_deadline(deadline_ms)
+  |> result.replace_error(port.ConnectionFailed(publication_interrupted))
+}
+
 pub fn encode(root: Root) -> BitArray {
   let payload =
     json.object([
       #("_lease_owner", json.nullable(root.owner, json.string)),
       #("_legacy_children_imported", json.bool(root.legacy_children_imported)),
+      #("_version_fence", json.nullable(root.version_fence, json.string)),
       #(
         "_child_versions",
         json.dict(root.children, fn(key) { key }, json.string),
@@ -135,11 +225,15 @@ pub fn write_child(
   deadline_ms: Int,
 ) -> Result(Nil, StorageError) {
   let payload = json.to_string(value)
+  let bytes = <<payload:utf8>>
   use #(root, etag) <- result.try(read(storage, loop_path))
   use _ <- result.try(check_owner(root, owner))
-  use version <- result.try(
-    stage_version(storage, root.loop.id, <<payload:utf8>>),
-  )
+  use version <- result.try(stage_version(
+    storage,
+    root.loop.id,
+    bytes,
+    deadline_ms,
+  ))
   publish_child(
     storage,
     loop_path,
@@ -150,6 +244,7 @@ pub fn write_child(
     etag,
     deadline_ms,
     1,
+    Some(bytes),
   )
 }
 
@@ -163,23 +258,51 @@ fn publish_child(
   etag: String,
   deadline_ms: Int,
   backoff_ms: Int,
+  restage: Option(BitArray),
 ) -> Result(Nil, StorageError) {
-  use _ <- result.try(within_deadline(deadline_ms))
   let updated = Root(..root, children: dict.insert(root.children, key, version))
-  case write(storage, path, etag, updated) {
+  let bytes = encode(updated)
+  use _ <- result.try(within_deadline(deadline_ms))
+  case storage.put_if_match(path, etag, bytes) |> result.replace(Nil) {
     Error(port.PreconditionFailed) -> {
       let remaining = deadline_ms - monotonic_ms()
-      use _ <- result.try(case remaining > 0 {
-        True -> Ok(process.sleep(jitter(int.min(backoff_ms, remaining))))
-        False -> Error(port.PreconditionFailed)
-      })
-      use _ <- result.try(within_deadline(deadline_ms))
+      case remaining > 0 {
+        True -> process.sleep(jitter(int.min(backoff_ms, remaining)))
+        False -> Nil
+      }
       use #(current, etag) <- result.try(read(storage, path))
       use _ <- result.try(check_owner(current, owner))
-      // Changes elsewhere in the root can be preserved. A concurrent
-      // version of this child must not be overwritten by a stale retry.
+      // Do not overwrite a concurrent write to the same child.
       case dict.get(current.children, key) == dict.get(root.children, key) {
-        True ->
+        False -> Error(port.PreconditionFailed)
+        True if current.version_fence != root.version_fence -> {
+          case restage {
+            None -> Error(port.ConnectionFailed(publication_interrupted))
+            Some(bytes) -> {
+              use _ <- result.try(retry_budget(deadline_ms))
+              use version <- result.try(stage_version(
+                storage,
+                current.loop.id,
+                bytes,
+                deadline_ms,
+              ))
+              publish_child(
+                storage,
+                path,
+                owner,
+                key,
+                version,
+                current,
+                etag,
+                deadline_ms,
+                1,
+                None,
+              )
+            }
+          }
+        }
+        True -> {
+          use _ <- result.try(within_deadline(deadline_ms))
           publish_child(
             storage,
             path,
@@ -190,8 +313,9 @@ fn publish_child(
             etag,
             deadline_ms,
             int.min(100, backoff_ms * 2),
+            restage,
           )
-        False -> Error(port.PreconditionFailed)
+        }
       }
     }
     outcome -> outcome
@@ -203,6 +327,30 @@ fn within_deadline(deadline_ms: Int) -> Result(Nil, StorageError) {
     True -> Ok(Nil)
     False -> Error(port.PreconditionFailed)
   }
+}
+
+pub fn publication_deadline() -> Int {
+  monotonic_ms() + port.operation_timeout_ms
+}
+
+/// Publication may start one final CAS before its deadline. Reserve another
+/// full storage operation for that CAS and two more for timestamp margin.
+pub fn reclamation_grace_ms() -> Int {
+  4 * port.operation_timeout_ms
+}
+
+/// Break the ETag of any publisher that could still introduce an old version.
+pub fn fence_reclamation(
+  storage: Storage,
+  path: String,
+  root: Root,
+  etag: String,
+) -> Result(String, StorageError) {
+  storage.put_if_match(
+    path,
+    etag,
+    encode(Root(..root, version_fence: Some(random_hex(16)))),
+  )
 }
 
 fn check_owner(root: Root, owner: Option(String)) -> Result(Nil, StorageError) {
@@ -218,10 +366,14 @@ pub fn stage_child(
   root: Root,
   key: String,
   payload: String,
+  deadline_ms: Int,
 ) -> Result(Root, StorageError) {
-  use version <- result.map(
-    stage_version(storage, root.loop.id, <<payload:utf8>>),
-  )
+  use version <- result.map(stage_version(
+    storage,
+    root.loop.id,
+    <<payload:utf8>>,
+    deadline_ms,
+  ))
   Root(..root, children: dict.insert(root.children, key, version))
 }
 
@@ -229,10 +381,16 @@ pub fn stage_version(
   storage: Storage,
   loop_id: String,
   payload: BitArray,
+  deadline_ms: Int,
 ) -> Result(String, StorageError) {
-  let version = "loop_versions/" <> loop_id <> "/" <> random_hex(16) <> ".json"
+  use _ <- result.try(retry_budget(deadline_ms))
+  let version = version_directory(loop_id) <> "/" <> random_hex(16) <> ".json"
   use _ <- result.map(storage.put_if_none_match(version, payload))
   version
+}
+
+pub fn version_directory(loop_id: String) -> String {
+  "loop_versions/" <> loop_id
 }
 
 /// Reserve the attempt before calling a provider. An ambiguous delivery can
@@ -257,12 +415,17 @@ pub fn reserve_effect(
           let effects =
             dict.filter(root.effects, fn(_, until) { now < until })
             |> dict.insert(key, now + duration_ms)
-          use _ <- result.map(write(
-            storage,
-            loop_path,
-            etag,
-            Root(..root, effects:),
-          ))
+          use _ <- result.map(
+            publish(
+              storage,
+              loop_path,
+              root,
+              etag,
+              publication_deadline(),
+              fn(current) { Ok(Root(..current, effects:)) },
+              fn(error) { error },
+            ),
+          )
           True
         }
       }

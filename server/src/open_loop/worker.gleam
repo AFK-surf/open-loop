@@ -35,6 +35,7 @@ import open_loop/model.{
 }
 import open_loop/monoid.{type MonoidClient}
 import open_loop/request_budget.{type Budget}
+import open_loop/storage/loop_fence
 import open_loop/storage/port as storage
 import open_loop/store.{type Store}
 import open_loop/vcs.{
@@ -4837,7 +4838,10 @@ fn map_store_err(e: store.StoreError) -> WorkerError {
     store.NotFound -> WorkerNotFound("loop not found")
     store.InvalidId(id) -> WorkerInvalid("invalid identifier: " <> id)
     store.Conflict(m) -> WorkerConflict(m)
-    store.IoError("storage permission denied") ->
+    store.IoError(reason)
+      if reason == "storage permission denied"
+      || reason == loop_fence.publication_interrupted
+    ->
       WorkerUnavailable("storage is temporarily unavailable; retry the request")
     store.IoError(_) ->
       WorkerOutcomeUnknown(
