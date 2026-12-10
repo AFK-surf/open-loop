@@ -2,8 +2,10 @@
 
 import gleam/erlang/process.{type Pid}
 import gleam/int
+import gleam/list
 import gleam/option
 import gleam/result
+import gleam/string
 import open_loop/broker/port as broker
 
 pub const ttl_ms = 30_000
@@ -30,12 +32,27 @@ pub type Renewal {
   Lost
 }
 
+const loop_key_prefix = "lease:loop:"
+
+pub fn unleased(
+  broker: broker.Broker,
+  loop_ids: List(String),
+) -> Result(List(String), String) {
+  broker.missing_keys(
+    broker,
+    list.map(loop_ids, fn(id) { loop_key_prefix <> id }),
+  )
+  |> result.map(
+    list.map(_, string.drop_start(_, string.length(loop_key_prefix))),
+  )
+}
+
 pub fn acquire(
   broker: broker.Broker,
   loop_id: String,
   duration_ms: Int,
 ) -> Result(Acquire, String) {
-  let key = "lease:loop:" <> loop_id
+  let key = loop_key_prefix <> loop_id
   let token = broker.instance_id <> ":" <> random_hex(16)
   let deadline_ms = broker.monotonic_ms() + duration_ms
   use acquired <- result.try(broker.kv_set_nx(broker, key, token, duration_ms))

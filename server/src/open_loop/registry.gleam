@@ -1,13 +1,4 @@
-//// Supervised OTP registry managing per-loop Worker actors via `factory_supervisor`.
-////
-//// Responsibilities:
-////   1. Autonomous loop boot: all persisted active loops with `cadence_ms > 0` are
-////      automatically started (both on initial server boot and after a `RestForOne` restart).
-////      Persistent Monoid Chats survive restarts, so `Building` loops remain ready for `run_report_pr`.
-////   2. On-demand worker lookup/spawn under `factory_supervisor` (only for loops that
-////      actually exist in `store`, never spawning unbounded actors for bogus IDs).
-////   3. Supervised crash recovery for autonomous workers: if a worker exits abnormally
-////      for an active autonomous loop, schedules a delayed respawn so 24/7 loops never stop.
+//// Routes Loop requests and coalesces starts. Discovery and all I/O run outside the registry.
 
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
@@ -20,10 +11,12 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import logging
+import open_loop/actor_call
 import open_loop/broker/lease
 import open_loop/broker/port as broker
 import open_loop/events
 import open_loop/model
+import open_loop/storage/port as storage
 import open_loop/store
 import open_loop/worker.{type RuntimeDeps, type Worker, type WorkerError}
 
@@ -31,16 +24,31 @@ pub type WorkerSupName =
   process.Name(factory_supervisor.Message(worker.StartArgs, Worker))
 
 pub opaque type Registry {
-  Registry(subject: Subject(Message), broker: broker.Broker)
+  Registry(subject: Subject(Message), deadline: Option(Int))
 }
 
 pub opaque type Message {
-  GetOrStart(loop_id: String, reply: Subject(Result(Worker, WorkerError)))
+  GetOrStart(loop_id: String, demand: Bool, reply: Option(Reply))
+  StartComplete(loop_id: String, pid: Pid, result: StartResult)
+  StartExpired(loop_id: String, pid: Pid)
   BootAutonomous
-  Discover(loop_id: String)
   YieldLease(loop_id: String)
-  RespawnLoop(loop_id: String)
-  WorkerDown(process.Down)
+  ProcessDown(process.Down)
+  Ping(Subject(Nil))
+}
+
+type Reply =
+  Subject(Result(Worker, WorkerError))
+
+type StartResult {
+  Started(Pid, Worker)
+  Skipped
+  Failed(WorkerError)
+}
+
+type Entry {
+  Starting(Pid, timer: process.Timer, demand: Bool, waiters: List(Reply))
+  Running(Pid, Worker, yield_requested: Bool)
 }
 
 type State {
@@ -51,9 +59,18 @@ type State {
     yielded: Dict(String, Int),
     worker_sup: WorkerSupName,
     self: Subject(Message),
-    workers: Dict(String, #(Pid, Worker, Option(lease.Lease))),
+    workers: Dict(String, Entry),
     by_pid: Dict(Pid, String),
   )
+}
+
+const retry_delay_ms = 125
+
+const discovery_parallelism = 8
+
+// Lookup, fence and load the claimed snapshot, including the Redis round trips.
+fn start_timeout_ms() -> Int {
+  3 * storage.operation_timeout_ms + 8000
 }
 
 pub fn from_name(name: process.Name(Message)) -> Registry {
@@ -62,9 +79,9 @@ pub fn from_name(name: process.Name(Message)) -> Registry {
 
 pub fn from_name_with_broker(
   name: process.Name(Message),
-  broker: broker.Broker,
+  _broker: broker.Broker,
 ) -> Registry {
-  Registry(subject: process.named_subject(name), broker:)
+  Registry(subject: process.named_subject(name), deadline: None)
 }
 
 pub fn worker_supervisor_spec(
@@ -103,7 +120,7 @@ fn start_with_name(
             let event = delivery.event
             case event.kind {
               "loop.created" | "loop.updated" | "loop.resumed" ->
-                process.send(self, Discover(event.loop_id))
+                process.send(self, GetOrStart(event.loop_id, False, None))
               _ -> Nil
             }
           })
@@ -113,10 +130,10 @@ fn start_with_name(
       let selector =
         process.new_selector()
         |> process.select(self)
-        |> process.select_monitors(WorkerDown)
+        |> process.select_monitors(ProcessDown)
       let handle = case name {
         Some(n) -> from_name_with_broker(n, broker)
-        None -> Registry(subject: self, broker:)
+        None -> Registry(subject: self, deadline: None)
       }
       actor.initialised(State(
         deps:,
@@ -167,279 +184,553 @@ pub fn supervised_with_broker(
 }
 
 pub fn discover(registry: Registry, loop_id: String) -> Nil {
-  case registry.broker.mode {
-    "redis" -> process.send(registry.subject, Discover(loop_id))
-    _ -> {
-      let _ = worker_for(registry, loop_id)
-      Nil
-    }
-  }
+  process.send(registry.subject, GetOrStart(loop_id, False, None))
+}
+
+/// Limit routing and worker execution to the caller's end-to-end deadline.
+pub fn with_deadline(registry: Registry, deadline: Int) -> Registry {
+  Registry(..registry, deadline: Some(deadline))
+}
+
+pub fn responsive(registry: Registry) -> Bool {
+  actor_call.call(registry.subject, 250, Ping) == Ok(Nil)
 }
 
 pub fn worker_for(
   registry: Registry,
   loop_id: String,
 ) -> Result(Worker, WorkerError) {
-  case registry.broker.mode {
-    "redis" ->
-      request_worker(
-        registry,
-        loop_id,
-        broker.monotonic_ms() + lease.ttl_ms + 2000,
-      )
-    _ -> process.call(registry.subject, 5000, GetOrStart(loop_id:, reply: _))
-  }
+  with_worker(registry, loop_id, Ok)
 }
 
-/// The owner finishes its current actor message and releases before another
-/// replica runs the request. Redis pub/sub accelerates handoff; TTL bounds it
-/// when the incumbent has crashed.
+/// A busy reply or normal lease exit tells the caller it can reroute. A
+/// missing reply after dispatch can hide a committed write, so never replay it.
+pub fn with_worker(
+  registry: Registry,
+  loop_id: String,
+  run: fn(Worker) -> Result(a, WorkerError),
+) -> Result(a, WorkerError) {
+  request_worker(
+    registry,
+    loop_id,
+    broker.monotonic_ms() + lease.ttl_ms + 2000,
+    run,
+  )
+}
+
 fn request_worker(
   registry: Registry,
   loop_id: String,
-  deadline: Int,
-) -> Result(Worker, WorkerError) {
-  let reply = process.new_subject()
-  process.send(registry.subject, GetOrStart(loop_id:, reply:))
-  case process.receive(reply, 5000) {
-    Ok(Error(worker.WorkerBusy)) ->
-      case broker.monotonic_ms() < deadline {
-        True -> {
-          broker.publish_async(
-            registry.broker,
-            "loop.lease.yield",
-            registry.broker.instance_id <> ":" <> loop_id,
-          )
-          process.sleep(125)
-          request_worker(registry, loop_id, deadline)
+  handoff_deadline: Int,
+  run: fn(Worker) -> Result(a, WorkerError),
+) -> Result(a, WorkerError) {
+  let deadline = case registry.deadline {
+    Some(deadline) -> int.min(handoff_deadline, deadline)
+    None -> handoff_deadline
+  }
+  let remaining = deadline - broker.monotonic_ms()
+  case remaining <= 0 {
+    True -> Error(worker.WorkerBusy)
+    False -> {
+      let route = lookup(registry.subject, loop_id, True, remaining)
+      let outcome = case route, broker.monotonic_ms() < deadline {
+        Ok(worker), True -> {
+          let worker = case registry.deadline {
+            Some(deadline) -> worker.with_deadline(worker, deadline)
+            None -> worker
+          }
+          run(worker)
         }
-        False -> Error(worker.WorkerBusy)
+        Ok(_), False -> Error(worker.WorkerBusy)
+        Error(error), _ -> Error(error)
       }
-    Ok(result) -> result
-    Error(_) -> Error(worker.WorkerInternal("loop registry timed out"))
+      case outcome, deadline - broker.monotonic_ms() {
+        Error(worker.WorkerBusy), remaining if remaining > 0 -> {
+          process.sleep(int.min(retry_delay_ms, remaining))
+          request_worker(registry, loop_id, handoff_deadline, run)
+        }
+        _, _ -> outcome
+      }
+    }
+  }
+}
+
+fn lookup(
+  subject: Subject(Message),
+  loop_id: String,
+  demand: Bool,
+  timeout: Int,
+) -> Result(Worker, WorkerError) {
+  case
+    actor_call.call(subject, timeout, fn(reply) {
+      GetOrStart(loop_id, demand, Some(reply))
+    })
+  {
+    Ok(outcome) -> outcome
+    Error(actor_call.TimedOut) ->
+      Error(worker.WorkerUnavailable(
+        "timed out waiting for a loop worker; retry the request",
+      ))
+    Error(_) -> Error(worker.WorkerBusy)
   }
 }
 
 fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
   case msg {
-    GetOrStart(loop_id, reply) -> {
-      let #(next_state, res) = ensure_worker(state, loop_id)
-      process.send(reply, res)
-      actor.continue(next_state)
+    Ping(reply) -> {
+      process.send(reply, Nil)
+      actor.continue(state)
     }
-    BootAutonomous -> {
-      case state.broker.mode {
-        "redis" -> {
-          // List outside the registry so S3 discovery cannot block API lookup.
-          let self = state.self
-          let deps = state.deps
-          let interval = state.scan_ms
-          let _ =
-            process.spawn_unlinked(fn() {
-              case store.list_loops(deps.store) {
-                Ok(loops) ->
-                  list.each(loops, fn(loop) {
-                    case model.is_autonomous_active(loop) {
-                      True -> process.send(self, Discover(loop.id))
-                      False -> Nil
-                    }
-                  })
-                Error(err) -> log_discovery_error(err)
-              }
-              let _ = process.send_after(self, interval, BootAutonomous)
-              Nil
-            })
-          let now = broker.monotonic_ms()
-          actor.continue(
-            State(
-              ..state,
-              yielded: dict.filter(state.yielded, fn(_, until) { until > now }),
-            ),
-          )
-        }
-        _ -> {
-          let next = case store.list_loops(state.deps.store) {
-            Ok(loops) ->
-              list.fold(loops, state, fn(acc, loop) {
-                case model.is_autonomous_active(loop) {
-                  True -> ensure_worker(acc, loop.id).0
-                  False -> acc
-                }
-              })
-            Error(err) -> {
-              log_discovery_error(err)
-              state
-            }
-          }
-          actor.continue(next)
-        }
-      }
-    }
-    YieldLease(loop_id) -> {
+    GetOrStart(loop_id, demand, reply) ->
+      actor.continue(route(state, loop_id, demand, reply))
+    StartComplete(loop_id, pid, outcome) ->
+      actor.continue(finish_start(state, loop_id, pid, outcome))
+    StartExpired(loop_id, pid) ->
       case dict.get(state.workers, loop_id) {
-        Ok(#(_, w, Some(_))) -> {
-          worker.yield_lease(w)
-          let yielded =
-            dict.insert(
-              state.yielded,
-              loop_id,
-              broker.monotonic_ms() + int.max(state.scan_ms, 1000),
-            )
-          actor.continue(State(..state, yielded:))
+        Ok(Starting(starter, ..)) if starter == pid -> {
+          process.kill(pid)
+          actor.continue(finish_start(
+            state,
+            loop_id,
+            pid,
+            Failed(worker.WorkerUnavailable(
+              "loop startup timed out; retry the request",
+            )),
+          ))
         }
         _ -> actor.continue(state)
       }
-    }
-    Discover(loop_id) | RespawnLoop(loop_id) ->
-      case
-        dict.has_key(state.workers, loop_id)
-        || dict.has_key(state.yielded, loop_id)
-      {
-        True -> actor.continue(state)
-        False ->
-          case store.get_loop(state.deps.store, loop_id) {
-            Ok(loop) ->
-              case model.is_autonomous_active(loop) {
-                True -> actor.continue(start_worker(state, loop_id).0)
-                False -> actor.continue(state)
-              }
-            Error(_) -> actor.continue(state)
-          }
-      }
-    WorkerDown(process.ProcessDown(pid:, reason:, ..)) ->
-      case dict.get(state.by_pid, pid) {
-        Ok(loop_id) -> {
-          case dict.get(state.workers, loop_id) {
-            Ok(#(_, _, Some(held))) -> {
-              let _ = lease.release(state.broker, held)
+    BootAutonomous -> {
+      let State(self:, deps:, broker:, scan_ms:, ..) = state
+      let _ =
+        process.spawn_unlinked(fn() {
+          scan(self, deps.store, broker)
+          case broker.mode {
+            "redis" -> {
+              let _ = process.send_after(self, scan_ms, BootAutonomous)
               Nil
             }
             _ -> Nil
           }
-          let cleaned =
+        })
+      let now = broker.monotonic_ms()
+      actor.continue(
+        State(
+          ..state,
+          yielded: dict.filter(state.yielded, fn(_, until) { until > now }),
+        ),
+      )
+    }
+    YieldLease(loop_id) ->
+      case dict.get(state.workers, loop_id) {
+        Ok(Running(pid, w, False)) -> {
+          worker.yield_lease(w)
+          actor.continue(
             State(
               ..state,
-              workers: dict.delete(state.workers, loop_id),
-              by_pid: dict.delete(state.by_pid, pid),
-            )
-          case reason {
-            process.Normal -> Nil
-            other -> {
-              logging.log(
-                logging.Warning,
-                "loop worker exited abnormally for "
-                  <> loop_id
-                  <> " ("
-                  <> string.inspect(other)
-                  <> "); scheduling respawn check",
-              )
-              let _ = process.send_after(state.self, 200, RespawnLoop(loop_id))
-              Nil
-            }
-          }
-          actor.continue(cleaned)
+              workers: dict.insert(
+                state.workers,
+                loop_id,
+                Running(pid, w, True),
+              ),
+            ),
+          )
         }
-        Error(_) -> actor.continue(state)
+        _ -> actor.continue(state)
       }
-    WorkerDown(process.PortDown(..)) -> actor.continue(state)
+    ProcessDown(process.ProcessDown(pid:, reason:, ..)) ->
+      actor.continue(process_down(state, pid, reason))
+    ProcessDown(process.PortDown(..)) -> actor.continue(state)
   }
 }
 
-fn log_discovery_error(err: store.StoreError) -> Nil {
-  logging.log(
-    logging.Warning,
-    "boot_autonomous skipped: " <> string.inspect(err),
+fn scan(
+  self: Subject(Message),
+  store: store.Store,
+  broker: broker.Broker,
+) -> Nil {
+  let candidates = {
+    use loops <- result.try(
+      store.list_loops(store) |> result.map_error(string.inspect),
+    )
+    let active =
+      list.filter(loops, model.is_autonomous_active)
+      |> list.map(fn(loop) { loop.id })
+    case broker.mode {
+      "redis" -> lease.unleased(broker, active)
+      _ -> Ok(active)
+    }
+  }
+  case candidates {
+    Ok(ids) ->
+      ids
+      |> list.sized_chunk(into: discovery_parallelism)
+      |> list.each(discover_batch(self, _))
+    Error(err) ->
+      logging.log(logging.Warning, "boot_autonomous skipped: " <> err)
+  }
+}
+
+/// Cold discovery admits a bounded number of speculative starts at once.
+fn discover_batch(self: Subject(Message), ids: List(String)) -> Nil {
+  let done = process.new_subject()
+  let deadline = broker.monotonic_ms() + start_timeout_ms() + 2000
+  list.each(ids, fn(id) {
+    let _ =
+      process.spawn_unlinked(fn() {
+        let _ = lookup(self, id, False, start_timeout_ms())
+        process.send(done, Nil)
+      })
+    Nil
+  })
+  list.each(ids, fn(_) {
+    let _ = process.receive(done, int.max(0, deadline - broker.monotonic_ms()))
+    Nil
+  })
+}
+
+fn route(
+  state: State,
+  loop_id: String,
+  demand: Bool,
+  reply: Option(Reply),
+) -> State {
+  case dict.get(state.workers, loop_id) {
+    Ok(Running(_, w, _)) -> {
+      send_reply(reply, Ok(w))
+      state
+    }
+    Ok(Starting(pid, timer, wanted, waiters)) -> {
+      let entry =
+        Starting(pid, timer, wanted || demand, add_waiter(waiters, reply))
+      State(..state, workers: dict.insert(state.workers, loop_id, entry))
+    }
+    Error(_) -> {
+      let until =
+        dict.get(state.yielded, loop_id) |> result.unwrap(broker.monotonic_ms())
+      // Give the requesting peer the first opportunity to acquire. The
+      // longer cooldown applies to speculative rediscovery only.
+      let until = case demand {
+        True -> until - int.max(state.scan_ms, 1000) + retry_delay_ms
+        False -> until
+      }
+      case broker.monotonic_ms() < until {
+        True -> {
+          send_reply(reply, Error(worker.WorkerBusy))
+          state
+        }
+        False -> launch(state, loop_id, demand, add_waiter([], reply))
+      }
+    }
+  }
+}
+
+fn add_waiter(waiters: List(Reply), reply: Option(Reply)) -> List(Reply) {
+  case reply {
+    Some(reply) -> [reply, ..waiters]
+    None -> waiters
+  }
+}
+
+fn send_reply(
+  reply: Option(Reply),
+  result: Result(Worker, WorkerError),
+) -> Nil {
+  case reply {
+    Some(reply) -> process.send(reply, result)
+    None -> Nil
+  }
+}
+
+fn launch(
+  state: State,
+  loop_id: String,
+  demand: Bool,
+  waiters: List(Reply),
+) -> State {
+  let State(deps:, broker:, worker_sup:, self:, ..) = state
+  let registry_pid = process.self()
+  let pid =
+    process.spawn_unlinked(fn() {
+      let outcome =
+        safe_call(
+          fn() {
+            start_worker(
+              deps,
+              broker,
+              worker_sup,
+              registry_pid,
+              loop_id,
+              demand,
+            )
+          },
+          fn(err) {
+            Failed(worker.WorkerInternal("failed to start loop worker: " <> err))
+          },
+        )
+      process.send(self, StartComplete(loop_id, process.self(), outcome))
+    })
+  let _ = process.monitor(pid)
+  let timer =
+    process.send_after(self, start_timeout_ms(), StartExpired(loop_id, pid))
+  State(
+    ..state,
+    workers: dict.insert(
+      state.workers,
+      loop_id,
+      Starting(pid, timer, demand, waiters),
+    ),
+    by_pid: dict.insert(state.by_pid, pid, loop_id),
   )
 }
 
-fn ensure_worker(
+fn finish_start(
   state: State,
   loop_id: String,
-) -> #(State, Result(Worker, WorkerError)) {
+  pid: Pid,
+  outcome: StartResult,
+) -> State {
   case dict.get(state.workers, loop_id) {
-    Ok(#(_, w, _)) -> #(state, Ok(w))
-    Error(_) ->
-      case store.get_loop(state.deps.store, loop_id) {
-        Error(store.NotFound) -> #(
-          state,
-          Error(worker.WorkerNotFound("loop not found")),
-        )
-        Error(store.InvalidId(id)) -> #(
-          state,
-          Error(worker.WorkerInvalid("invalid identifier: " <> id)),
-        )
-        Error(err) -> #(
-          state,
-          Error(worker.WorkerInternal("storage error: " <> string.inspect(err))),
-        )
-        Ok(_) -> start_worker(state, loop_id)
+    Ok(Starting(starter, timer, demand, waiters)) if starter == pid -> {
+      let _ = process.cancel_timer(timer)
+      let state = remove_entry(state, loop_id, pid)
+      case outcome {
+        Started(pid, worker) -> {
+          let _ = process.monitor(pid)
+          worker.adopt(worker)
+          reply_all(waiters, Ok(worker))
+          State(
+            ..state,
+            workers: dict.insert(
+              state.workers,
+              loop_id,
+              Running(pid, worker, False),
+            ),
+            by_pid: dict.insert(state.by_pid, pid, loop_id),
+          )
+        }
+        Skipped if demand -> launch(state, loop_id, True, waiters)
+        Skipped -> {
+          reply_all(waiters, Error(worker.WorkerBusy))
+          state
+        }
+        Failed(error) -> {
+          case error, demand {
+            worker.WorkerBusy, True ->
+              broker.publish_async(
+                state.broker,
+                "loop.lease.yield",
+                state.broker.instance_id <> ":" <> loop_id,
+              )
+            _, _ -> Nil
+          }
+          reply_all(waiters, Error(error))
+          state
+        }
+      }
+    }
+    _ -> {
+      case outcome {
+        Started(_, worker) -> worker.stop_unclaimed(worker)
+        _ -> Nil
+      }
+      state
+    }
+  }
+}
+
+fn reply_all(
+  waiters: List(Reply),
+  outcome: Result(Worker, WorkerError),
+) -> Nil {
+  list.each(waiters, fn(reply) { process.send(reply, outcome) })
+}
+
+fn remove_entry(state: State, loop_id: String, pid: Pid) -> State {
+  State(
+    ..state,
+    workers: dict.delete(state.workers, loop_id),
+    by_pid: dict.delete(state.by_pid, pid),
+  )
+}
+
+fn process_down(state: State, pid: Pid, reason: process.ExitReason) -> State {
+  case dict.get(state.by_pid, pid) {
+    Error(_) -> state
+    Ok(loop_id) ->
+      case dict.get(state.workers, loop_id) {
+        Ok(Starting(..)) ->
+          finish_start(
+            state,
+            loop_id,
+            pid,
+            Failed(worker.WorkerInternal(
+              "loop worker starter exited: " <> string.inspect(reason),
+            )),
+          )
+        Ok(Running(_, _, True)) -> {
+          let cleaned = remove_entry(state, loop_id, pid)
+          let until = broker.monotonic_ms() + int.max(state.scan_ms, 1000)
+          State(
+            ..cleaned,
+            yielded: dict.insert(cleaned.yielded, loop_id, until),
+          )
+        }
+        Ok(Running(..)) -> {
+          case reason {
+            process.Normal -> Nil
+            _ -> {
+              logging.log(
+                logging.Warning,
+                "loop worker exited for "
+                  <> loop_id
+                  <> ": "
+                  <> string.inspect(reason),
+              )
+              let _ =
+                process.send_after(
+                  state.self,
+                  200,
+                  GetOrStart(loop_id, False, None),
+                )
+              Nil
+            }
+          }
+          remove_entry(state, loop_id, pid)
+        }
+        Error(_) -> state
       }
   }
 }
 
 fn start_worker(
-  state: State,
+  deps: RuntimeDeps,
+  broker: broker.Broker,
+  worker_sup: WorkerSupName,
+  registry_pid: Pid,
   loop_id: String,
-) -> #(State, Result(Worker, WorkerError)) {
-  let acquired = case state.broker.mode {
-    "redis" ->
-      case lease.acquire(state.broker, loop_id, lease.ttl_ms) {
+  demand: Bool,
+) -> StartResult {
+  let acquired = case store.valid_id(loop_id), broker.mode {
+    False, _ -> Error(worker.WorkerInvalid("invalid identifier: " <> loop_id))
+    True, "redis" ->
+      case lease.acquire(broker, loop_id, lease.ttl_ms) {
         Ok(lease.Acquired(held)) -> Ok(Some(held))
         Ok(lease.Busy) -> Error(worker.WorkerBusy)
-        Error(err) -> Error(worker.WorkerInternal(err))
+        Error(_) -> Error(worker.WorkerUnavailable("Redis broker unavailable"))
       }
-    _ -> Ok(None)
+    True, _ -> Ok(None)
   }
   case acquired {
-    Error(err) -> #(state, Error(err))
+    Error(error) -> Failed(error)
     Ok(held) -> {
-      let sup = factory_supervisor.get_by_name(state.worker_sup)
-      let coordination = option.map(held, fn(held) { #(state.broker, held) })
-      let claimed = case coordination {
-        None -> Ok(state.deps.store)
-        Some(#(broker, held)) ->
-          store.claim_loop(state.deps.store, loop_id, lease.token(held), fn() {
-            lease.owns(broker, held)
-          })
-          |> result.map_error(fn(error) {
-            worker.WorkerInternal(
-              "failed to fence loop ownership: " <> string.inspect(error),
-            )
-          })
-      }
-      let started = {
-        use scoped <- result.try(claimed)
-        factory_supervisor.start_child(
-          sup,
-          worker.StartArgs(
-            loop_id,
-            worker.RuntimeDeps(..state.deps, store: scoped),
-            coordination,
-          ),
-        )
-        |> result.map_error(fn(error) {
-          worker.WorkerInternal(
-            "failed to start loop worker: " <> string.inspect(error),
-          )
-        })
-      }
-      case started {
-        Ok(started) -> {
-          let _ = process.monitor(started.pid)
-          let workers =
-            dict.insert(state.workers, loop_id, #(
-              started.pid,
-              started.data,
+      let outcome =
+        safe_call(
+          fn() {
+            start_claimed(
+              deps,
+              broker,
+              worker_sup,
+              registry_pid,
+              loop_id,
+              demand,
               held,
-            ))
-          let by_pid = dict.insert(state.by_pid, started.pid, loop_id)
-          #(State(..state, workers:, by_pid:), Ok(started.data))
-        }
-        Error(err) -> {
-          let _ = option.map(held, lease.release(state.broker, _))
-          #(state, Error(err))
+            )
+          },
+          fn(err) {
+            Failed(worker.WorkerInternal("failed to start loop worker: " <> err))
+          },
+        )
+      case outcome {
+        Started(..) -> Nil
+        _ -> {
+          let _ = option.map(held, lease.release(broker, _))
+          Nil
         }
       }
+      outcome
     }
   }
 }
+
+fn start_claimed(
+  deps: RuntimeDeps,
+  broker: broker.Broker,
+  worker_sup: WorkerSupName,
+  registry_pid: Pid,
+  loop_id: String,
+  demand: Bool,
+  held: Option(lease.Lease),
+) -> StartResult {
+  let outcome = {
+    use loop <- result.try(
+      store.get_loop(deps.store, loop_id) |> result.map_error(start_error),
+    )
+    case demand || model.is_autonomous_active(loop) {
+      False -> Ok(Skipped)
+      True -> {
+        let coordination = option.map(held, fn(held) { #(broker, held) })
+        use #(snapshot, scoped) <- result.try(case held {
+          None -> Ok(#(loop, deps.store))
+          Some(held) -> {
+            use scoped <- result.try(
+              store.claim_loop(deps.store, loop_id, lease.token(held), fn() {
+                lease.owns(broker, held)
+              })
+              |> result.map_error(start_error),
+            )
+            use snapshot <- result.map(
+              store.get_loop(scoped, loop_id) |> result.map_error(start_error),
+            )
+            #(snapshot, scoped)
+          }
+        })
+        use _ <- result.try(
+          case
+            process.is_alive(registry_pid)
+            && option.map(held, lease.valid) != Some(False)
+          {
+            True -> Ok(Nil)
+            False -> Error(worker.WorkerBusy)
+          },
+        )
+        use started <- result.map(
+          factory_supervisor.start_child(
+            factory_supervisor.get_by_name(worker_sup),
+            worker.StartArgs(
+              snapshot,
+              worker.RuntimeDeps(..deps, store: scoped),
+              coordination,
+            ),
+          )
+          |> result.map_error(fn(err) {
+            worker.WorkerInternal(
+              "failed to start loop worker: " <> string.inspect(err),
+            )
+          }),
+        )
+        Started(started.pid, started.data)
+      }
+    }
+  }
+  case outcome {
+    Ok(outcome) -> outcome
+    Error(error) -> Failed(error)
+  }
+}
+
+fn start_error(error: store.StoreError) -> WorkerError {
+  case error {
+    store.NotFound -> worker.WorkerNotFound("loop not found")
+    store.InvalidId(id) -> worker.WorkerInvalid("invalid identifier: " <> id)
+    store.Conflict(_) -> worker.WorkerBusy
+    store.IoError(_) ->
+      worker.WorkerUnavailable(
+        "storage is temporarily unavailable; retry the request",
+      )
+    _ -> worker.WorkerInternal("storage error: " <> string.inspect(error))
+  }
+}
+
+@external(erlang, "open_loop_ffi", "safe_call")
+fn safe_call(fun: fn() -> a, on_err: fn(String) -> a) -> a

@@ -55,3 +55,6 @@ pub fn verify_tls() -> Bool
 
 @external(erlang, "open_loop_redis_mock", "flush_all")
 pub fn flush_all(mock: Pid) -> Nil
+
+@external(erlang, "open_loop_redis_mock", "lease_requests")
+pub fn lease_requests(mock: Pid) -> #(Int, Int)

@@ -35,3 +35,7 @@ pub fn fail_next(server: Server, count: Int, status: Int) -> Nil
 
 @external(erlang, "open_loop_s3_loopback", "requests")
 pub fn requests(server: Server) -> Int
+
+/// LISTs, Loop GETs, Loop PUTs and the subset of PUTs that only changed the lease owner.
+@external(erlang, "open_loop_s3_loopback", "loop_requests")
+pub fn loop_requests(server: Server) -> #(Int, Int, Int, Int)

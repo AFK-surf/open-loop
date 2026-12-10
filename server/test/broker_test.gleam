@@ -237,3 +237,20 @@ pub fn flushall_retires_previous_lease_token_over_resp_test() {
   broker.stop(a)
   redis_mock.stop(mock)
 }
+
+pub fn discovery_batches_at_resp_array_limit_test() {
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let client = redis_mock.broker_on(port, "discovery")
+  let ids =
+    list.index_map(list.repeat(Nil, 16_385), fn(_, id) {
+      "loop_" <> int.to_string(id)
+    })
+  let assert Ok(lease.Acquired(_)) =
+    lease.acquire(client, "loop_16384", lease.ttl_ms)
+  let assert Ok(missing) = lease.unleased(client, ids)
+  assert list.length(missing) == 16_384
+  assert !list.contains(missing, "loop_16384")
+  assert redis_mock.lease_requests(redis) == #(2, 1)
+  broker.stop(client)
+  redis_mock.stop(redis)
+}

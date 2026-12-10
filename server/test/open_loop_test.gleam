@@ -45,6 +45,7 @@ import open_loop/worker
 import open_loop/workspace
 import redis_mock
 import s3_loopback
+import wisp
 import wisp/simulate
 
 pub fn main() -> Nil {
@@ -5939,7 +5940,10 @@ pub fn agent_metric_recommendation_roundtrip_test() {
 
   let events_sub = process.new_subject()
   events.subscribe(ctx.hub, process.self(), fn(ev) {
-    process.send(events_sub, ev)
+    case string.starts_with(ev.event.kind, "recommendation.") {
+      True -> process.send(events_sub, ev)
+      False -> Nil
+    }
   })
   let dispatch = process.new_subject()
   let _ =
@@ -6838,3 +6842,445 @@ pub fn ha_merge_attempt_is_reserved_and_reconciled_after_takeover_test() {
   redis_mock.stop(redis)
   s3_loopback.stop(s3)
 }
+
+pub fn registry_routes_hot_worker_while_another_start_is_blocked_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let storage = s3_loopback.storage(endpoint, "blocked-start")
+  let entered = process.new_subject()
+  let blocked_id = "loop_blocked"
+  let storage =
+    storage_port.Storage(
+      ..storage,
+      list: fn(prefix) {
+        case prefix {
+          "loops" -> Ok([])
+          _ -> storage.list(prefix)
+        }
+      },
+      read_object: fn(path) {
+        case path == "loops/" <> blocked_id <> ".json" {
+          True -> {
+            let release = process.new_subject()
+            process.send(entered, release)
+            let assert Ok(Nil) = process.receive(release, 4000)
+            Nil
+          }
+          False -> Nil
+        }
+        storage.read_object(path)
+      },
+    )
+  let #(ctx, root) =
+    start_test_replica(
+      storage,
+      broker.local(),
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let hot = sample_loop()
+  let blocked = Loop(..hot, id: blocked_id)
+  let assert Ok(_) = store.put_loop(ctx.store, hot)
+  let assert Ok(_) = store.put_loop(ctx.store, blocked)
+  let assert Ok(w) = registry.worker_for(ctx.registry, hot.id)
+  let started = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(started, registry.worker_for(ctx.registry, blocked_id))
+    })
+  let assert Ok(release) = process.receive(entered, 2000)
+  // Use a separate caller so the fixture remains blocked until hot lookup finishes.
+  let hot_lookup = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(hot_lookup, registry.worker_for(ctx.registry, hot.id))
+    })
+  assert process.receive(hot_lookup, 1000) == Ok(Ok(w))
+  let limited =
+    registry.with_deadline(ctx.registry, broker.monotonic_ms() + 250)
+  let assert Error(worker.WorkerUnavailable(_)) =
+    registry.worker_for(limited, blocked_id)
+  process.send(release, Nil)
+  let assert Ok(Ok(_)) = process.receive(started, 2000)
+  stop_replica(root)
+  s3_loopback.stop(s3)
+}
+
+pub fn ha_concurrent_alternating_signal_writes_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let a_broker = redis_mock.broker_on(port, "alternate")
+  let b_broker = redis_mock.broker_on(port, "alternate")
+  let storage = s3_loopback.storage(endpoint, "alternate")
+  let #(a, root_a) =
+    start_test_replica(
+      storage,
+      a_broker,
+      50,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let #(b, root_b) =
+    start_test_replica(
+      storage,
+      b_broker,
+      50,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop = sample_loop()
+  let assert Ok(_) = store.put_loop(a.store, loop)
+  let assert Ok(_) = registry.worker_for(a.registry, loop.id)
+  let path = "/api/v1/loops/" <> loop.id <> "/signals"
+  let replies = process.new_subject()
+  let _ =
+    list.index_map(list.repeat(Nil, 16), fn(_, i) {
+      let ctx = case i % 2 {
+        0 -> a
+        _ -> b
+      }
+      let _ =
+        process.spawn_unlinked(fn() {
+          let body = "{\"summary\":\"Observation " <> int.to_string(i) <> "\"}"
+          process.send(
+            replies,
+            http_req(ctx, ghttp.Post, path, body, json_headers()).status,
+          )
+        })
+      Nil
+    })
+  list.each(list.repeat(Nil, 16), fn(_) {
+    assert process.receive(replies, 4000) == Ok(201)
+  })
+  let assert Ok(signals) = store.list_signals(b.store, loop.id)
+  assert list.length(signals) == 16
+  stop_replica(root_a)
+  stop_replica(root_b)
+  broker.stop(a_broker)
+  broker.stop(b_broker)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+pub fn ha_discovery_skips_foreign_leases_and_idle_loop_puts_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let owner = redis_mock.broker_on(port, "idle")
+  let follower = redis_mock.broker_on(port, "idle")
+  let storage = s3_loopback.storage(endpoint, "idle")
+  let assert Ok(seed) = store.start_with_storage(storage, None)
+  let ids =
+    list.index_map(list.repeat(Nil, 6), fn(_, i) {
+      "loop_idle_" <> int.to_string(i)
+    })
+  list.each(ids, fn(id) {
+    let loop = Loop(..sample_loop(), id:, cadence_ms: 60_000)
+    assert store.put_loop(seed.data, loop) == Ok(loop)
+    let assert Ok(lease.Acquired(_)) = lease.acquire(owner, id, lease.ttl_ms)
+  })
+  let #(_, root) =
+    start_test_replica(
+      storage,
+      follower,
+      50,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let #(scans, attempts) = redis_mock.lease_requests(redis)
+  let #(lists, gets, puts, _) = s3_loopback.loop_requests(s3)
+  assert redis_mock.eventually(
+    fn() { redis_mock.lease_requests(redis).0 >= scans + 4 },
+    150,
+  )
+  let #(next_lists, next_gets, next_puts, _) = s3_loopback.loop_requests(s3)
+  // The first or last LIST can straddle a counter sample. Each complete
+  // store.list_loops still loads one root per Loop until listing uses ETags.
+  assert next_lists >= lists + 3
+  assert next_gets - gets <= { next_lists - lists + 1 } * list.length(ids)
+  assert redis_mock.lease_requests(redis).1 == attempts
+  assert next_puts == puts
+
+  // After one lease really disappears, exactly that Loop is fenced once.
+  let assert Ok(id) = list.first(ids)
+  let assert Ok(Nil) = broker.kv_del(owner, "lease:loop:" <> id)
+  assert redis_mock.eventually(fn() { has_loop_lease(follower, id) }, 100)
+  assert redis_mock.eventually(
+    fn() { s3_loopback.loop_requests(s3).3 == 1 },
+    100,
+  )
+  let #(scans, attempts) = redis_mock.lease_requests(redis)
+  assert redis_mock.eventually(
+    fn() { redis_mock.lease_requests(redis).0 >= scans + 4 },
+    150,
+  )
+  assert redis_mock.lease_requests(redis).1 == attempts
+  assert s3_loopback.loop_requests(s3).2 == next_puts + 1
+  stop_replica(root)
+  broker.stop(owner)
+  broker.stop(follower)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+pub fn worker_timeout_reports_unknown_and_does_not_replay_committed_signal_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let storage = s3_loopback.storage(endpoint, "timeout")
+  let writing = process.new_subject()
+  let storage =
+    storage_port.Storage(..storage, put_if_match: fn(path, etag, body) {
+      let release = process.new_subject()
+      process.send(writing, release)
+      let assert Ok(Nil) = process.receive(release, 4000)
+      storage.put_if_match(path, etag, body)
+    })
+  let #(ctx, root) =
+    start_test_replica(
+      storage,
+      broker.local(),
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop = sample_loop()
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+  let assert Ok(_) = registry.worker_for(ctx.registry, loop.id)
+  let reply = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let ctx =
+        ops.Context(
+          ..ctx,
+          registry: registry.with_deadline(
+            ctx.registry,
+            broker.monotonic_ms() + 650,
+          ),
+        )
+      process.send(
+        reply,
+        http_req(
+          ctx,
+          ghttp.Post,
+          "/api/v1/loops/" <> loop.id <> "/signals",
+          "{\"summary\":\"Delayed commit\"}",
+          json_headers(),
+        ),
+      )
+    })
+  let assert Ok(release) = process.receive(writing, 1500)
+  let assert Ok(resp) = process.receive(reply, 2000)
+  assert resp.status == 504
+  assert string.contains(
+    simulate.read_body(resp),
+    "\"code\":\"outcome_unknown\"",
+  )
+  process.send(release, Nil)
+  let assert Ok(signals) = store.list_signals(ctx.store, loop.id)
+  assert list.length(signals) == 1
+  stop_replica(root)
+  s3_loopback.stop(s3)
+}
+
+pub fn readiness_reports_unresponsive_registry_test() {
+  let #(ctx, _) =
+    start_test_ctx_full(
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let assert Ok(started) =
+    registry.start(
+      worker.RuntimeDeps(
+        ctx.store,
+        ctx.hub,
+        monoid.local_client(),
+        vcs.dry_run_vcs_provider(),
+      ),
+      process.new_name("unused_worker_supervisor"),
+    )
+  let ctx = ops.Context(..ctx, registry: started.data)
+  assert http_req(ctx, ghttp.Get, "/readyz", "", []).status == 200
+  assert suspend_process(started.pid)
+  let reply = http_req(ctx, ghttp.Get, "/readyz", "", [])
+  assert resume_process(started.pid)
+  assert reply.status == 503
+  assert string.contains(
+    simulate.read_body(reply),
+    "\"registry_responsive\":false",
+  )
+  assert http_req(ctx, ghttp.Get, "/readyz", "", []).status == 200
+}
+
+@external(erlang, "erlang", "suspend_process")
+fn suspend_process(pid: process.Pid) -> Bool
+
+@external(erlang, "erlang", "resume_process")
+fn resume_process(pid: process.Pid) -> Bool
+
+pub fn ha_dependency_failure_and_handoff_deadline_are_retryable_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let peer = redis_mock.broker_on(port, "unavailable")
+  let broker = redis_mock.broker_on(port, "unavailable")
+  let #(ctx, root) =
+    start_test_replica(
+      s3_loopback.storage(endpoint, "unavailable"),
+      broker,
+      5000,
+      None,
+      [],
+      monoid.local_client(),
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop = sample_loop()
+  let assert Ok(_) = store.put_loop(ctx.store, loop)
+  let path = "/api/v1/loops/" <> loop.id <> "/signals"
+  let body = "{\"summary\":\"Failed before dispatch\"}"
+  let post = fn(ctx) { http_req(ctx, ghttp.Post, path, body, json_headers()) }
+  let assert_unavailable = fn(reply: wisp.Response) {
+    assert reply.status == 503
+    assert response.get_header(reply, "retry-after") == Ok("1")
+    assert string.contains(
+      simulate.read_body(reply),
+      "\"code\":\"unavailable\"",
+    )
+  }
+
+  s3_loopback.fail_next(s3, 4, 503)
+  assert_unavailable(post(ctx))
+
+  let assert Ok(lease.Acquired(held)) =
+    lease.acquire(peer, loop.id, lease.ttl_ms)
+  let limited =
+    ops.Context(
+      ..ctx,
+      registry: registry.with_deadline(
+        ctx.registry,
+        broker.monotonic_ms() + 400,
+      ),
+    )
+  assert_unavailable(post(limited))
+  assert lease.release(peer, held) == Ok(True)
+
+  redis_mock.available(redis, False)
+  assert_unavailable(post(ctx))
+  let mcp_body =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"signal_ingest\",\"arguments\":{\"id\":\""
+    <> loop.id
+    <> "\",\"summary\":\"Failed before dispatch\"}}}"
+  let mcp = http_req(ctx, ghttp.Post, "/mcp", mcp_body, json_headers())
+  assert mcp.status == 200
+  assert string.contains(simulate.read_body(mcp), "\"isError\":true")
+  assert string.contains(simulate.read_body(mcp), "unavailable")
+
+  let openapi = http_req(ctx, ghttp.Get, "/openapi.json", "", [])
+  let documented = simulate.read_body(openapi)
+  assert string.contains(documented, "\"const\":\"unavailable\"")
+  assert string.contains(documented, "\"const\":\"outcome_unknown\"")
+  assert string.contains(documented, "\"Retry-After\"")
+  assert store.list_signals(ctx.store, loop.id) == Ok([])
+  stop_replica(root)
+  broker.stop(peer)
+  broker.stop(broker)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+pub fn ha_yield_keeps_owner_writable_until_prompt_finishes_test() {
+  let #(s3, endpoint) = s3_loopback.start(100)
+  let #(redis, port) = redis_mock.start(["fixture", "fixture:password"])
+  let a_broker = redis_mock.broker_on(port, "prompt-yield")
+  let b_broker = redis_mock.broker_on(port, "prompt-yield")
+  let storage = s3_loopback.storage(endpoint, "prompt-yield")
+  let prompting = process.new_subject()
+  let monoid = monoid.local_client()
+  let #(a, root_a) =
+    start_test_replica(
+      storage,
+      a_broker,
+      5000,
+      None,
+      [],
+      monoid.MonoidClient(..monoid, send_turn: fn(_, _) {
+        let release = process.new_subject()
+        process.send(prompting, release)
+        let assert Ok(Nil) = process.receive(release, 4000)
+        Ok(Nil)
+      }),
+      vcs.dry_run_vcs_provider(),
+    )
+  let #(b, root_b) =
+    start_test_replica(
+      storage,
+      b_broker,
+      5000,
+      None,
+      [],
+      monoid,
+      vcs.dry_run_vcs_provider(),
+    )
+  let loop = Loop(..sample_loop(), monoid_chat: Some("monoid://local/fixture"))
+  let assert Ok(_) = store.put_loop(a.store, loop)
+  let assert Ok(w) = registry.worker_for(a.registry, loop.id)
+  let assert Ok(pid) = worker.owner_pid(w)
+  let assert Ok(_) = worker.advance(w)
+  let assert Ok(release) = process.receive(prompting, 2000)
+  trace_receive(pid)
+  let path = "/api/v1/loops/" <> loop.id <> "/signals"
+  let remote = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        remote,
+        http_req(
+          b,
+          ghttp.Post,
+          path,
+          "{\"summary\":\"Follower write\"}",
+          json_headers(),
+        ).status,
+      )
+    })
+  assert await_worker_yield(pid, 2000)
+
+  let a =
+    ops.Context(
+      ..a,
+      registry: registry.with_deadline(a.registry, broker.monotonic_ms() + 1000),
+    )
+  assert http_req(
+      a,
+      ghttp.Post,
+      path,
+      "{\"summary\":\"Owner write\"}",
+      json_headers(),
+    ).status
+    == 201
+  assert has_loop_lease(a_broker, loop.id)
+  process.send(release, Nil)
+  assert process.receive(remote, 3000) == Ok(201)
+  let assert Ok(signals) = store.list_signals(b.store, loop.id)
+  assert list.length(signals) == 2
+  stop_replica(root_a)
+  stop_replica(root_b)
+  broker.stop(a_broker)
+  broker.stop(b_broker)
+  redis_mock.stop(redis)
+  s3_loopback.stop(s3)
+}
+
+@external(erlang, "open_loop_test_ffi", "trace_receive")
+fn trace_receive(pid: process.Pid) -> Nil
+
+@external(erlang, "open_loop_test_ffi", "await_worker_yield")
+fn await_worker_yield(pid: process.Pid, timeout: Int) -> Bool

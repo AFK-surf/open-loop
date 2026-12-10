@@ -126,6 +126,43 @@ pub fn kv_get(broker: Broker, name: String) -> Result(Option(String), String) {
   }
 }
 
+/// The requested keys absent from Redis. Split at the RESP array limit,
+/// accounting for the command verb. Callers use this for small lease tokens.
+pub fn missing_keys(
+  broker: Broker,
+  keys: List(String),
+) -> Result(List(String), String) {
+  keys
+  |> list.sized_chunk(into: max_array_items() - 1)
+  |> list.try_map(missing_batch(broker, _))
+  |> result.map(list.flatten)
+}
+
+fn missing_batch(
+  broker: Broker,
+  keys: List(String),
+) -> Result(List(String), String) {
+  use reply <- result.try(
+    command(broker, ["MGET", ..list.map(keys, key(broker, _))]),
+  )
+  case reply {
+    Items(values) ->
+      Ok(
+        list.zip(keys, values)
+        |> list.filter_map(fn(entry) {
+          case entry {
+            #(name, Null) -> Ok(name)
+            _ -> Error(Nil)
+          }
+        }),
+      )
+    _ -> unexpected_reply()
+  }
+}
+
+@external(erlang, "open_loop_redis_ffi", "max_array_items")
+fn max_array_items() -> Int
+
 pub fn kv_set(
   broker: Broker,
   name: String,

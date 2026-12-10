@@ -10,6 +10,7 @@
     write_atomic/2,
     remove_dir_recursive/1,
     safe_call/2,
+    send_to_subject_owner/3,
     validate_rsa_pem/1,
     rs256_sign_pem/2,
     parse_rfc3339_ms/1
@@ -89,6 +90,13 @@ safe_call(Fun, OnErr) ->
         Class:Reason ->
             OnErr(iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])))
     end.
+
+send_to_subject_owner(Pid, {subject, _, Tag}, Message) ->
+    Pid ! {Tag, Message},
+    nil;
+send_to_subject_owner(Pid, {named_subject, Tag}, Message) ->
+    Pid ! {Tag, Message},
+    nil.
 
 web_asset(Path, AcceptEncoding) ->
     web_asset_from_dir(code:priv_dir(open_loop), Path, AcceptEncoding, true).
