@@ -21,13 +21,13 @@ env:
   REBAR3_VERSION: "3.27.3"
 
 jobs:
-  # Org-wide CI policy gate (AFK-surf/pion). It lints every workflow, deploy.yml included, so
-  # max-timeout is deploy's 10; open_loop_rules.py still holds the ci job to 3 minutes.
+  # Org-wide CI policy gate (AFK-surf/pion). It lints every workflow, deploy.yml included, at the
+  # org's 3-minute cap (deploy's last 10 main runs took 84-139 s).
   ci-policy:
     uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
     with:
       policy-ref: 2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
-      max-timeout: 10
+      max-timeout: 3
       forbid-pr-cache-save: true
 
   ci:
