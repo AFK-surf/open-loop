@@ -67,11 +67,11 @@ def check(files: dict[str, str]) -> list[str]:
     # vendored copy that scripts/check-ci-policy.sh runs locally, with the same arguments.
     policy = re.search(
         r"^  ci-policy:\n    uses: AFK-surf/pion/\.github/workflows/reusable-ci-policy\.yml@([0-9a-f]{40})\n"
-        r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 10\n      forbid-pr-cache-save: true\n\n",
+        r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 3\n      forbid-pr-cache-save: true\n\n",
         ci,
         re.M,
     )
-    need(policy is not None, "ci.yml `ci-policy` must call reusable-ci-policy.yml@<sha> with policy-ref, max-timeout: 10, forbid-pr-cache-save: true")
+    need(policy is not None, "ci.yml `ci-policy` must call reusable-ci-policy.yml@<sha> with policy-ref, max-timeout: 3, forbid-pr-cache-save: true")
     if policy:
         sha = policy.group(1)
         need(policy.group(2) == sha, "ci.yml `ci-policy` policy-ref must equal the reusable workflow sha")
@@ -155,7 +155,7 @@ def check(files: dict[str, str]) -> list[str]:
     need("continue-on-error" not in deploy, f"{DEPLOY} must not use continue-on-error")
     need("    if: github.repository == 'AFK-surf/open-loop'\n" in deploy, f"{DEPLOY}: forks must never deploy")
     need("cancel-in-progress: false" in deploy, f"{DEPLOY}: never cancel a deployment in progress")
-    need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["10"], f"{DEPLOY}: timeout-minutes must be 10")
+    need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["3"], f"{DEPLOY}: timeout-minutes must be 3")
     need("cargo" not in deploy, f"{DEPLOY}: beamc must never be built from source")
     need('healthcheckPath = "/healthz"' in files[RAILWAY_TOML], f"{RAILWAY_TOML} must check /healthz")
     need("ca-certificates" in files[DOCKERFILE], f"{DOCKERFILE} must install ca-certificates for TLS")
@@ -270,7 +270,7 @@ def self_test(root: pathlib.Path) -> int:
         ("deploy from forks rejected", DEPLOY, lambda s: s.replace("    if: github.repository == 'AFK-surf/open-loop'\n", "")),
         ("deploy cancel midway rejected", DEPLOY, lambda s: s.replace("cancel-in-progress: false", "cancel-in-progress: true")),
         ("second deploy job rejected", DEPLOY, lambda s: s + "\n  extra:\n    runs-on: ubuntu-latest\n"),
-        ("deploy timeout drift rejected", DEPLOY, lambda s: s.replace("timeout-minutes: 10", "timeout-minutes: 30")),
+        ("deploy timeout drift rejected", DEPLOY, lambda s: s.replace("timeout-minutes: 3", "timeout-minutes: 10")),
         ("deploy pin drift rejected", DEPLOY, lambda s: s.replace('OTP_VERSION: "', 'OTP_VERSION: "9')),
         ("pin drift rejected", PION, lambda s: s.replace("export PION_REV=", "export PION_REV=deadbeef")),
         ("cargo rejected", BUILD, lambda s: s + "\ncargo build\n"),

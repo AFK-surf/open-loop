@@ -37,7 +37,7 @@ jobs:
   deploy:
     if: github.repository == 'AFK-surf/open-loop'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 3
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
