@@ -51,5 +51,5 @@ Monoid Agent Chat (1 Loop = 1 Persistent Chat — holds workspace, tools, and AL
    - Allows reverse-proxy/LAN `Host` headers and empty-body `POST` calls without `Content-Type`, while enforcing constant-time Bearer token auth (`OPEN_LOOP_TOKEN`), same-origin `Origin` checks, and `415` on non-empty non-JSON `POST` payloads.
 
 6. **Single-File Distribution & Native GPU Web UI**
-   - `beamc` (`v2026.12.24`) AOT-compiles Gleam + OTP 29 + embedded `ui` assets into one standalone native executable.
+   - `beamc` (`v2026.12.25`) AOT-compiles Gleam + OTP 29 + embedded `ui` assets into one standalone native executable.
    - `ui/` is built with pure Pion + Invar (`wasm32` + WebGL2) with live SSE updates, adaptive 3-pane/2-pane Desktop (`>= 1030px` / `820..1029px`) and Mobile Native iOS HIG (`< 820px`) layouts, verified by `lg::assert_apple_ui` and 3x offscreen renders.

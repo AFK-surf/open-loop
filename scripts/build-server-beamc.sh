@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/open-loop/beamc-v2026.12.24}"
+BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/open-loop/beamc-v2026.12.25}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
 WORK="$ROOT/server/build/native-work${OPEN_LOOP_TARGET:+-$OPEN_LOOP_TARGET}"
 OUT="${OPEN_LOOP_OUT:-$ROOT/server/build/native/open-loop}"
