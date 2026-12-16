@@ -15,7 +15,7 @@ Open Loop itself is a **strictly deterministic, zero-LLM, zero-sandbox OTP state
 
 ## Architecture
 
-- **One native executable, zero external database**: Gleam + OTP 29 `RestForOne` supervision tree compiled AOT by [`beamc`](https://github.com/AFK-surf/beamc) (`v2026.12.10`) with the web control plane embedded inside.
+- **One native executable, zero external database**: Gleam + OTP 29 `RestForOne` supervision tree compiled AOT by [`beamc`](https://github.com/AFK-surf/beamc) (`v2026.12.24`) with the web control plane embedded inside.
 - **Zero internal LLM, zero standalone sandbox**: All intelligence and execution live in [`Monoid`](https://github.com/AFK-surf/monoid) via Streamable HTTP MCP (`chat_create`, `session_send`, `chat_archive`).
 - **Native GPU Web UI**: Pure [`Pion`](https://github.com/AFK-surf/pion) on [`Invar`](https://github.com/AFK-surf/invar) (`wasm32` + WebGL2) with live SSE updates and adaptive Desktop + Mobile Native iOS HIG layouts.
 - **Agent-First by construction**: Every capability is declared once in [`server/src/open_loop/ops.gleam`](server/src/open_loop/ops.gleam) and projected mechanically to REST (`/api/v1/*`), OpenAPI 3.1 (`/openapi.json`), and MCP (`/mcp`).
