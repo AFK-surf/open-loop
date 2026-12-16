@@ -2,11 +2,11 @@
 # Install the pinned beamc release (compiler + runtime archives) and print its version.
 # Never builds beamc from source.
 #
-#   scripts/fetch-beamc.sh  # -> ${BEAMC_CACHE_DIR:-~/.cache/open-loop/beamc-v2026.12.10}/bin/beamc
+#   scripts/fetch-beamc.sh  # -> ${BEAMC_CACHE_DIR:-~/.cache/open-loop/beamc-v2026.12.24}/bin/beamc
 set -euo pipefail
 
-VERSION=v2026.12.10
-SUMS_SHA256=971a009271dcdec5377f43bddee05d80397053d656fbbeb529e7ebc462a8301d
+VERSION=v2026.12.24
+SUMS_SHA256=28721d15486de1c529fe32ccb8c96f61326a689cab375838308d6848e2a49c3f
 BASE_URL="https://github.com/AFK-surf/beamc/releases/download/$VERSION"
 DEST="${BEAMC_CACHE_DIR:-$HOME/.cache/open-loop/beamc-$VERSION}"
 
