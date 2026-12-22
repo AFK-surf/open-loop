@@ -100,6 +100,13 @@ rev = "5071a6dd8036b35993a17650be5a4f1db0e81a6c"
 subdir = "packages/signals"
 
 [[package]]
+name = "sse"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:c055498991124578335f422d456d87c05546713e"
+rev = "c055498991124578335f422d456d87c05546713e"
+subdir = "packages/sse"
+
+[[package]]
 name = "text"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:5071a6dd8036b35993a17650be5a4f1db0e81a6c"

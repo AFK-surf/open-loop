@@ -24,3 +24,4 @@ ui = { git = "https://github.com/AFK-surf/invar.git", rev = "5071a6dd8036b35993a
 utf16 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "utf16-v0.1.1", subdir = "packages/utf16" }
 view = { git = "https://github.com/AFK-surf/invar.git", rev = "5071a6dd8036b35993a17650be5a4f1db0e81a6c", subdir = "packages/view" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+sse = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c055498991124578335f422d456d87c05546713e", subdir = "packages/sse" }

@@ -1,0 +1,444 @@
+// Pure Pion HTTP + SSE + clipboard transport parity tests (`hostapi::http_open` + `pion-packages/sse`).
+
+import "hostapi"
+import "loop_core"
+import "signals"
+import "ui"
+import "view"
+
+struct FakeHttpCall {
+  wire : Int
+  method : String
+  url : String
+  headers : String
+  body : String
+}
+
+struct FakeHttpLog {
+  calls : Array[FakeHttpCall]
+  cancelled : Array[Int]
+  mut mode : Int
+}
+
+fn install_fake_http(log : FakeHttpLog) -> Unit {
+  hostapi::set_http_host(hostapi::HttpHost::{
+    open: fn(wire : Int, method : String, url : String, headers : String, body : Bytes) -> Int {
+      if log.mode != hostapi::http_started {
+        return log.mode
+      }
+      log.calls.push(FakeHttpCall::{
+        wire: wire,
+        method: method,
+        url: url,
+        headers: headers,
+        body: body.to_string(),
+      })
+      hostapi::http_started
+    },
+    cancel: fn(wire : Int) -> Unit {
+      log.cancelled.push(wire)
+    },
+  })
+}
+
+fn post_http(t : ui::Tester, ev : hostapi::HttpEvent) -> Unit {
+  let (json_msg, b) = hostapi::http_message(ev)
+  if b.length() > 0 {
+    t.post(hostapi::http_channel, json_msg, bytes=b)
+  } else {
+    t.post(hostapi::http_channel, json_msg)
+  }
+}
+
+fn find_byte(b : Bytes, target : Int, start : Int) -> Int {
+  let mut i = start
+  while i < b.length() {
+    if b[i].to_int() == target {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+test "transport: chunked HTTP response joins UTF-8 split across chunks and sends workspace header" {
+  let log = FakeHttpLog::{ calls: [], cancelled: [], mode: hostapi::http_started }
+  install_fake_http(log)
+  let transport = Transport::new()
+  transport.set_workspace("ws demo")
+  let got_loops : signals::Ref[Array[loop_core::LoopItem]] = signals::ref_new([])
+  let got_errors : signals::Ref[Array[String]] = signals::ref_new([])
+  let worker : ui::Worker[ApiCmd, ApiEvent] = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  ui::on_message(hostapi::http_channel, fn(json_msg : String, b : Option[Bytes]) -> Unit {
+    transport.on_http_message(json_msg, b)
+  })
+  let t = ui::Tester::tree(fn(_root : view::View) -> Unit {
+    worker.bind(fn(ev : ApiEvent) -> Unit {
+      match ev {
+        ApiEvent::LoopsLoaded(items) => got_loops.v = items
+        ApiEvent::RequestFailed(msg, _) => got_errors.v.push(msg)
+        _ => ()
+      }
+    })
+  })
+  ignore(worker.send(ApiCmd::FetchLoops))
+  t.frame(ms=16.0)
+  debug_assert(log.calls.length() == 1, "one HTTP request opened")
+  let call = log.calls[0]
+  debug_assert(call.method == "GET" && call.url == "/api/v1/loops", "GET /api/v1/loops")
+  debug_assert(call.headers.contains("\"x-open-loop-workspace\":\"ws demo\""), "workspace header sent")
+
+  // Build JSON payload containing a 3-byte UTF-8 char (U+4E2D) and split inside it.
+  let full = "{\"loops\":[{\"id\":\"loop_1\",\"name\":\"\u{4E2D}\",\"repo\":\"acme/web-app\",\"stage\":\"observing\",\"cycle\":1,\"max_cycles\":10,\"metrics\":[],\"cadence_seconds\":60,\"merge_policy\":\"auto\",\"merge_method\":\"squash\",\"created_at_ms\":1,\"updated_at_ms\":1}]}".to_bytes()
+  let split_at = find_byte(full, 0xE4, 0) + 1
+  debug_assert(split_at > 1 && split_at < full.length(), "found multibyte UTF-8 split point")
+  post_http(t, hostapi::HttpEvent::Meta(call.wire, 200, "{\"content-type\":\"application/json\"}"))
+  post_http(t, hostapi::HttpEvent::Chunk(call.wire, full.slice(0, split_at)))
+  post_http(t, hostapi::HttpEvent::Chunk(call.wire, full.slice(split_at, full.length())))
+  post_http(t, hostapi::HttpEvent::End(call.wire))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  ignore(worker.drain(fn(ev : ApiEvent) -> Unit {
+    match ev {
+      ApiEvent::LoopsLoaded(items) => got_loops.v = items
+      ApiEvent::RequestFailed(msg, _) => got_errors.v.push(msg)
+      _ => ()
+    }
+  }))
+  debug_assert(got_errors.v.length() == 0, "no decode error on split UTF-8 chunk")
+  debug_assert(got_loops.v.length() == 1 && got_loops.v[0].name == "\u{4E2D}", "UTF-8 name preserved across chunks")
+  t.dispose()
+}
+
+test "transport: SSE splits CRLF and UTF-8 bytes, coalesces burst refreshes, honors retry and Last-Event-ID" {
+  let log = FakeHttpLog::{ calls: [], cancelled: [], mode: hostapi::http_started }
+  install_fake_http(log)
+  let transport = Transport::new()
+  transport.set_workspace("ws_a")
+  let refreshes = signals::ref_new(0)
+  let reconnected = signals::ref_new(0)
+  let rec_ids : signals::Ref[Array[String]] = signals::ref_new([])
+  let handle_ev = fn(ev : ApiEvent) -> Unit {
+    match ev {
+      ApiEvent::SseRefresh => refreshes.v = refreshes.v + 1
+      ApiEvent::SseReconnected => reconnected.v = reconnected.v + 1
+      ApiEvent::RecommendationReady(id) => rec_ids.v.push(id)
+      _ => ()
+    }
+  }
+  let worker : ui::Worker[ApiCmd, ApiEvent] = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  ui::on_message(hostapi::http_channel, fn(json_msg : String, b : Option[Bytes]) -> Unit {
+    transport.on_http_message(json_msg, b)
+  })
+  let t = ui::Tester::tree(fn(_root : view::View) -> Unit {
+    worker.bind(handle_ev)
+  })
+
+  ignore(worker.send(ApiCmd::SubscribeEvents))
+  t.frame(ms=16.0)
+  debug_assert(log.calls.length() == 1, "SSE opened")
+  let c1 = log.calls[0]
+  debug_assert(c1.url == "/api/v1/events?workspace=ws_a", "workspace query on SSE URL")
+  debug_assert(c1.headers.contains("\"accept\":\"text/event-stream\""), "accept SSE header")
+
+  post_http(t, hostapi::HttpEvent::Meta(c1.wire, 200, "{\"content-type\":\"text/event-stream\"}"))
+  // Heartbeat comment + ping should NOT trigger refresh.
+  post_http(t, hostapi::HttpEvent::Chunk(c1.wire, ": keepalive\n\nevent: ping\ndata: {}\n\n".to_bytes()))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  ignore(worker.drain(handle_ev))
+  debug_assert(refreshes.v == 0, "keepalive and ping ignored")
+
+  // Two loop.updated events + multiline recommendation.ready split between CR/LF and inside 3-byte UTF-8 U+4E2D.
+  let stream_bytes = "retry: 1500\r\nid: ev-40\r\nevent: loop.updated\r\ndata: {\"msg\":\"\u{4E2D}\"}\r\n\r\nid: ev-41\r\nevent: loop.updated\r\ndata: second\r\n\r\nid: ev-42\r\nevent: recommendation.ready\r\ndata: {\"payload\":\r\ndata: {\"recommendation_id\":\"rec_9\"}}\r\n\r\n".to_bytes()
+  let cr_idx = find_byte(stream_bytes, 0x0D, 0)
+  let utf8_idx = find_byte(stream_bytes, 0xE4, 0)
+  debug_assert(cr_idx > 0 && stream_bytes[cr_idx + 1].to_int() == 0x0A, "CRLF split located")
+  debug_assert(utf8_idx > cr_idx && stream_bytes[utf8_idx + 1].to_int() == 0xB8 && stream_bytes[utf8_idx + 2].to_int() == 0xAD, "UTF-8 U+4E2D bytes located")
+
+  // Split: [0 .. CR], [LF .. E4], [B8], [AD .. end]
+  post_http(t, hostapi::HttpEvent::Chunk(c1.wire, stream_bytes.slice(0, cr_idx + 1)))
+  post_http(t, hostapi::HttpEvent::Chunk(c1.wire, stream_bytes.slice(cr_idx + 1, utf8_idx + 1)))
+  post_http(t, hostapi::HttpEvent::Chunk(c1.wire, stream_bytes.slice(utf8_idx + 1, utf8_idx + 2)))
+  post_http(t, hostapi::HttpEvent::Chunk(c1.wire, stream_bytes.slice(utf8_idx + 2, stream_bytes.length())))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  ignore(worker.drain(handle_ev))
+  debug_assert(refreshes.v == 1, "two loop.updated events coalesced into one SseRefresh per frame")
+  debug_assert(rec_ids.v.length() == 1 && rec_ids.v[0] == "rec_9", "multiline recommendation.ready decoded")
+
+  // Disconnect triggers reconnect honoring retry: 1500 and sends Last-Event-ID: ev-42.
+  post_http(t, hostapi::HttpEvent::End(c1.wire))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  debug_assert(log.calls.length() == 1, "waiting for retry backoff before reconnecting")
+  t.frame(ms=1500.0)
+  ignore(transport.poll())
+  debug_assert(log.calls.length() == 2, "reconnected after server retry delay")
+  let c2 = log.calls[1]
+  debug_assert(c2.headers.contains("\"last-event-id\":\"ev-42\""), "Last-Event-ID sent on reconnect")
+
+  post_http(t, hostapi::HttpEvent::Meta(c2.wire, 200, "{\"content-type\":\"text/event-stream\"}"))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  ignore(worker.drain(handle_ev))
+  debug_assert(reconnected.v == 1, "SseReconnected emitted on second connect")
+
+  // 401 stops SSE completely: switching workspace does NOT silently reopen.
+  post_http(t, hostapi::HttpEvent::End(c2.wire))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  t.frame(ms=3000.0)
+  ignore(transport.poll())
+  debug_assert(log.calls.length() == 3, "reconnected once after clean end")
+  let c3 = log.calls[2]
+  post_http(t, hostapi::HttpEvent::Meta(c3.wire, 401, "{}"))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  debug_assert(!transport.sse_running.v, "401 sets sse_running false")
+  ignore(worker.send(ApiCmd::SetWorkspace("ws_b")))
+  t.frame(ms=30000.0)
+  ignore(transport.poll())
+  debug_assert(log.calls.length() == 3, "401 prevents reconnect even after workspace switch")
+
+  // 403 also stops SSE completely: switching workspace does NOT silently reopen.
+  ignore(worker.send(ApiCmd::SubscribeEvents))
+  t.frame(ms=16.0)
+  debug_assert(log.calls.length() == 4, "explicit SubscribeEvents after 401 opens SSE")
+  let c4 = log.calls[3]
+  post_http(t, hostapi::HttpEvent::Meta(c4.wire, 403, "{}"))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  debug_assert(!transport.sse_running.v, "403 sets sse_running false")
+  debug_assert(transport.sse_parser.last_event_id() == "", "403 clears Last-Event-ID")
+  ignore(worker.send(ApiCmd::SetWorkspace("ws_c")))
+  t.frame(ms=30000.0)
+  ignore(transport.poll())
+  debug_assert(log.calls.length() == 4, "403 prevents reconnect even after workspace switch")
+  t.dispose()
+}
+
+test "transport: UnsubscribeEvents cancels wire and clears state before workspace switch" {
+  let log = FakeHttpLog::{ calls: [], cancelled: [], mode: hostapi::http_started }
+  install_fake_http(log)
+  let transport = Transport::new()
+  transport.set_workspace("ws_a")
+  let refreshes = signals::ref_new(0)
+  let rec_ids : signals::Ref[Array[String]] = signals::ref_new([])
+  let got_loops : signals::Ref[Array[loop_core::LoopItem]] = signals::ref_new([])
+  let handle_ev = fn(ev : ApiEvent) -> Unit {
+    match ev {
+      ApiEvent::SseRefresh => refreshes.v = refreshes.v + 1
+      ApiEvent::RecommendationReady(id) => rec_ids.v.push(id)
+      ApiEvent::LoopsLoaded(items) => got_loops.v = items
+      _ => ()
+    }
+  }
+  let worker : ui::Worker[ApiCmd, ApiEvent] = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  ui::on_message(hostapi::http_channel, fn(json_msg : String, b : Option[Bytes]) -> Unit {
+    transport.on_http_message(json_msg, b)
+  })
+  let t = ui::Tester::tree(fn(_root : view::View) -> Unit {
+    worker.bind(handle_ev)
+  })
+
+  // Start an HTTP FetchLoops request on ws_a AND subscribe to SSE on ws_a.
+  ignore(worker.send(ApiCmd::FetchLoops))
+  ignore(worker.send(ApiCmd::SubscribeEvents))
+  t.frame(ms=16.0)
+  debug_assert(log.calls.length() == 2, "opened HTTP + SSE for ws_a")
+  let http_a = log.calls[0]
+  let sse_a = log.calls[1]
+
+  // Deliver SSE event on ws_a with id, retry=9000, recommendation.ready, and loop.updated.
+  post_http(t, hostapi::HttpEvent::Meta(sse_a.wire, 200, "{\"content-type\":\"text/event-stream\"}"))
+  post_http(t, hostapi::HttpEvent::Chunk(sse_a.wire, "retry: 9000\nid: ev-a\nevent: recommendation.ready\ndata: {\"payload\":{\"recommendation_id\":\"rec_old\"}}\n\nevent: loop.updated\ndata: {}\n\n".to_bytes()))
+  t.frame(ms=16.0)
+  // Pure UnsubscribeEvents BEFORE poll or workspace switch: cancels active wire & resets state.
+  let cancelled_before = log.cancelled.length()
+  ignore(worker.send(ApiCmd::UnsubscribeEvents))
+  t.frame(ms=16.0)
+  debug_assert(log.cancelled.length() == cancelled_before + 1 && log.cancelled[log.cancelled.length() - 1] == sse_a.wire, "UnsubscribeEvents cancels active SSE wire")
+  debug_assert(!transport.sse_running.v, "UnsubscribeEvents sets sse_running false")
+  debug_assert(transport.sse_parser.last_event_id() == "", "UnsubscribeEvents clears Last-Event-ID without workspace switch")
+  debug_assert(transport.pending_sse_events.length() == 0 && !transport.pending_sse_refresh.v, "UnsubscribeEvents clears pending SSE queue before switch")
+
+  // Now switch to ws_b and deliver the old ws_a HTTP response — must be dropped due to ws_gen mismatch.
+  transport.set_workspace("ws_b")
+  post_http(t, hostapi::HttpEvent::Meta(http_a.wire, 200, "{\"content-type\":\"application/json\"}"))
+  post_http(t, hostapi::HttpEvent::Chunk(http_a.wire, "{\"loops\":[{\"id\":\"loop_old\",\"name\":\"Old\",\"repo\":\"acme/web-app\",\"stage\":\"observing\",\"cycle\":1,\"max_cycles\":10,\"metrics\":[],\"cadence_seconds\":60,\"merge_policy\":\"auto\",\"merge_method\":\"squash\",\"created_at_ms\":1,\"updated_at_ms\":1}]}".to_bytes()))
+  post_http(t, hostapi::HttpEvent::End(http_a.wire))
+  ignore(worker.send(ApiCmd::SubscribeEvents))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  ignore(worker.drain(handle_ev))
+
+  debug_assert(rec_ids.v.length() == 0, "stale recommendation.ready dropped on unsubscribe/switch")
+  debug_assert(refreshes.v == 0, "stale SseRefresh dropped on unsubscribe/switch")
+  debug_assert(got_loops.v.length() == 0, "stale ws_a FetchLoops dropped after switch to ws_b")
+  let sse_b = log.calls[log.calls.length() - 1]
+  debug_assert(sse_b.url == "/api/v1/events?workspace=ws_b", "new SSE targets ws_b")
+  debug_assert(!sse_b.headers.contains("last-event-id"), "no stale Last-Event-ID carried into ws_b")
+
+  // Verify old retry: 9000 did NOT leak: disconnecting ws_b reconnects at default 2500ms.
+  post_http(t, hostapi::HttpEvent::Meta(sse_b.wire, 200, "{\"content-type\":\"text/event-stream\"}"))
+  post_http(t, hostapi::HttpEvent::End(sse_b.wire))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  let before_cnt = log.calls.length()
+  t.frame(ms=2500.0)
+  ignore(transport.poll())
+  debug_assert(log.calls.length() == before_cnt + 1, "ws_b uses default 2500ms backoff, not stale 9000ms")
+  t.dispose()
+}
+
+test "transport: unsupported host emits offline error cleanly without panic" {
+  let log = FakeHttpLog::{ calls: [], cancelled: [], mode: hostapi::http_unsupported }
+  install_fake_http(log)
+  let transport = Transport::new()
+  let got_err = signals::ref_new("")
+  let handle_ev = fn(ev : ApiEvent) -> Unit {
+    match ev {
+      ApiEvent::AuthStatusFailed(msg) => got_err.v = msg
+      _ => ()
+    }
+  }
+  let worker : ui::Worker[ApiCmd, ApiEvent] = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  let t = ui::Tester::tree(fn(_root : view::View) -> Unit {
+    worker.bind(handle_ev)
+  })
+  ignore(worker.send(ApiCmd::FetchAuthStatus))
+  t.frame(ms=16.0)
+  ignore(transport.poll())
+  ignore(worker.drain(handle_ev))
+  debug_assert(got_err.v != "", "unsupported HTTP host reports AuthStatusFailed")
+  t.dispose()
+}
+
+test "clipboard: copy_minted_secret reflects success, failure, missing API, and ignores stale callback" {
+  let prev = hostapi::host()
+  let h = hostapi::Host::noop()
+  let saved_cb : signals::Ref[Option[(Bool) -> Unit]] = signals::ref_new(None)
+  h.clipboard_set_then = Some(fn(_s : String, done : (Bool) -> Unit) -> Unit {
+    saved_cb.v = Some(done)
+  })
+  hostapi::set_host(h)
+
+  let worker = ui::Worker::inline(fn(_cmd : ApiCmd, _emit : (ApiEvent) -> Unit) -> Unit { () })
+  let app = App::new(worker, live_mode=true)
+  let sec = loop_core::MintedSecret::{
+    kind: "token",
+    label: "ci",
+    secret: "tok_demo_1",
+    command_or_url: "tok_demo_1",
+  }
+
+  // Success path
+  app.set_minted_secret(Some(sec))
+  app.copy_minted_secret()
+  debug_assert(app.copied_hint.get() == "", "no premature success before clipboard callback")
+  match saved_cb.v {
+    Some(done) => done(true)
+    None => panic("missing clipboard callback")
+  }
+  debug_assert(app.copied_hint.get() == "Copied to clipboard", "success hint shown on ok=true")
+
+  // Rejection path
+  app.copy_minted_secret()
+  match saved_cb.v {
+    Some(done) => done(false)
+    None => panic("missing clipboard callback")
+  }
+  debug_assert(app.copied_hint.get() == "Copy unavailable — select and copy manually", "failure hint shown on ok=false")
+
+  // Late callback after dismiss is ignored
+  app.copy_minted_secret()
+  app.dismiss_minted_secret()
+  match saved_cb.v {
+    Some(done) => done(true)
+    None => panic("missing clipboard callback")
+  }
+  debug_assert(app.copied_hint.get() == "", "stale clipboard callback ignored after dismiss")
+
+  // When clipboard_set_then is absent, hostapi delegates to clipboard_set and completes with true.
+  let h_none = hostapi::Host::noop()
+  let fallback_text = signals::ref_new("")
+  h_none.clipboard_set = fn(s : String) -> Unit { fallback_text.v = s }
+  hostapi::set_host(h_none)
+  app.set_minted_secret(Some(sec))
+  app.copy_minted_secret()
+  debug_assert(fallback_text.v == "tok_demo_1", "fallback delegates to clipboard_set")
+  debug_assert(app.copied_hint.get() == "Copied to clipboard", "fallback reports completion")
+
+  hostapi::set_host(prev)
+}
+
+test "boot: App::start preserves W2 prefetch (3/3 hits, 0 clear_prefetch) and sends W2 header on slow auth" {
+  let prev = hostapi::host()
+  let http_log = FakeHttpLog::{ calls: [], cancelled: [], mode: hostapi::http_started }
+  install_fake_http(http_log)
+
+  let clears = signals::ref_new(0)
+  let takes : signals::Ref[Array[String]] = signals::ref_new([])
+  let auth_pref = "{\"status\":200,\"body\":\"{\\\"auth_required\\\":false,\\\"authenticated\\\":true,\\\"user\\\":\\\"\\\",\\\"user_id\\\":\\\"local\\\",\\\"workspaces\\\":[{\\\"id\\\":\\\"W1\\\",\\\"name\\\":\\\"One\\\",\\\"member_count\\\":1},{\\\"id\\\":\\\"W2\\\",\\\"name\\\":\\\"Two\\\",\\\"member_count\\\":1}],\\\"active_workspace\\\":\\\"W2\\\"}\"}"
+  let loops_pref = "{\"status\":200,\"body\":\"{\\\"loops\\\":[{\\\"id\\\":\\\"loop_w2\\\",\\\"name\\\":\\\"W2 Loop\\\",\\\"repo\\\":\\\"acme/web-app\\\",\\\"stage\\\":\\\"observing\\\",\\\"cycle\\\":1,\\\"max_cycles\\\":10,\\\"metrics\\\":[],\\\"cadence_seconds\\\":60,\\\"merge_policy\\\":\\\"auto\\\",\\\"merge_method\\\":\\\"squash\\\",\\\"created_at_ms\\\":1,\\\"updated_at_ms\\\":1}]}\"}"
+  let detail_pref = "{\"status\":200,\"body\":\"{\\\"loop\\\":{\\\"id\\\":\\\"loop_w2\\\",\\\"name\\\":\\\"W2 Loop\\\",\\\"repo\\\":\\\"acme/web-app\\\",\\\"stage\\\":\\\"observing\\\",\\\"cycle\\\":1,\\\"max_cycles\\\":10,\\\"metrics\\\":[],\\\"cadence_seconds\\\":60,\\\"merge_policy\\\":\\\"auto\\\",\\\"merge_method\\\":\\\"squash\\\",\\\"created_at_ms\\\":1,\\\"updated_at_ms\\\":1},\\\"signals\\\":[],\\\"suggestions\\\":[],\\\"solutions\\\":[],\\\"runs\\\":[],\\\"reflections\\\":[]}\"}"
+  let slow_mode = signals::ref_new(false)
+  let h = hostapi::Host::noop()
+  h.app_said = fn(name : String) -> String {
+    if name == "open_loop.active_workspace" { return "W2" }
+    if name == "open_loop.pathname" { return "/" }
+    if name.starts_with("open_loop.take_prefetch:") {
+      if clears.v > 0 || slow_mode.v { return "" }
+      let path = name.slice(24, name.length())
+      if path == "/api/v1/auth/status" { takes.v.push(path); return auth_pref }
+      if path == "/api/v1/loops" { takes.v.push(path); return loops_pref }
+      if path == "/api/v1/loops/loop_w2" { takes.v.push(path); return detail_pref }
+    }
+    ""
+  }
+  h.app_tell = fn(name : String, _arg : String) -> Unit {
+    if name == "open_loop.clear_prefetch" { clears.v = clears.v + 1 }
+  }
+  hostapi::set_host(h)
+
+  // Case 1: Completed W2 prefetch — App::start + drain_ready hits 3/3 (auth, loops, detail) with 0 clear_prefetch.
+  let transport = Transport::new()
+  let worker : ui::Worker[ApiCmd, ApiEvent] = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  let app = App::new(worker, live_mode=true)
+  app.start()
+  app.drain_ready(transport)
+  let joined_takes = takes.v.join(",")
+  debug_assert(clears.v == 0, "initial workspace sync must NOT call clear_prefetch")
+  debug_assert(takes.v.length() == 3, "expected 3 prefetch hits, got \{takes.v.length()}: \{joined_takes} err=\{app.error_banner.get()} auth_err=\{app.auth_error.get()}")
+  debug_assert(app.active_workspace_id.get() == "W2", "active workspace is W2")
+  debug_assert(app.has_loops(), "loops loaded from W2 prefetch")
+  debug_assert(app.current_detail_untracked() is Some(_), "detail loaded from W2 prefetch")
+
+  // Case 2: Slow auth — no prefetch hit, fallback GET carries W2 workspace header and 0 clear_prefetch.
+  slow_mode.v = true
+  clears.v = 0
+  let t2 = Transport::new()
+  let w2 : ui::Worker[ApiCmd, ApiEvent] = ui::Worker::inline(fn(cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
+    t2.handle(cmd, emit)
+  })
+  let app2 = App::new(w2, live_mode=true)
+  app2.start()
+  debug_assert(clears.v == 0, "slow auth boot must NOT call clear_prefetch")
+  debug_assert(http_log.calls.length() >= 1, "fallback HTTP GET issued for slow auth")
+  let first_get = http_log.calls[http_log.calls.length() - 1]
+  debug_assert(first_get.url == "/api/v1/auth/status", "first fallback GET is auth status")
+  debug_assert(first_get.headers.contains("\"x-open-loop-workspace\":\"W2\""), "fallback GET carries W2 header")
+
+  hostapi::set_host(prev)
+}

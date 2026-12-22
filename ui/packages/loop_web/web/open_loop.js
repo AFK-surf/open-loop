@@ -1,19 +1,24 @@
-// Open Loop browser bridge: handles /api/v1/* fetch (with HttpOnly session cookie
-// and active X-Open-Loop-Workspace scoping), parallel boot prefetch, invite URL
-// handoff (`/?invite=ol_inv_...`), clipboard copy, and workspace-scoped SSE.
+// Open Loop minimal browser DOM/BOM bridge.
+// HTTP requests, SSE streaming/parsing/reconnect, clipboard, and external URLs
+// run in pure Pion (`hostapi::http_open`, `sse`, `hostapi::clipboard_set_then`,
+// `hostapi::open_url`). This file retains only browser-specific glue:
+//   - location/history/storage boot state & OAuth redirect handoff
+//   - prefers-color-scheme dark detection, timezone offset, current year
+//   - optional pre-Wasm parallel boot prefetch (consumed once by Pion)
 (() => {
   const H = window.__mbhost;
   if (!H) return;
   const LEGACY_TOKEN_KEY = 'open_loop_token';
   const WS_STORAGE_KEY = 'open_loop_workspace';
   const NEXT_PATH_KEY = 'open_loop_next_path';
+  const PREFETCH_TTL_MS = 10000;
   try {
     if (window.sessionStorage) window.sessionStorage.removeItem(LEGACY_TOKEN_KEY);
   } catch (_) {}
-  const PREFETCH_TTL_MS = 10000;
+
   const answers = [];
   const prefetched = new Map();
-  let bootPrefetchUsed = false;
+  let prefetchGen = 0;
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const push = (msg) => { answers.push(msg); ready(); };
 
@@ -36,19 +41,12 @@
       wsId = segs[1];
       off = 2;
     }
-    let loopId = '';
-    if (segs.length >= off + 2 && segs[off] === 'loops') {
-      loopId = segs[off + 1];
-    }
+    const loopId = segs.length >= off + 2 && segs[off] === 'loops' ? segs[off + 1] : '';
     return { wsId, loopId };
   };
 
   const loadStoredWorkspace = () => {
-    try {
-      return (window.localStorage && window.localStorage.getItem(WS_STORAGE_KEY)) || '';
-    } catch (_) {
-      return '';
-    }
+    try { return (window.localStorage && window.localStorage.getItem(WS_STORAGE_KEY)) || ''; } catch (_) { return ''; }
   };
   const saveStoredWorkspace = (wsId) => {
     try {
@@ -65,9 +63,27 @@
   let initialGitHubError = '';
   let initialGitHubNotice = '';
 
+  const GH_ERRORS = {
+    not_configured: 'GitHub App integration is not enabled on this server.',
+    access_denied: 'Your GitHub account could not be verified for that installation.',
+    invalid_state: 'GitHub connection session expired. Please try again.',
+    forbidden: 'You do not have permission to connect GitHub to this workspace.',
+    signin_required: 'Please sign in with GitHub before connecting an installation.',
+  };
+  const GH_NOTICES = {
+    connected: 'GitHub account connected to this workspace.',
+    already_connected: 'All accessible GitHub accounts are already connected to this workspace.',
+    install_requested: 'Installation request sent to your organization admin. Once approved, click Connect Existing.',
+    pick_account: 'Select the GitHub account you want to connect to this workspace.',
+  };
+  const AUTH_ERRORS = {
+    not_allowed: 'Your GitHub account is not authorized for this instance.',
+    invite_invalid: 'This workspace invite link is invalid, expired, or revoked.',
+    invalid_state: 'Sign-in session expired. Please try again.',
+  };
+
   const readBootState = () => {
     try {
-      // Unconditionally consume any saved OAuth post-login path so failures/invites never leave stale state.
       let savedNext = '';
       if (window.sessionStorage) {
         savedNext = safeAppPath(window.sessionStorage.getItem(NEXT_PATH_KEY));
@@ -81,59 +97,25 @@
         activeWorkspace = pathCtx.wsId;
         saveStoredWorkspace(pathCtx.wsId);
       }
-      if (pathCtx.loopId) {
-        bootLoopId = pathCtx.loopId;
-      }
+      if (pathCtx.loopId) bootLoopId = pathCtx.loopId;
       const params = new URLSearchParams(location.search || '');
       let dirty = false;
-      const wsParam = (params.get('workspace') || '').trim();
-      if (wsParam) {
-        activeWorkspace = wsParam;
-        saveStoredWorkspace(wsParam);
-        params.delete('workspace');
-        dirty = true;
-      }
-      const invParam = (params.get('invite') || '').trim();
-      if (invParam) {
-        pendingInvite = invParam;
-        params.delete('invite');
-        dirty = true;
-      }
-      const invErr = (params.get('invite_error') || '').trim();
-      if (invErr) {
-        initialAuthError = 'This workspace invite link is invalid, expired, or revoked.';
-        params.delete('invite_error');
-        dirty = true;
-      }
-      const ghErr = (params.get('github_error') || '').trim();
-      if (ghErr) {
-        params.delete('github_error');
-        dirty = true;
-        if (ghErr === 'not_configured') initialGitHubError = 'GitHub App integration is not enabled on this server.';
-        else if (ghErr === 'access_denied') initialGitHubError = 'Your GitHub account could not be verified for that installation.';
-        else if (ghErr === 'invalid_state') initialGitHubError = 'GitHub connection session expired. Please try again.';
-        else if (ghErr === 'forbidden') initialGitHubError = 'You do not have permission to connect GitHub to this workspace.';
-        else if (ghErr === 'signin_required') initialGitHubError = 'Please sign in with GitHub before connecting an installation.';
-        else initialGitHubError = 'Could not connect the GitHub App installation. Please try again.';
-      }
-      const ghNotice = (params.get('github_notice') || '').trim();
-      if (ghNotice) {
-        params.delete('github_notice');
-        dirty = true;
-        if (ghNotice === 'connected') initialGitHubNotice = 'GitHub account connected to this workspace.';
-        else if (ghNotice === 'already_connected') initialGitHubNotice = 'All accessible GitHub accounts are already connected to this workspace.';
-        else if (ghNotice === 'install_requested') initialGitHubNotice = 'Installation request sent to your organization admin. Once approved, click Connect Existing.';
-        else if (ghNotice === 'pick_account') initialGitHubNotice = 'Select the GitHub account you want to connect to this workspace.';
-      }
-      const code = (params.get('auth_error') || '').trim();
-      if (code) {
-        params.delete('auth_error');
-        dirty = true;
-        if (code === 'not_allowed') initialAuthError = 'Your GitHub account is not authorized for this instance.';
-        else if (code === 'invite_invalid') initialAuthError = 'This workspace invite link is invalid, expired, or revoked.';
-        else if (code === 'invalid_state') initialAuthError = 'Sign-in session expired. Please try again.';
-        else initialAuthError = 'GitHub sign-in failed. Please try again.';
-      }
+      const take = (k) => {
+        const v = (params.get(k) || '').trim();
+        if (v) { params.delete(k); dirty = true; }
+        return v;
+      };
+      const wsParam = take('workspace');
+      if (wsParam) { activeWorkspace = wsParam; saveStoredWorkspace(wsParam); }
+      const invParam = take('invite');
+      if (invParam) pendingInvite = invParam;
+      if (take('invite_error')) initialAuthError = AUTH_ERRORS.invite_invalid;
+      const ghErr = take('github_error');
+      if (ghErr) initialGitHubError = GH_ERRORS[ghErr] || 'Could not connect the GitHub App installation. Please try again.';
+      const ghNotice = take('github_notice');
+      if (ghNotice && GH_NOTICES[ghNotice]) initialGitHubNotice = GH_NOTICES[ghNotice];
+      const authErr = take('auth_error');
+      if (authErr) initialAuthError = AUTH_ERRORS[authErr] || 'GitHub sign-in failed. Please try again.';
       if (dirty && history && history.replaceState) {
         const nextBase = wsParam && location.pathname === '/' ? `/w/${encodeURIComponent(wsParam)}` : location.pathname;
         const next = nextBase + (params.toString() ? `?${params.toString()}` : '') + location.hash;
@@ -154,87 +136,92 @@
     }
   };
 
-  const authHeaders = (hasBody) => {
-    const headers = {};
-    if (hasBody) headers['content-type'] = 'application/json';
-    if (activeWorkspace) headers['x-open-loop-workspace'] = activeWorkspace;
-    return headers;
+  const clearPrefetch = () => {
+    prefetchGen += 1;
+    prefetched.clear();
   };
 
-  const fetchResponse = (method, path, body) => {
-    const hasBody = body !== undefined && body !== null && body !== '';
-    const init = {
-      method: method || 'GET',
-      credentials: 'same-origin',
-      headers: authHeaders(hasBody),
-      body: hasBody ? body : undefined,
-    };
-    return fetch(path, init)
+  const trackPrefetch = (path, gen, ws) => {
+    const headers = ws ? { 'x-open-loop-workspace': ws } : {};
+    const entry = { gen, ws, ts: Date.now(), resolved: null, taken: false };
+    entry.promise = fetch(path, { method: 'GET', credentials: 'same-origin', headers })
       .then(async (r) => ({ status: r.status, body: await r.text() }))
-      .catch((e) => ({ status: 0, body: JSON.stringify({ code: 'offline', message: String(e) }) }));
+      .catch(() => null)
+      .then((res) => {
+        if (gen !== prefetchGen) return null;
+        entry.resolved = res;
+        return res;
+      });
+    if (gen === prefetchGen) prefetched.set(path, entry);
+    return entry;
   };
 
-  const trackPrefetch = (path) => {
-    const entry = { ts: Date.now(), resolved: null, promise: null };
-    entry.promise = fetchResponse('GET', path, '').then((res) => {
-      entry.resolved = res;
-      return res;
-    });
-    prefetched.set(path, entry);
-    return entry;
+  const takePrefetch = (path) => {
+    if (!prefetched.has(path)) return '';
+    const entry = prefetched.get(path);
+    if (!entry || entry.gen !== prefetchGen || entry.taken || (Date.now() - entry.ts) > PREFETCH_TTL_MS) {
+      prefetched.delete(path);
+      return '';
+    }
+    if (entry.ws !== activeWorkspace) {
+      prefetched.delete(path);
+      return '';
+    }
+    // If still in-flight, mark taken so a later GET does not reuse the stale settled entry,
+    // while allowing the original auth chain to finish prefetching follow-ups if gen matches.
+    if (entry.resolved === null) {
+      entry.taken = true;
+      return '';
+    }
+    prefetched.delete(path);
+    return JSON.stringify(entry.resolved);
   };
 
   const startBootPrefetch = () => {
     if (typeof fetch !== 'function' || location.protocol === 'file:') return;
-    const authEntry = trackPrefetch('/api/v1/auth/status');
-    authEntry.promise.then((authRes) => {
-      if (authRes.status !== 200) return;
+    const gen = prefetchGen;
+    const startWs = activeWorkspace;
+    trackPrefetch('/api/v1/auth/status', gen, startWs).promise.then((authRes) => {
+      if (gen !== prefetchGen || !authRes || authRes.status !== 200) return;
+      let nextWs = startWs;
       try {
         const st = JSON.parse(authRes.body);
         if (st && st.auth_required && !st.authenticated) return;
         if (st && typeof st.active_workspace === 'string' && st.active_workspace) {
-          activeWorkspace = st.active_workspace;
-          saveStoredWorkspace(activeWorkspace);
+          nextWs = st.active_workspace;
+          if (gen !== prefetchGen) return;
+          activeWorkspace = nextWs;
+          saveStoredWorkspace(nextWs);
+          const authEntry = prefetched.get('/api/v1/auth/status');
+          if (authEntry && authEntry.gen === gen) authEntry.ws = nextWs;
         }
-      } catch (_) {
-        return;
-      }
-      if (pendingInvite) return;
-      const loopsEntry = trackPrefetch('/api/v1/loops');
-      loopsEntry.promise.then((res) => {
-        if (res.status !== 200) return;
+      } catch (_) { return; }
+      if (gen !== prefetchGen || pendingInvite) return;
+      trackPrefetch('/api/v1/loops', gen, nextWs).promise.then((res) => {
+        if (gen !== prefetchGen || !res || res.status !== 200) return;
         try {
           const parsed = JSON.parse(res.body);
           const list = parsed && Array.isArray(parsed.loops) ? parsed.loops : [];
           const target = (bootLoopId && list.find((l) => l && l.id === bootLoopId)) || list[0] || null;
           if (!target || typeof target.id !== 'string' || !target.id) return;
           const detailPath = `/api/v1/loops/${encodeURIComponent(target.id)}`;
-          if (prefetched.has(detailPath)) return;
-          trackPrefetch(detailPath);
+          if (gen === prefetchGen && !prefetched.has(detailPath)) trackPrefetch(detailPath, gen, nextWs);
         } catch (_) {}
       }).catch(() => {});
     }).catch(() => {});
   };
 
-  const openExternal = (raw) => {
-    const url = String(raw || '').trim();
-    if (url.startsWith('https://') || url.startsWith('http://')) {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
-  };
-
   const navigateSameOrigin = (raw) => {
     const path = String(raw || '').trim();
-    if (path.startsWith('/') && !path.startsWith('//')) {
-      try {
-        if ((path === '/api/v1/auth/github' || path.startsWith('/api/v1/auth/github?')) && window.sessionStorage) {
-          const cur = safeAppPath(location.pathname);
-          if (cur && cur !== '/') window.sessionStorage.setItem(NEXT_PATH_KEY, cur);
-          else window.sessionStorage.removeItem(NEXT_PATH_KEY);
-        }
-      } catch (_) {}
-      location.assign(path);
-    }
+    if (!path.startsWith('/') || path.startsWith('//')) return;
+    try {
+      if ((path === '/api/v1/auth/github' || path.startsWith('/api/v1/auth/github?')) && window.sessionStorage) {
+        const cur = safeAppPath(location.pathname);
+        if (cur && cur !== '/') window.sessionStorage.setItem(NEXT_PATH_KEY, cur);
+        else window.sessionStorage.removeItem(NEXT_PATH_KEY);
+      }
+    } catch (_) {}
+    location.assign(path);
   };
 
   const syncHistoryPath = (raw, pushEntry) => {
@@ -251,147 +238,12 @@
     push({ popstate: location.pathname || '/' });
   });
 
-  const copyFallback = (text) => {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    } catch (_) {}
-  };
-
-  const copyText = (raw) => {
-    const text = String(raw || '');
-    if (!text) return;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).catch(() => copyFallback(text));
-        return;
-      }
-    } catch (_) {}
-    copyFallback(text);
-  };
-
-  const request = ({ id, method, path, body }) => {
-    const verb = (method || 'GET').toUpperCase();
-    if (verb !== 'GET') {
-      prefetched.clear();
-    } else if (prefetched.has(path)) {
-      const entry = prefetched.get(path);
-      prefetched.delete(path);
-      if (entry && (Date.now() - entry.ts) <= PREFETCH_TTL_MS) {
-        bootPrefetchUsed = true;
-        if (entry.resolved !== null) {
-          push({ id, status: entry.resolved.status, body: entry.resolved.body });
-        } else {
-          entry.promise.then((res) => push({ id, status: res.status, body: res.body }));
-        }
-        return;
-      }
-    }
-    fetchResponse(verb, path, body).then((res) => push({ id, status: res.status, body: res.body }));
-  };
-
-  let sseAbort = null;
-  let sseTimer = null;
-  let sseGen = 0;
-  let hasConnectedOnce = false;
-  let sseRunning = false;
-
-  const stopSse = () => {
-    sseRunning = false;
-    sseGen += 1;
-    if (sseTimer) { clearTimeout(sseTimer); sseTimer = null; }
-    if (sseAbort) { sseAbort.abort(); sseAbort = null; }
-  };
-
-  const subscribe = () => {
-    stopSse();
-    sseRunning = true;
-    const myGen = sseGen;
-    const ctrl = new AbortController();
-    sseAbort = ctrl;
-    const scheduleReconnect = () => {
-      if (myGen !== sseGen) return;
-      sseTimer = setTimeout(() => { if (myGen === sseGen) subscribe(); }, 2500);
-    };
-    const ssePath = activeWorkspace
-      ? `/api/v1/events?workspace=${encodeURIComponent(activeWorkspace)}`
-      : '/api/v1/events';
-    fetch(ssePath, {
-      method: 'GET',
-      credentials: 'same-origin',
-      headers: Object.assign({ accept: 'text/event-stream' }, authHeaders(false)),
-      signal: ctrl.signal,
-    }).then(async (resp) => {
-      if (myGen !== sseGen) return;
-      if (!resp.ok || !resp.body) {
-        if (resp.status !== 401 && resp.status !== 403) scheduleReconnect();
-        return;
-      }
-      if (hasConnectedOnce) {
-        push({ sse: '{}', event: 'reconnected' });
-      } else if (bootPrefetchUsed) {
-        prefetched.clear();
-        bootPrefetchUsed = false;
-        push({ sse: '{}', event: 'connected' });
-      }
-      hasConnectedOnce = true;
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      let evName = '';
-      let dataLines = [];
-      const flush = () => {
-        if (evName && evName !== 'ping' && evName !== 'heartbeat') {
-          push({ sse: dataLines.join('\n') || '{}', event: evName });
-        }
-        evName = '';
-        dataLines = [];
-      };
-      while (myGen === sseGen) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let nl = buf.indexOf('\n');
-        while (nl !== -1) {
-          const line = buf.slice(0, nl).replace(/\r$/, '');
-          buf = buf.slice(nl + 1);
-          if (line === '') flush();
-          else if (line.startsWith('event:')) evName = line.slice(6).trim();
-          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-          nl = buf.indexOf('\n');
-        }
-      }
-      scheduleReconnect();
-    }).catch(() => {
-      if (myGen === sseGen) scheduleReconnect();
-    });
-  };
-
-  const setActiveWorkspace = (raw) => {
-    const next = String(raw || '').trim();
-    const changed = next !== activeWorkspace;
-    activeWorkspace = next;
-    saveStoredWorkspace(next);
-    if (changed) {
-      prefetched.clear();
-      if (sseRunning) {
-        hasConnectedOnce = false;
-        subscribe();
-      }
-    }
-  };
-
   const prior = H.appCalls || {};
   H.appCalls = {
     said(name) {
       if (name === 'open_loop.answers') return answers.length ? JSON.stringify(answers.splice(0)) : '';
+      if (name.startsWith('open_loop.take_prefetch:')) return takePrefetch(name.slice(24));
+      if (name === 'open_loop.active_workspace') return activeWorkspace;
       if (name === 'open_loop.origin') return location.origin;
       if (name === 'open_loop.initial_dark') return initialDark();
       if (name === 'open_loop.auth_error') return initialAuthError;
@@ -404,15 +256,17 @@
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
-      if (name === 'open_loop.request') { request(JSON.parse(arg)); return; }
-      if (name === 'open_loop.subscribe') { subscribe(); return; }
-      if (name === 'open_loop.unsubscribe') { stopSse(); hasConnectedOnce = false; return; }
-      if (name === 'open_loop.set_workspace') { setActiveWorkspace(arg); return; }
+      if (name === 'open_loop.set_workspace') {
+        const next = String(arg || '').trim();
+        if (next !== activeWorkspace) clearPrefetch();
+        activeWorkspace = next;
+        saveStoredWorkspace(next);
+        return;
+      }
+      if (name === 'open_loop.clear_prefetch') { clearPrefetch(); return; }
       if (name === 'open_loop.clear_invite') { pendingInvite = ''; return; }
       if (name === 'open_loop.push_path') { syncHistoryPath(arg, true); return; }
       if (name === 'open_loop.replace_path') { syncHistoryPath(arg, false); return; }
-      if (name === 'open_loop.copy') { copyText(arg); return; }
-      if (name === 'open_loop.open_url') { openExternal(arg); return; }
       if (name === 'open_loop.navigate') { navigateSameOrigin(arg); return; }
       if (prior.tell) prior.tell(name, arg);
     },
