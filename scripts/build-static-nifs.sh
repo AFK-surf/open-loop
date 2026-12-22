@@ -2,6 +2,9 @@
 # Build OTP crypto + asn1rt_nif static archive and synchronous standard_error.beam for beamc.
 set -euo pipefail
 
+# Expand the object list in byte order even when invoked on its own.
+export LC_ALL=C
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:?usage: build-static-nifs.sh OUT_DIR}"
 SRC="$("$ROOT/scripts/fetch-otp-src.sh")"
@@ -13,7 +16,8 @@ ERTS_INCLUDE="$(erl -noshell -eval 'io:format("~n~s~n", [filename:join(code:root
 rm -rf "$OUT"
 mkdir -p "$OUT/obj" "$OUT/beams"
 
-cflags=(-O2 -fPIC -D_GNU_SOURCE -DSTATIC_ERLANG_NIF -DDISABLE_EVP_DH=0 -DDISABLE_EVP_HMAC=0
+# OTP uses __FILE__ in NIF diagnostics. Keep the source tree relative to otp.
+cflags=(-O2 -fPIC "-ffile-prefix-map=$SRC=otp" -D_GNU_SOURCE -DSTATIC_ERLANG_NIF -DDISABLE_EVP_DH=0 -DDISABLE_EVP_HMAC=0
   -DHAVE_OPENSSL_CRYPTO_MEMCMP -Wno-deprecated-declarations -I"$ERTS_INCLUDE")
 if [ -n "${OPEN_LOOP_OPENSSL_INCLUDE:-}" ]; then cflags+=(-I"$OPEN_LOOP_OPENSSL_INCLUDE"); fi
 
@@ -30,7 +34,7 @@ pids+=("$!")
 for pid in "${pids[@]}"; do
   wait "$pid"
 done
-"$AR" rcs "$OUT/libopen_loop_nifs.a" "$OUT"/obj/*.o
+ZERO_AR_DATE=1 "$AR" rcs "$OUT/libopen_loop_nifs.a" "$OUT"/obj/*.o
 
 python3 -I - "$SRC/lib/kernel/src/standard_error.erl" "$OUT/obj/standard_error.erl" <<'PY'
 import sys
