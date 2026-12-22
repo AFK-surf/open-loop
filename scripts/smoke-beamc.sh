@@ -93,7 +93,8 @@ assert st304 == 304, f"expected 304 for matching ETag, got {st304}"
 st, ihdrs, icon_svg = req("GET", "/boot-icon.svg")
 assert st == 200 and ihdrs.get("content-type") == "image/svg+xml" and b"<svg" in icon_svg, f"unexpected /boot-icon.svg: {st} {ihdrs}"
 st, _, js = req("GET", "/open_loop.js")
-assert st == 200 and b"open_loop.request" in js and b"startBootPrefetch" in js, f"unexpected /open_loop.js: status={st}"
+assert st == 200 and b"startBootPrefetch" in js and b"open_loop.take_prefetch" in js, f"unexpected /open_loop.js: status={st}"
+assert b"open_loop.request" not in js and b"open_loop.subscribe" not in js and b"TextDecoder" not in js, "legacy JS HTTP/SSE bridge should be migrated to pure Pion"
 
 # On-demand cached gzip negotiation for loop_web.wasm (q=0 identity fallback, per-encoding ETag 304, *;q=0 -> 406)
 st_raw, h_raw, wasm_raw = req("GET", "/loop_web.wasm", headers={"accept-encoding": "gzip;q=0"})

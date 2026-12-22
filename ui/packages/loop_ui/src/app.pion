@@ -7,6 +7,7 @@ import "hostapi"
 import "json"
 import "loop_core"
 import "signals"
+import "sse"
 import "ui"
 import "utf16"
 
@@ -74,6 +75,10 @@ pub enum ApiCmd {
   SelectSuggestion(String, String)
   ApproveSolution(String, String)
   MergePr(String, String)
+  SubscribeEvents
+  UnsubscribeEvents
+  InitWorkspace(String)
+  SetWorkspace(String)
 }
 
 pub enum ApiEvent {
@@ -136,15 +141,46 @@ enum PendingKind {
 
 struct PendingReq {
   kind : PendingKind
+  ws_gen : Int
   emit : (ApiEvent) -> Unit
+}
+
+fn new_sse_reconnect() -> sse::SseReconnectState {
+  let rec_cfg = sse::SseReconnectConfig::{
+    base_backoff_ms: 2500L,
+    max_backoff_ms: 30000L,
+    jitter_ratio_bps: 0L,
+    seed: 0x517CC1B727220A95L,
+    cursor_param: None,
+  }
+  match sse::SseReconnectState::with_config(rec_cfg) {
+    Ok(s) => s
+    Err(_) => sse::SseReconnectState::new()
+  }
 }
 
 pub struct Transport {
   pub next_id : signals::Ref[Int]
   pub applied_loops_id : signals::Ref[Int]
   pub applied_detail_id : signals::Ref[Int]
+  pub active_workspace : signals::Ref[String]
+  pub ws_gen : signals::Ref[Int]
+  pub boot_prefetch_used : signals::Ref[Bool]
   pub pending : Map[Int, PendingReq]
+  pub http_status : Map[Int, Int]
+  pub http_chunks : Map[Int, Array[Bytes]]
   pub sse_emit : signals::Ref[Option[(ApiEvent) -> Unit]]
+  pub sse_running : signals::Ref[Bool]
+  pub sse_gen : signals::Ref[Int]
+  pub sse_active_id : signals::Ref[Int]
+  pub sse_active_status : signals::Ref[Int]
+  pub sse_has_connected_once : signals::Ref[Bool]
+  pub sse_reconnect_due_ms : signals::Ref[Double]
+  pub sse_parser : sse::SseParser
+  pub sse_reconnect : signals::Ref[sse::SseReconnectState]
+  pub pending_sse_refresh : signals::Ref[Bool]
+  pub pending_sse_events : Array[ApiEvent]
+  pub pending_http_done : Array[(Int, Int, String)]
 }
 
 pub fn Transport::new() -> Transport {
@@ -152,8 +188,165 @@ pub fn Transport::new() -> Transport {
     next_id: signals::ref_new(1),
     applied_loops_id: signals::ref_new(0),
     applied_detail_id: signals::ref_new(0),
+    active_workspace: signals::ref_new(""),
+    ws_gen: signals::ref_new(1),
+    boot_prefetch_used: signals::ref_new(false),
     pending: Map::new(),
+    http_status: Map::new(),
+    http_chunks: Map::new(),
     sse_emit: signals::ref_new(None),
+    sse_running: signals::ref_new(false),
+    sse_gen: signals::ref_new(1),
+    sse_active_id: signals::ref_new(0),
+    sse_active_status: signals::ref_new(0),
+    sse_has_connected_once: signals::ref_new(false),
+    sse_reconnect_due_ms: signals::ref_new(0.0),
+    sse_parser: sse::SseParser::new(),
+    sse_reconnect: signals::ref_new(new_sse_reconnect()),
+    pending_sse_refresh: signals::ref_new(false),
+    pending_sse_events: [],
+    pending_http_done: [],
+  }
+}
+
+fn join_chunks_utf8(chunks : Array[Bytes]) -> String {
+  if chunks.length() == 0 {
+    return ""
+  }
+  if chunks.length() == 1 {
+    return chunks[0].to_string()
+  }
+  let mut total = 0
+  for c in chunks {
+    total = total + c.length()
+  }
+  if total == 0 {
+    return ""
+  }
+  let mut out = Bytes::new(total)
+  let mut off = 0
+  for c in chunks {
+    let n = c.length()
+    let mut j = 0
+    while j < n {
+      out[off + j] = c[j]
+      j = j + 1
+    }
+    off = off + n
+  }
+  out.to_string()
+}
+
+fn build_headers_json(ws_id : String, has_body : Bool, accept_sse : Bool, last_event_id : String) -> String {
+  let parts : Array[String] = []
+  if has_body {
+    parts.push("\"content-type\":\"application/json\"")
+  }
+  if accept_sse {
+    parts.push("\"accept\":\"text/event-stream\"")
+  }
+  if ws_id != "" {
+    parts.push("\"x-open-loop-workspace\":" + json_quote(ws_id))
+  }
+  if last_event_id != "" {
+    parts.push("\"last-event-id\":" + json_quote(last_event_id))
+  }
+  "{" + parts.join(",") + "}"
+}
+
+pub fn Transport::sse_url(self : Transport) -> String {
+  let ws = self.active_workspace.v
+  if ws != "" {
+    "/api/v1/events?workspace=" + url_encode_segment(ws)
+  } else {
+    "/api/v1/events"
+  }
+}
+
+fn Transport::reset_sse_state(self : Transport) -> Unit {
+  self.sse_gen.v = self.sse_gen.v + 1
+  self.sse_parser.reset()
+  self.sse_reconnect.v = new_sse_reconnect()
+  self.pending_sse_events.clear()
+  self.pending_sse_refresh.v = false
+  self.sse_has_connected_once.v = false
+  self.sse_reconnect_due_ms.v = 0.0
+  self.sse_active_status.v = 0
+}
+
+pub fn Transport::stop_sse(self : Transport, reset_session : Bool) -> Unit {
+  self.sse_running.v = false
+  self.sse_reconnect_due_ms.v = 0.0
+  let active = self.sse_active_id.v
+  if active != 0 {
+    self.sse_active_id.v = 0
+    self.sse_active_status.v = 0
+    ignore(hostapi::http_cancel(active))
+  }
+  if reset_session {
+    self.reset_sse_state()
+  } else {
+    let _ = self.sse_parser.finish()
+  }
+}
+
+pub fn Transport::schedule_sse_reconnect(self : Transport) -> Unit {
+  if !self.sse_running.v {
+    return
+  }
+  match self.sse_parser.retry_ms() {
+    Some(ms) => self.sse_reconnect.v.on_retry(ms)
+    None => ()
+  }
+  let delay_ms = self.sse_reconnect.v.next_backoff_ms().to_double()
+  self.sse_reconnect_due_ms.v = hostapi::now() + delay_ms
+  hostapi::wake_after(delay_ms)
+}
+
+pub fn Transport::open_sse(self : Transport) -> Unit {
+  let prev = self.sse_active_id.v
+  if prev != 0 {
+    self.sse_active_id.v = 0
+    self.sse_active_status.v = 0
+    ignore(hostapi::http_cancel(prev))
+  }
+  let _ = self.sse_parser.finish()
+  self.sse_running.v = true
+  self.sse_reconnect_due_ms.v = 0.0
+  self.sse_active_status.v = 0
+  let id = self.next_id.v
+  self.next_id.v = id + 1
+  let headers = build_headers_json(self.active_workspace.v, false, true, self.sse_parser.last_event_id())
+  let r = hostapi::http_open(id, "GET", self.sse_url(), headers, "".to_bytes())
+  if r == hostapi::http_started {
+    self.sse_active_id.v = id
+  } else {
+    self.schedule_sse_reconnect()
+  }
+}
+
+pub fn Transport::seed_workspace(self : Transport, ws_id : String) -> Unit {
+  let next = ws_id.trim()
+  if self.active_workspace.v == "" && next != "" {
+    self.active_workspace.v = next
+  }
+}
+
+pub fn Transport::set_workspace(self : Transport, ws_id : String) -> Unit {
+  let next = ws_id.trim()
+  let changed = next != self.active_workspace.v
+  self.active_workspace.v = next
+  if changed {
+    self.ws_gen.v = self.ws_gen.v + 1
+    self.applied_loops_id.v = 0
+    self.applied_detail_id.v = 0
+    hostapi::app_tell("open_loop.clear_prefetch", "1")
+    let was_running = self.sse_running.v
+    // Always reset SSE state on workspace change, even if stopped before switching.
+    self.stop_sse(true)
+    if was_running {
+      self.open_sse()
+    }
   }
 }
 
@@ -297,256 +490,442 @@ fn api_request_parts(cmd : ApiCmd) -> (String, String, String, PendingKind) {
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/solutions/\{url_encode_segment(sol_id)}/approve", "{}", PendingKind::ExpectMutation("Implementation started", false))
     ApiCmd::MergePr(loop_id, run_id) =>
     ("POST", "/api/v1/loops/\{url_encode_segment(loop_id)}/runs/\{url_encode_segment(run_id)}/merged", "{}", PendingKind::ExpectMutation("Pull request merged", false))
+    ApiCmd::SubscribeEvents | ApiCmd::UnsubscribeEvents | ApiCmd::InitWorkspace(_) | ApiCmd::SetWorkspace(_) =>
+    ("", "", "", PendingKind::ExpectLoops)
   }
 }
 
 pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Unit) -> Unit {
   self.sse_emit.v = Some(emit)
+  match cmd {
+    ApiCmd::SubscribeEvents => {
+      self.open_sse()
+      return
+    }
+    ApiCmd::UnsubscribeEvents => {
+      self.stop_sse(true)
+      return
+    }
+    ApiCmd::InitWorkspace(ws_id) => {
+      self.seed_workspace(ws_id)
+      return
+    }
+    ApiCmd::SetWorkspace(ws_id) => {
+      self.set_workspace(ws_id)
+      return
+    }
+    _ => ()
+  }
   let id = self.next_id.v
   self.next_id.v = id + 1
   let (method, path, body, kind) = api_request_parts(cmd)
-  self.pending.set(id, PendingReq::{ kind: kind, emit: emit })
-  let payload = if body == "" {
-    "{\"id\":\{id},\"method\":\{json_quote(method)},\"path\":\{json_quote(path)}}"
+  self.pending.set(id, PendingReq::{ kind: kind, ws_gen: self.ws_gen.v, emit: emit })
+  if method != "GET" {
+    hostapi::app_tell("open_loop.clear_prefetch", "1")
   } else {
-    "{\"id\":\{id},\"method\":\{json_quote(method)},\"path\":\{json_quote(path)},\"body\":\{json_quote(body)}}"
+    let pref = hostapi::app_said("open_loop.take_prefetch:" + path)
+    if pref != "" {
+      match json::parse(pref) {
+        Ok(doc) =>
+        match (doc.get_i64("status"), doc.get_str("body")) {
+          (Some(st64), Some(pbody)) => {
+            self.boot_prefetch_used.v = true
+            self.pending_http_done.push((id, st64.to_int(), pbody))
+            return
+          }
+          _ => ()
+        }
+        Err(_) => ()
+      }
+    }
   }
-  hostapi::app_tell("open_loop.request", payload)
+  let has_body = body != ""
+  let headers = build_headers_json(self.active_workspace.v, has_body, false, "")
+  let r = hostapi::http_open(id, method, path, headers, body.to_bytes())
+  if r != hostapi::http_started {
+    let msg = if r == hostapi::http_unsupported {
+      "HTTP transport is not available in this host."
+    } else {
+      "HTTP request was rejected by the host."
+    }
+    self.pending_http_done.push((id, 0, "{\"code\":\"offline\",\"message\":" + json_quote(msg) + "}"))
+  }
 }
 
-pub fn Transport::poll(self : Transport) -> Bool {
-  let raw = hostapi::app_said("open_loop.answers")
-  if raw == "" {
-    return false
-  }
-  let mut handled = false
-  match json::parse(raw) {
-    Ok(doc) =>
-    match doc.as_array() {
-      Some(items) => {
-        handled = items.length() > 0
-        let mut saw_sse = false
-        for item in items {
-          match item.get_str("popstate") {
-            Some(path) =>
-            match self.sse_emit.v {
-              Some(emit) => emit(ApiEvent::RouteChanged(path))
+fn Transport::handle_sse_chunk(self : Transport, data : Bytes) -> Unit {
+  match self.sse_parser.feed_bytes(data) {
+    Ok(events) => {
+      match self.sse_parser.retry_ms() {
+        Some(ms) => self.sse_reconnect.v.on_retry(ms)
+        None => ()
+      }
+      for ev in events {
+        self.sse_reconnect.v.on_event(ev)
+        if ev.event_type == "ping" || ev.event_type == "heartbeat" {
+          continue
+        }
+        if ev.event_type == "recommendation.ready" {
+          match json::parse(ev.data) {
+            Ok(doc) =>
+            match doc.get("payload") {
+              Some(payload) =>
+              match payload.get_str("recommendation_id") {
+                Some(rec_id) => self.pending_sse_events.push(ApiEvent::RecommendationReady(rec_id))
+                None => ()
+              }
               None => ()
             }
-            None =>
-            match item.get("sse") {
-              Some(_) =>
-              match item.get_str("event") {
-                Some("recommendation.ready") => {
-                  match (item.get_str("sse"), self.sse_emit.v) {
-                    (Some(raw), Some(emit)) =>
-                    match json::parse(raw) {
-                      Ok(doc) =>
-                      match doc.get("payload") {
-                        Some(payload) =>
-                        match payload.get_str("recommendation_id") {
-                          Some(id) => emit(ApiEvent::RecommendationReady(id))
-                          None => ()
-                        }
-                        None => ()
-                      }
-                      Err(_) => ()
-                    }
-                    _ => ()
-                  }
-                }
-                Some("reconnected") => {
-                  saw_sse = true
-                  match self.sse_emit.v {
-                    Some(emit) => emit(ApiEvent::SseReconnected)
-                    None => ()
-                  }
-                }
-                _ => saw_sse = true
+            Err(_) => ()
+          }
+        } else {
+          self.pending_sse_refresh.v = true
+        }
+      }
+    }
+    Err(_) => {
+      let active = self.sse_active_id.v
+      self.sse_active_id.v = 0
+      if active != 0 {
+        ignore(hostapi::http_cancel(active))
+      }
+      let _ = self.sse_parser.finish()
+      self.schedule_sse_reconnect()
+    }
+  }
+}
+
+pub fn Transport::on_http_message(self : Transport, json_str : String, bytes : Option[Bytes]) -> Unit {
+  let ev = match hostapi::http_event(json_str, bytes) {
+    Some(e) => e
+    None => return
+  }
+  let id = ev.id()
+  if id == self.sse_active_id.v && id != 0 {
+    match ev {
+      hostapi::HttpEvent::Meta(_, status, _) => {
+        self.sse_active_status.v = status
+        if status >= 200 && status < 300 {
+          self.sse_reconnect.v.on_connect_success()
+          if self.sse_has_connected_once.v {
+            self.pending_sse_events.push(ApiEvent::SseReconnected)
+            self.pending_sse_refresh.v = true
+          } else if self.boot_prefetch_used.v {
+            hostapi::app_tell("open_loop.clear_prefetch", "1")
+            self.boot_prefetch_used.v = false
+            self.pending_sse_refresh.v = true
+          }
+          self.sse_has_connected_once.v = true
+        } else if status == 401 || status == 403 {
+          self.stop_sse(true)
+        } else {
+          self.sse_active_id.v = 0
+          ignore(hostapi::http_cancel(id))
+          self.schedule_sse_reconnect()
+        }
+      }
+      hostapi::HttpEvent::Chunk(_, data) => self.handle_sse_chunk(data)
+      hostapi::HttpEvent::End(_) => {
+        let st = self.sse_active_status.v
+        self.sse_active_id.v = 0
+        self.sse_active_status.v = 0
+        if st == 401 || st == 403 {
+          self.stop_sse(true)
+        } else {
+          let _ = self.sse_parser.finish()
+          match self.sse_parser.retry_ms() {
+            Some(ms) => self.sse_reconnect.v.on_retry(ms)
+            None => ()
+          }
+          self.schedule_sse_reconnect()
+        }
+      }
+      hostapi::HttpEvent::Error(_, _) => {
+        let st = self.sse_active_status.v
+        self.sse_active_id.v = 0
+        self.sse_active_status.v = 0
+        if st == 401 || st == 403 {
+          self.stop_sse(true)
+        } else {
+          let _ = self.sse_parser.finish()
+          match self.sse_parser.retry_ms() {
+            Some(ms) => self.sse_reconnect.v.on_retry(ms)
+            None => ()
+          }
+          self.schedule_sse_reconnect()
+        }
+      }
+    }
+    return
+  }
+  match ev {
+    hostapi::HttpEvent::Meta(_, status, _) => {
+      self.http_status.set(id, status)
+      self.http_chunks.set(id, [])
+    }
+    hostapi::HttpEvent::Chunk(_, data) =>
+    match self.http_chunks.get(id) {
+      Some(chunks) => chunks.push(data)
+      None => self.http_chunks.set(id, [data])
+    }
+    hostapi::HttpEvent::End(_) => {
+      let status = match self.http_status.get(id) {
+        Some(st) => st
+        None => 0
+      }
+      let body = match self.http_chunks.get(id) {
+        Some(chunks) => join_chunks_utf8(chunks)
+        None => ""
+      }
+      self.http_status.remove(id)
+      self.http_chunks.remove(id)
+      self.pending_http_done.push((id, status, body))
+    }
+    hostapi::HttpEvent::Error(_, why) => {
+      self.http_status.remove(id)
+      self.http_chunks.remove(id)
+      self.pending_http_done.push((id, 0, "{\"code\":\"offline\",\"message\":" + json_quote(why) + "}"))
+    }
+  }
+}
+
+fn Transport::dispatch_response(self : Transport, req_id : Int, status : Int, body : String) -> Unit {
+  match self.pending.get(req_id) {
+    Some(req) => {
+      self.pending.remove(req_id)
+      let stale = match req.kind {
+        PendingKind::ExpectLoops => req.ws_gen != self.ws_gen.v || req_id < self.applied_loops_id.v
+        PendingKind::ExpectDetail => req.ws_gen != self.ws_gen.v || req_id < self.applied_detail_id.v
+        PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceRepos(_) | PendingKind::ExpectRecommendation(_, _) | PendingKind::ExpectGitHubCandidates =>
+        req.ws_gen != self.ws_gen.v
+        _ => false
+      }
+      if !stale {
+        if status >= 200 && status < 300 {
+          match req.kind {
+            PendingKind::ExpectAuthStatus =>
+            match loop_core::decode_auth_status(body) {
+              Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
+              Err(_) => (req.emit)(ApiEvent::AuthStatusFailed("Unable to verify sign-in status. Please retry."))
+            }
+            PendingKind::ExpectMonoidStatus =>
+            match loop_core::decode_monoid_status(body) {
+              Ok(st) => (req.emit)(ApiEvent::MonoidLoaded(st))
+              Err(_) => ()
+            }
+            PendingKind::ExpectWorkspaces =>
+            match loop_core::decode_workspaces_list(body) {
+              Ok(items) => (req.emit)(ApiEvent::WorkspacesLoaded(items))
+              Err(_) => ()
+            }
+            PendingKind::ExpectWorkspaceDetail =>
+            match loop_core::decode_workspace_detail(body) {
+              Ok(d) => (req.emit)(ApiEvent::WorkspaceDetailLoaded(d))
+              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+            }
+            PendingKind::ExpectWorkspaceRepos(ws_id) =>
+            match loop_core::decode_github_repos(body) {
+              Ok(items) => (req.emit)(ApiEvent::WorkspaceReposLoaded(ws_id, items))
+              Err(_) => ()
+            }
+            PendingKind::ExpectRecommendation(epoch, initial) =>
+            match loop_core::decode_recommendation(body) {
+              Ok(rec) => (req.emit)(ApiEvent::RecommendationLoaded(epoch, initial, rec))
+              Err(msg) => (req.emit)(ApiEvent::RecommendationFailed(epoch, initial, status, msg))
+            }
+            PendingKind::ExpectGitHubCandidates =>
+            match loop_core::decode_github_candidates(body) {
+              Ok(items) => (req.emit)(ApiEvent::GitHubCandidatesLoaded(items))
+              Err(_) => ()
+            }
+            PendingKind::ExpectWorkspaceCreate =>
+            match loop_core::decode_workspace_detail(body) {
+              Ok(d) => (req.emit)(ApiEvent::WorkspaceCreated(d))
+              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+            }
+            PendingKind::ExpectWorkspaceDelete(ws_id) => (req.emit)(ApiEvent::WorkspaceDeleted(ws_id))
+            PendingKind::ExpectInvitePreview =>
+            match loop_core::decode_invite_preview(body) {
+              Ok(p) => (req.emit)(ApiEvent::InvitePreviewLoaded(p))
+              Err(msg) => (req.emit)(ApiEvent::InvitePreviewFailed(msg))
+            }
+            PendingKind::ExpectInviteAccept =>
+            match loop_core::decode_workspace_detail(body) {
+              Ok(d) => (req.emit)(ApiEvent::InviteAccepted(d))
+              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
+            }
+            PendingKind::ExpectInviteCreate => {
+              let origin = hostapi::app_said("open_loop.origin")
+              match loop_core::decode_invite_created(body, origin) {
+                Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+                Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
               }
-              None =>
-              match (item.get_i64("id"), item.get_i64("status"), item.get_str("body")) {
-                (Some(req_id64), Some(status64), Some(body)) => {
-                  let req_id = req_id64.to_int()
-                  let status = status64.to_int()
-                  match self.pending.get(req_id) {
-                    Some(req) => {
-                      self.pending.remove(req_id)
-                      let stale = match req.kind {
-                        PendingKind::ExpectLoops => req_id < self.applied_loops_id.v
-                        PendingKind::ExpectDetail => req_id < self.applied_detail_id.v
-                        _ => false
-                      }
-                      if !stale {
-                        if status >= 200 && status < 300 {
-                          match req.kind {
-                            PendingKind::ExpectAuthStatus =>
-                            match loop_core::decode_auth_status(body) {
-                              Ok(st) => (req.emit)(ApiEvent::AuthLoaded(st))
-                              Err(_) => (req.emit)(ApiEvent::AuthStatusFailed("Unable to verify sign-in status. Please retry."))
-                            }
-                            PendingKind::ExpectMonoidStatus =>
-                            match loop_core::decode_monoid_status(body) {
-                              Ok(st) => (req.emit)(ApiEvent::MonoidLoaded(st))
-                              Err(_) => ()
-                            }
-                            PendingKind::ExpectWorkspaces =>
-                            match loop_core::decode_workspaces_list(body) {
-                              Ok(items) => (req.emit)(ApiEvent::WorkspacesLoaded(items))
-                              Err(_) => ()
-                            }
-                            PendingKind::ExpectWorkspaceDetail =>
-                            match loop_core::decode_workspace_detail(body) {
-                              Ok(d) => (req.emit)(ApiEvent::WorkspaceDetailLoaded(d))
-                              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                            }
-                            PendingKind::ExpectWorkspaceRepos(ws_id) =>
-                            match loop_core::decode_github_repos(body) {
-                              Ok(items) => (req.emit)(ApiEvent::WorkspaceReposLoaded(ws_id, items))
-                              Err(_) => ()
-                            }
-                            PendingKind::ExpectRecommendation(epoch, initial) =>
-                            match loop_core::decode_recommendation(body) {
-                              Ok(rec) => (req.emit)(ApiEvent::RecommendationLoaded(epoch, initial, rec))
-                              Err(msg) => (req.emit)(ApiEvent::RecommendationFailed(epoch, initial, status, msg))
-                            }
-                            PendingKind::ExpectGitHubCandidates =>
-                            match loop_core::decode_github_candidates(body) {
-                              Ok(items) => (req.emit)(ApiEvent::GitHubCandidatesLoaded(items))
-                              Err(_) => ()
-                            }
-                            PendingKind::ExpectWorkspaceCreate =>
-                            match loop_core::decode_workspace_detail(body) {
-                              Ok(d) => (req.emit)(ApiEvent::WorkspaceCreated(d))
-                              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                            }
-                            PendingKind::ExpectWorkspaceDelete(ws_id) => (req.emit)(ApiEvent::WorkspaceDeleted(ws_id))
-                            PendingKind::ExpectInvitePreview =>
-                            match loop_core::decode_invite_preview(body) {
-                              Ok(p) => (req.emit)(ApiEvent::InvitePreviewLoaded(p))
-                              Err(msg) => (req.emit)(ApiEvent::InvitePreviewFailed(msg))
-                            }
-                            PendingKind::ExpectInviteAccept =>
-                            match loop_core::decode_workspace_detail(body) {
-                              Ok(d) => (req.emit)(ApiEvent::InviteAccepted(d))
-                              Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                            }
-                            PendingKind::ExpectInviteCreate => {
-                              let origin = hostapi::app_said("open_loop.origin")
-                              match loop_core::decode_invite_created(body, origin) {
-                                Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
-                                Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                              }
-                            }
-                            PendingKind::ExpectTokenCreate => {
-                              let origin = hostapi::app_said("open_loop.origin")
-                              match loop_core::decode_token_created(body, origin) {
-                                Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
-                                Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
-                              }
-                            }
-                            PendingKind::ExpectWorkspaceMutation(ok_msg) => (req.emit)(ApiEvent::WorkspaceMutationOk(ok_msg))
-                            PendingKind::ExpectSignIn => {
-                              let user = match json::parse(body) {
-                                Ok(d) => match d.get_str("user") { Some(u) => u None => "token" }
-                                Err(_) => "token"
-                              }
-                              (req.emit)(ApiEvent::SignedIn(user))
-                            }
-                            PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
-                            PendingKind::ExpectLoops =>
-                            match loop_core::decode_loops_response(body) {
-                              Ok(loops) => {
-                                self.applied_loops_id.v = req_id
-                                (req.emit)(ApiEvent::LoopsLoaded(loops))
-                              }
-                              Err(_) => (req.emit)(ApiEvent::RequestFailed("Unable to read server response. Please refresh.", false))
-                            }
-                            PendingKind::ExpectDetail =>
-                            match loop_core::decode_loop_detail(body) {
-                              Ok(detail) => {
-                                self.applied_detail_id.v = req_id
-                                (req.emit)(ApiEvent::DetailLoaded(detail))
-                              }
-                              Err(_) => (req.emit)(ApiEvent::RequestFailed("Unable to read server response. Please refresh.", false))
-                            }
-                            PendingKind::ExpectAdvance => {
-                              let status_msg = loop_core::decode_advance_status(body)
-                              (req.emit)(ApiEvent::CommandSucceeded(status_msg, false))
-                            }
-                            PendingKind::ExpectEdit => (req.emit)(ApiEvent::EditSaved)
-                            PendingKind::ExpectMutation(ok_msg, close_create) =>
-                            (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))
-                          }
-                        } else {
-                          let msg = loop_core::decode_error_message(body, status)
-                          match req.kind {
-                            PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
-                            PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
-                            PendingKind::ExpectMonoidStatus => ()
-                            PendingKind::ExpectWorkspaces => ()
-                            PendingKind::ExpectWorkspaceRepos(_) => ()
-                            PendingKind::ExpectRecommendation(epoch, initial) =>
-                            if status == 401 {
-                              (req.emit)(ApiEvent::AuthExpired)
-                            } else {
-                              (req.emit)(ApiEvent::RecommendationFailed(epoch, initial, status, msg))
-                            }
-                            PendingKind::ExpectGitHubCandidates => ()
-                            PendingKind::ExpectInvitePreview =>
-                            if status == 401 {
-                              (req.emit)(ApiEvent::AuthExpired)
-                            } else {
-                              (req.emit)(ApiEvent::InvitePreviewFailed(msg))
-                            }
-                            PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceCreate | PendingKind::ExpectWorkspaceDelete(_) | PendingKind::ExpectInviteAccept | PendingKind::ExpectInviteCreate | PendingKind::ExpectTokenCreate | PendingKind::ExpectWorkspaceMutation(_) =>
-                            if status == 401 {
-                              (req.emit)(ApiEvent::AuthExpired)
-                            } else {
-                              (req.emit)(ApiEvent::WorkspaceError(msg))
-                            }
-                            PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
-                            PendingKind::ExpectEdit =>
-                            if status == 401 {
-                              (req.emit)(ApiEvent::AuthExpired)
-                            } else {
-                              (req.emit)(ApiEvent::EditFailed(msg))
-                            }
-                            PendingKind::ExpectAdvance | PendingKind::ExpectMutation(_, _) =>
-                            if status == 401 {
-                              (req.emit)(ApiEvent::AuthExpired)
-                            } else {
-                              (req.emit)(ApiEvent::RequestFailed(msg, true))
-                            }
-                            _ =>
-                            if status == 401 {
-                              (req.emit)(ApiEvent::AuthExpired)
-                            } else {
-                              (req.emit)(ApiEvent::RequestFailed(msg, false))
-                            }
-                          }
-                        }
-                      }
-                    }
-                    None => ()
-                  }
-                }
-                _ => ()
+            }
+            PendingKind::ExpectTokenCreate => {
+              let origin = hostapi::app_said("open_loop.origin")
+              match loop_core::decode_token_created(body, origin) {
+                Ok(sec) => (req.emit)(ApiEvent::SecretMinted(sec))
+                Err(msg) => (req.emit)(ApiEvent::WorkspaceError(msg))
               }
+            }
+            PendingKind::ExpectWorkspaceMutation(ok_msg) => (req.emit)(ApiEvent::WorkspaceMutationOk(ok_msg))
+            PendingKind::ExpectSignIn => {
+              let user = match json::parse(body) {
+                Ok(d) => match d.get_str("user") { Some(u) => u None => "token" }
+                Err(_) => "token"
+              }
+              (req.emit)(ApiEvent::SignedIn(user))
+            }
+            PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
+            PendingKind::ExpectLoops =>
+            match loop_core::decode_loops_response(body) {
+              Ok(loops) => {
+                self.applied_loops_id.v = req_id
+                (req.emit)(ApiEvent::LoopsLoaded(loops))
+              }
+              Err(_) => (req.emit)(ApiEvent::RequestFailed("Unable to read server response. Please refresh.", false))
+            }
+            PendingKind::ExpectDetail =>
+            match loop_core::decode_loop_detail(body) {
+              Ok(detail) => {
+                self.applied_detail_id.v = req_id
+                (req.emit)(ApiEvent::DetailLoaded(detail))
+              }
+              Err(_) => (req.emit)(ApiEvent::RequestFailed("Unable to read server response. Please refresh.", false))
+            }
+            PendingKind::ExpectAdvance => {
+              let status_msg = loop_core::decode_advance_status(body)
+              (req.emit)(ApiEvent::CommandSucceeded(status_msg, false))
+            }
+            PendingKind::ExpectEdit => (req.emit)(ApiEvent::EditSaved)
+            PendingKind::ExpectMutation(ok_msg, close_create) =>
+            (req.emit)(ApiEvent::CommandSucceeded(ok_msg, close_create))
+          }
+        } else {
+          let msg = loop_core::decode_error_message(body, status)
+          match req.kind {
+            PendingKind::ExpectSignIn => (req.emit)(ApiEvent::AuthFailed(msg))
+            PendingKind::ExpectAuthStatus => (req.emit)(ApiEvent::AuthStatusFailed(msg))
+            PendingKind::ExpectMonoidStatus => ()
+            PendingKind::ExpectWorkspaces => ()
+            PendingKind::ExpectWorkspaceRepos(_) => ()
+            PendingKind::ExpectRecommendation(epoch, initial) =>
+            if status == 401 {
+              (req.emit)(ApiEvent::AuthExpired)
+            } else {
+              (req.emit)(ApiEvent::RecommendationFailed(epoch, initial, status, msg))
+            }
+            PendingKind::ExpectGitHubCandidates => ()
+            PendingKind::ExpectInvitePreview =>
+            if status == 401 {
+              (req.emit)(ApiEvent::AuthExpired)
+            } else {
+              (req.emit)(ApiEvent::InvitePreviewFailed(msg))
+            }
+            PendingKind::ExpectWorkspaceDetail | PendingKind::ExpectWorkspaceCreate | PendingKind::ExpectWorkspaceDelete(_) | PendingKind::ExpectInviteAccept | PendingKind::ExpectInviteCreate | PendingKind::ExpectTokenCreate | PendingKind::ExpectWorkspaceMutation(_) =>
+            if status == 401 {
+              (req.emit)(ApiEvent::AuthExpired)
+            } else {
+              (req.emit)(ApiEvent::WorkspaceError(msg))
+            }
+            PendingKind::ExpectSignOut => (req.emit)(ApiEvent::SignedOut)
+            PendingKind::ExpectEdit =>
+            if status == 401 {
+              (req.emit)(ApiEvent::AuthExpired)
+            } else {
+              (req.emit)(ApiEvent::EditFailed(msg))
+            }
+            PendingKind::ExpectAdvance | PendingKind::ExpectMutation(_, _) =>
+            if status == 401 {
+              (req.emit)(ApiEvent::AuthExpired)
+            } else {
+              (req.emit)(ApiEvent::RequestFailed(msg, true))
+            }
+            _ =>
+            if status == 401 {
+              (req.emit)(ApiEvent::AuthExpired)
+            } else {
+              (req.emit)(ApiEvent::RequestFailed(msg, false))
             }
           }
         }
-        // Coalesce burst SSE events per frame into a single silent refresh.
-        if saw_sse {
-          match self.sse_emit.v {
-            Some(emit) => emit(ApiEvent::SseRefresh)
-            None => ()
-          }
+      }
+    }
+    None => ()
+  }
+}
+
+pub fn Transport::poll(self : Transport) -> Bool {
+  let mut handled = false
+  if self.sse_running.v && self.sse_active_id.v == 0 && self.sse_reconnect_due_ms.v > 0.0 {
+    let now = hostapi::now()
+    if now >= self.sse_reconnect_due_ms.v {
+      self.sse_reconnect_due_ms.v = 0.0
+      self.open_sse()
+      handled = true
+    } else {
+      hostapi::wake_after(self.sse_reconnect_due_ms.v - now)
+    }
+  }
+  if self.pending_http_done.length() > 0 {
+    handled = true
+    let done_copy : Array[(Int, Int, String)] = []
+    for item in self.pending_http_done {
+      done_copy.push(item)
+    }
+    self.pending_http_done.clear()
+    for item in done_copy {
+      let (req_id, status, body) = item
+      self.dispatch_response(req_id, status, body)
+    }
+  }
+  if self.pending_sse_events.length() > 0 {
+    handled = true
+    let evs : Array[ApiEvent] = []
+    for ev in self.pending_sse_events {
+      evs.push(ev)
+    }
+    self.pending_sse_events.clear()
+    match self.sse_emit.v {
+      Some(emit) => {
+        for ev in evs {
+          emit(ev)
         }
       }
       None => ()
     }
-    Err(_) => ()
+  }
+  if self.pending_sse_refresh.v {
+    self.pending_sse_refresh.v = false
+    handled = true
+    match self.sse_emit.v {
+      Some(emit) => emit(ApiEvent::SseRefresh)
+      None => ()
+    }
+  }
+  let raw = hostapi::app_said("open_loop.answers")
+  if raw != "" {
+    match json::parse(raw) {
+      Ok(doc) =>
+      match doc.as_array() {
+        Some(items) => {
+          if items.length() > 0 {
+            handled = true
+          }
+          for item in items {
+            match item.get_str("popstate") {
+              Some(path) =>
+              match self.sse_emit.v {
+                Some(emit) => emit(ApiEvent::RouteChanged(path))
+                None => ()
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+      Err(_) => ()
+    }
   }
   handled
 }
@@ -596,6 +975,7 @@ pub struct App {
   pub minted_secret_data : signals::Ref[Option[loop_core::MintedSecret]]
   pub minted_secret_rev : signals::Signal[Int]
   pub copied_hint : signals::Signal[String]
+  pub copy_gen : signals::Ref[Int]
   pub pending_invite : signals::Signal[String]
   pub invite_preview_data : signals::Ref[Option[loop_core::InvitePreview]]
   pub invite_preview_rev : signals::Signal[Int]
@@ -703,6 +1083,7 @@ pub fn App::new(
     minted_secret_data: signals::ref_new(None),
     minted_secret_rev: signals::signal(1),
     copied_hint: signals::signal(""),
+    copy_gen: signals::ref_new(0),
     pending_invite: signals::signal(""),
     invite_preview_data: signals::ref_new(None),
     invite_preview_rev: signals::signal(1),
@@ -855,6 +1236,11 @@ pub fn App::start(self : App) -> Unit {
       self.boot_route.v = Some(loop_core::parse_route(init_path))
       self.last_synced_path.v = init_path
     }
+    let init_ws = hostapi::app_said("open_loop.active_workspace")
+    if init_ws != "" {
+      self.active_workspace_id.set(init_ws)
+      self.worker.send(ApiCmd::InitWorkspace(init_ws))
+    }
     self.worker.send(ApiCmd::FetchAuthStatus)
   }
 }
@@ -923,6 +1309,7 @@ fn App::apply_route(self : App, raw_path : String) -> Unit {
     self.workspace_detail_data.v = None
     self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
     if self.live_mode {
+      self.worker.send(ApiCmd::SetWorkspace(route.workspace_id))
       hostapi::app_tell("open_loop.set_workspace", route.workspace_id)
     }
   }
@@ -1000,7 +1387,7 @@ pub fn App::submit_token_signin(self : App) -> Unit {
 
 pub fn App::sign_out(self : App) -> Unit {
   if self.live_mode {
-    hostapi::app_tell("open_loop.unsubscribe", "1")
+    self.worker.send(ApiCmd::UnsubscribeEvents)
   }
   self.worker.send(ApiCmd::SignOut)
 }
@@ -1186,6 +1573,7 @@ pub fn App::set_workspace_tab(self : App, tab : Int) -> Unit {
 }
 
 fn App::set_minted_secret(self : App, sec : Option[loop_core::MintedSecret]) -> Unit {
+  self.copy_gen.v = self.copy_gen.v + 1
   self.minted_secret_data.v = sec
   self.minted_secret_rev.set(self.minted_secret_rev.untracked() + 1)
 }
@@ -1292,6 +1680,7 @@ pub fn App::switch_workspace(self : App, ws_id : String) -> Unit {
   self.workspace_detail_data.v = None
   self.workspace_detail_rev.set(self.workspace_detail_rev.untracked() + 1)
   if self.live_mode {
+    self.worker.send(ApiCmd::SetWorkspace(ws_id))
     hostapi::app_tell("open_loop.set_workspace", ws_id)
   }
   self.sync_url(true)
@@ -1366,10 +1755,21 @@ pub fn App::revoke_workspace_token(self : App, tok_id : String) -> Unit {
 pub fn App::copy_minted_secret(self : App) -> Unit {
   match self.minted_secret_data.v {
     Some(sec) => {
+      self.copy_gen.v = self.copy_gen.v + 1
+      let my_gen = self.copy_gen.v
       if self.live_mode {
-        hostapi::app_tell("open_loop.copy", sec.command_or_url)
+        hostapi::clipboard_set_then(sec.command_or_url, fn(ok : Bool) -> Unit {
+          if my_gen == self.copy_gen.v {
+            if ok {
+              self.copied_hint.set("Copied to clipboard")
+            } else {
+              self.copied_hint.set("Copy unavailable — select and copy manually")
+            }
+          }
+        })
+      } else {
+        self.copied_hint.set("Copied to clipboard")
       }
-      self.copied_hint.set("Copied to clipboard")
     }
     None => ()
   }
@@ -1402,7 +1802,7 @@ pub fn App::monoid_footer_label(self : App) -> String {
 
 pub fn App::open_external_url(self : App, url : String) -> Unit {
   if self.live_mode && loop_core::is_http_url(url) {
-    hostapi::app_tell("open_loop.open_url", url)
+    ignore(hostapi::open_url(url))
   }
 }
 
@@ -1802,11 +2202,13 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       if chosen_ws != "" {
         self.active_workspace_id.set(chosen_ws)
         if self.live_mode {
+          self.worker.send(ApiCmd::SetWorkspace(chosen_ws))
           hostapi::app_tell("open_loop.set_workspace", chosen_ws)
         }
       } else {
         self.active_workspace_id.set("")
         if self.live_mode {
+          self.worker.send(ApiCmd::SetWorkspace(""))
           hostapi::app_tell("open_loop.set_workspace", "")
         }
       }
@@ -1872,7 +2274,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
           self.worker.send(ApiCmd::PreviewInvite(inv))
         }
         if self.live_mode {
-          hostapi::app_tell("open_loop.subscribe", "1")
+          self.worker.send(ApiCmd::SubscribeEvents)
         }
         self.silent_refresh()
       } else {
@@ -2020,6 +2422,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
       self.workspaces_rev.set(self.workspaces_rev.untracked() + 1)
       self.active_workspace_id.set("")
       if self.live_mode {
+        self.worker.send(ApiCmd::SetWorkspace(""))
         hostapi::app_tell("open_loop.set_workspace", "")
       }
       self.workspace_detail_data.v = None
@@ -2062,7 +2465,7 @@ pub fn App::on_event(self : App, ev : ApiEvent) -> Unit {
         self.auth_error.set("Your session has expired. Please sign in again.")
       }
       if self.live_mode {
-        hostapi::app_tell("open_loop.unsubscribe", "1")
+        self.worker.send(ApiCmd::UnsubscribeEvents)
       }
       if !self.auth_has_github.untracked() && !self.auth_has_token.untracked() {
         self.worker.send(ApiCmd::FetchAuthStatus)
@@ -2317,6 +2720,7 @@ pub fn mock_app(seed~ : Array[loop_core::LoopItem] = loop_core::showcase_loops()
       ApiCmd::SelectSuggestion(_, _) => emit(ApiEvent::CommandSucceeded("Sent plan prompt to Monoid chat", false))
       ApiCmd::ApproveSolution(_, _) => emit(ApiEvent::CommandSucceeded("Build dispatched to Monoid chat", false))
       ApiCmd::MergePr(_, _) => emit(ApiEvent::CommandSucceeded("PR merged; reflecting", false))
+      ApiCmd::SubscribeEvents | ApiCmd::UnsubscribeEvents | ApiCmd::InitWorkspace(_) | ApiCmd::SetWorkspace(_) => ()
     }
   })
   App::new(worker, live_mode=false, initial_loops=seed, initial_detail=init_detail)

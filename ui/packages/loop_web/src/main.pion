@@ -1,5 +1,6 @@
 // Open Loop in the browser (wasm32 + WebGL2).
 
+import "hostapi"
 import "host_web"
 import "lg"
 import "loop_ui"
@@ -9,6 +10,9 @@ import "view"
 fn main() -> Unit {
   host_web::install()
   let transport = loop_ui::Transport::new()
+  ui::on_message(hostapi::http_channel, fn(json : String, bytes : Option[Bytes]) -> Unit {
+    transport.on_http_message(json, bytes)
+  })
   let worker = ui::Worker::inline(fn(cmd : loop_ui::ApiCmd, emit : (loop_ui::ApiEvent) -> Unit) -> Unit {
     transport.handle(cmd, emit)
   })
