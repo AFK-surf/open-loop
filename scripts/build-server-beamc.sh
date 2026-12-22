@@ -3,6 +3,10 @@
 # into ONE self-contained native executable using the pinned beamc release.
 set -euo pipefail
 
+# Keep checkout paths out of the shipment and the generated boot module.
+export ERL_COMPILER_OPTIONS=deterministic
+export LC_ALL=C
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/open-loop/beamc-v2026.12.25}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
