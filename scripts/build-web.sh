@@ -37,10 +37,10 @@ if preload not in html:
     if "</head>" not in html:
         sys.exit("build-web: index.html has no </head> tag")
     html = html.replace("</head>", preload + "</head>", 1)
-tag = '<script src="./host.js"></script>'
+tag = '<script defer src="./host.js"></script>'
 if tag not in html:
     sys.exit("build-web: index.html has no host.js tag")
-html = html.replace(tag, tag + '<script src="./open_loop.js"></script>', 1)
+html = html.replace(tag, tag + '<script defer src="./open_loop.js"></script>', 1)
 open(p, "w", encoding="utf-8").write(html)
 PY
 echo "web $OUT"
