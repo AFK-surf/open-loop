@@ -6,6 +6,7 @@
 
 import "lg"
 import "loop_core"
+import "motion"
 import "signals"
 import "ui"
 import "view"
@@ -1327,16 +1328,20 @@ fn build_invite_confirm_banner(
   inset_y~ : Double = 0.0,
   mobile~ : Bool = false,
 ) -> Unit {
-  let _ = parent.box(fn(slot : view::View) -> Unit {
+  let open = fn() {
+    let _ = app.invite_preview_rev.get()
+    app.invite_preview_data.v.is_some()
+  }
+  // Keep the last card laid out while it closes. The app clears the invite
+  // immediately and reveal_node stops hit testing it on that same frame.
+  let _ = motion::reveal_node(parent, open, fn(slot : view::View) -> Unit {
+    let revision = signals::computed(fn(last : Option[Int]) {
+      let rev = app.invite_preview_rev.get()
+      if app.invite_preview_data.v.is_some() { rev } else { last.unwrap_or(0) }
+    })
     slot.pick(
-      fn() {
-        let rev = app.invite_preview_rev.get()
-        match app.invite_preview_data.v {
-          Some(p) => "\{rev}:\{p.workspace_id}:\{p.already_member}"
-          None => ""
-        }
-      },
-      fn(host : view::View, _key : String) -> Unit {
+      fn() { revision.get() },
+      fn(host : view::View, _key : Int) -> Unit {
         match app.invite_preview_data.v {
           None => ()
           Some(prev) => {
@@ -1383,7 +1388,7 @@ fn build_invite_confirm_banner(
         }
       },
     )
-  })
+  }, deferred=true)
 }
 
 fn build_wait_status_card(
