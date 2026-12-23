@@ -24,9 +24,9 @@ jobs:
   # Org-wide CI policy gate (AFK-surf/pion). It lints every workflow, deploy.yml included, so
   # max-timeout is deploy's 10; open_loop_rules.py still holds the ci job to 3 minutes.
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@3ce68b25c38f0c548c39889f92d0801c31f6e098
     with:
-      policy-ref: 2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+      policy-ref: 3ce68b25c38f0c548c39889f92d0801c31f6e098
       max-timeout: 10
       forbid-pr-cache-save: true
 
@@ -124,7 +124,7 @@ jobs:
       # pionc may only be built inside the ui lane (toolchain cache miss), so the CAS key uses the
       # pinned PION_REV as pion-id instead of hashing pionc. Saves run on main only (save step).
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -191,7 +191,7 @@ jobs:
           key: ${{ steps.pion.outputs.cache-primary-key }}
 
       - name: Save Pion CAS and git dependency cache (main only, within the job time budget)
-        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: save
 
