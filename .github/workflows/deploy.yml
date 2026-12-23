@@ -110,7 +110,7 @@ jobs:
 
       # Same keys as ci.yml's setup-pion restore; ci.yml on main is the only writer.
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
