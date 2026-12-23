@@ -6,7 +6,7 @@
 -export([parse_url/1, valid_prefix/1, named/0, start/2, health/1, stop/1,
          command/2, cast_command/2, subscribe/3, unsubscribe/2, json_value/1, owner_alive_after/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
--export([encode/1, parse/1, now_ms/0, max_array_items/0]).
+-export([encode/1, parse/1, parser_new/0, parser_feed/2, now_ms/0, max_array_items/0]).
 
 -define(COMMAND, open_loop_redis_command).
 -define(SUBSCRIBER, open_loop_redis_subscriber).
@@ -141,7 +141,7 @@ init({subscriber, Config}) ->
             case activate(Socket) of
                 ok ->
                     tick(),
-                    {ok, #{config => Config, socket => Socket, buffer => <<>>, channels => #{},
+                    {ok, #{config => Config, socket => Socket, parser => parser_new(), channels => #{},
                            acknowledgements => #{}, pong_pending => false, backoff => 100}};
                 _ ->
                     close(Socket),
@@ -290,8 +290,8 @@ remove_subscription(Channel, Pid, #{channels := Channels, socket := Socket} = St
             end
     end.
 
-incoming(Data, #{buffer := Buffer, socket := Socket} = State) ->
-    case consume(<<Buffer/binary, Data/binary>>, State) of
+incoming(Data, #{parser := Parser, socket := Socket} = State) ->
+    case consume(Parser, Data, State) of
         error -> disconnected(State);
         Next ->
             case activate(Socket) of
@@ -300,11 +300,11 @@ incoming(Data, #{buffer := Buffer, socket := Socket} = State) ->
             end
     end.
 
-consume(Buffer, State) ->
-    case parse(Buffer) of
-        more -> State#{buffer := Buffer};
-        {ok, redis_error, _} -> error;
-        {ok, Value, Rest} -> consume(Rest, dispatch(Value, State));
+consume(Parser, Data, State) ->
+    case parser_feed(Parser, Data) of
+        {more, NextParser} -> State#{parser := NextParser};
+        {ok, redis_error, _, _} -> error;
+        {ok, Value, Rest, NextParser} -> consume(NextParser, Rest, dispatch(Value, State));
         error -> error
     end.
 
@@ -327,7 +327,7 @@ disconnected(#{socket := Socket, acknowledgements := Acks} = State) ->
     close(Socket),
     lists:foreach(fun(From) -> gen_server:reply(From, unavailable()) end,
                   lists:append(maps:values(Acks))),
-    schedule_reconnect(State#{socket := none, buffer := <<>>,
+    schedule_reconnect(State#{socket := none, parser := parser_new(),
                              acknowledgements := #{}, pong_pending := false}).
 
 schedule_reconnect(#{backoff := Delay} = State) ->
@@ -404,7 +404,7 @@ socket_address(Host) ->
     end.
 
 socket_options() -> [binary, {packet, raw}, {active, false}, {nodelay, true},
-                     {send_timeout, ?TIMEOUT}, {send_timeout_close, true}].
+                     {buffer, 65536}, {send_timeout, ?TIMEOUT}, {send_timeout_close, true}].
 
 handshake(Socket, #{auth := Auth, db := Db}, Deadline) ->
     Commands = [{Auth, <<"OK">>},
@@ -421,18 +421,18 @@ handshake(Socket, #{auth := Auth, db := Db}, Deadline) ->
 exchange(Socket, Parts, Deadline) ->
     try
         case send(Socket, encode(Parts)) of
-            ok -> receive_reply(Socket, <<>>, Deadline);
+            ok -> receive_reply(Socket, parser_new(), <<>>, Deadline);
             _ -> error
         end
     catch _:_ -> error
     end.
 
-receive_reply(Socket, Buffer, Deadline) ->
-    case parse(Buffer) of
-        {ok, Value, <<>>} -> {ok, Value};
-        more ->
+receive_reply(Socket, Parser, Data, Deadline) ->
+    case parser_feed(Parser, Data) of
+        {ok, Value, <<>>, _} -> {ok, Value};
+        {more, Next} ->
             case recv(Socket, time_left(Deadline)) of
-                {ok, Data} -> receive_reply(Socket, <<Buffer/binary, Data/binary>>, Deadline);
+                {ok, Chunk} -> receive_reply(Socket, Next, Chunk, Deadline);
                 _ -> error
             end;
         _ -> error
@@ -508,3 +508,140 @@ parse_items(N, Tail, Depth, Acc) ->
         {ok, Item, Rest} -> parse_items(N - 1, Rest, Depth, [Item | Acc]);
         Other -> Other
     end.
+
+%% Incremental O(N) RESP2 parser preserving the same value model and bounds as parse/1.
+%% State: {resp_parser, Phase, Stack, Depth, Bytes}
+%%   Phase: start | {line, Type, Partial} | {bulk, Len, Need, AccRev}
+%%   Stack: [{Remaining, ItemsRev}] with Depth = length(Stack) =< 16.
+%%   Bytes: consumed bytes for the current top-level frame (bulk reserves Len + 2 up front).
+parser_new() ->
+    {resp_parser, start, [], 0, 0}.
+
+parser_feed({resp_parser, Phase, Stack, Depth, Bytes}, Data) when is_binary(Data) ->
+    case Phase of
+        start ->
+            step_start(Data, Stack, Depth, Bytes);
+        {line, Type, Partial} ->
+            feed_line(Type, Partial, Data, Stack, Depth, Bytes);
+        {bulk, Len, Need, AccRev} ->
+            feed_bulk(Len, Need, AccRev, Data, Stack, Depth, Bytes)
+    end.
+
+step_start(<<>>, Stack, Depth, Bytes) ->
+    {more, {resp_parser, start, Stack, Depth, Bytes}};
+step_start(<<Type, Rest/binary>>, Stack, Depth, Bytes) ->
+    NextBytes = Bytes + 1,
+    case NextBytes =< ?MAX_FRAME of
+        true -> feed_line(Type, <<>>, Rest, Stack, Depth, NextBytes);
+        false -> error
+    end.
+
+feed_line(Type, Partial, <<>>, Stack, Depth, Bytes) ->
+    {more, {resp_parser, {line, Type, Partial}, Stack, Depth, Bytes}};
+feed_line(Type, Partial, Data, Stack, Depth, Bytes) ->
+    case find_crlf(Partial, Data) of
+        {ok, Line, Rest, ConsumedLen} ->
+            NewBytes = Bytes + ConsumedLen,
+            case NewBytes =< ?MAX_FRAME of
+                true -> step_line(Type, Line, Rest, Stack, Depth, NewBytes);
+                false -> error
+            end;
+        nomatch ->
+            TotalPartial = byte_size(Partial) + byte_size(Data),
+            case TotalPartial =< 1024 andalso Bytes + TotalPartial =< ?MAX_FRAME of
+                true ->
+                    Merged = case Partial of
+                        <<>> -> Data;
+                        _ -> <<Partial/binary, Data/binary>>
+                    end,
+                    {more, {resp_parser, {line, Type, Merged}, Stack, Depth, Bytes}};
+                false -> error
+            end
+    end.
+
+find_crlf(<<>>, Data) ->
+    case binary:match(Data, <<"\r\n">>) of
+        {Index, 2} ->
+            <<Line:Index/binary, "\r\n", Rest/binary>> = Data,
+            {ok, Line, Rest, Index + 2};
+        nomatch -> nomatch
+    end;
+find_crlf(Partial, Data) ->
+    Size = byte_size(Partial),
+    PrefixLen = Size - 1,
+    case Partial of
+        <<Prefix:PrefixLen/binary, $\r>> ->
+            case Data of
+                <<$\n, Rest/binary>> -> {ok, Prefix, Rest, Size + 1};
+                _ -> find_crlf_in_data(Partial, Size, Data)
+            end;
+        _ ->
+            find_crlf_in_data(Partial, Size, Data)
+    end.
+
+find_crlf_in_data(Partial, Size, Data) ->
+    case binary:match(Data, <<"\r\n">>) of
+        {Index, 2} ->
+            <<Tail:Index/binary, "\r\n", Rest/binary>> = Data,
+            {ok, <<Partial/binary, Tail/binary>>, Rest, Size + Index + 2};
+        nomatch -> nomatch
+    end.
+
+step_line($+, Line, Rest, Stack, Depth, Bytes) ->
+    finish_value({text, Line}, Rest, Stack, Depth, Bytes);
+step_line($-, _, Rest, Stack, Depth, Bytes) ->
+    finish_value(redis_error, Rest, Stack, Depth, Bytes);
+step_line($:, Line, Rest, Stack, Depth, Bytes) ->
+    case number(Line) of
+        error -> error;
+        Int -> finish_value({number, Int}, Rest, Stack, Depth, Bytes)
+    end;
+step_line($$, Line, Rest, Stack, Depth, Bytes) ->
+    case number(Line) of
+        -1 -> finish_value(null, Rest, Stack, Depth, Bytes);
+        N when is_integer(N), N >= 0, N =< ?MAX_FRAME - 64 ->
+            Need = N + 2,
+            case Bytes + Need =< ?MAX_FRAME of
+                true -> feed_bulk(N, Need, [], Rest, Stack, Depth, Bytes + Need);
+                false -> error
+            end;
+        _ -> error
+    end;
+step_line($*, Line, Rest, Stack, Depth, Bytes) ->
+    case number(Line) of
+        -1 -> finish_value(null, Rest, Stack, Depth, Bytes);
+        0 -> finish_value({items, []}, Rest, Stack, Depth, Bytes);
+        N when is_integer(N), N > 0, N =< ?MAX_ARRAY_ITEMS ->
+            case Depth < 16 of
+                true -> step_start(Rest, [{N, []} | Stack], Depth + 1, Bytes);
+                false -> error
+            end;
+        _ -> error
+    end;
+step_line(_, _, _, _, _, _) -> error.
+
+feed_bulk(Len, Need, [], Data, Stack, Depth, Bytes) when byte_size(Data) >= Need ->
+    case Data of
+        <<Value:Len/binary, "\r\n", Rest/binary>> ->
+            finish_value({text, Value}, Rest, Stack, Depth, Bytes);
+        _ -> error
+    end;
+feed_bulk(Len, Need, AccRev, Data, Stack, Depth, Bytes) when byte_size(Data) >= Need ->
+    <<Part:Need/binary, Rest/binary>> = Data,
+    Full = iolist_to_binary(lists:reverse([Part | AccRev])),
+    case Full of
+        <<Value:Len/binary, "\r\n">> ->
+            finish_value({text, Value}, Rest, Stack, Depth, Bytes);
+        _ -> error
+    end;
+feed_bulk(Len, Need, AccRev, <<>>, Stack, Depth, Bytes) ->
+    {more, {resp_parser, {bulk, Len, Need, AccRev}, Stack, Depth, Bytes}};
+feed_bulk(Len, Need, AccRev, Data, Stack, Depth, Bytes) ->
+    {more, {resp_parser, {bulk, Len, Need - byte_size(Data), [Data | AccRev]}, Stack, Depth, Bytes}}.
+
+finish_value(Value, Rest, [], 0, _Bytes) ->
+    {ok, Value, Rest, parser_new()};
+finish_value(Value, Rest, [{1, ItemsRev} | Stack], Depth, Bytes) ->
+    finish_value({items, lists:reverse([Value | ItemsRev])}, Rest, Stack, Depth - 1, Bytes);
+finish_value(Value, Rest, [{Rem, ItemsRev} | Stack], Depth, Bytes) ->
+    step_start(Rest, [{Rem - 1, [Value | ItemsRev]} | Stack], Depth, Bytes).
