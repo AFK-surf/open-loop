@@ -200,13 +200,28 @@ pub fn Transport::new() -> Transport {
     sse_active_id: signals::ref_new(0),
     sse_active_status: signals::ref_new(0),
     sse_has_connected_once: signals::ref_new(false),
-    sse_reconnect_due_ms: signals::ref_new(0.0),
+    sse_reconnect_due_ms: signals::ref_new(-1.0),
     sse_parser: sse::SseParser::new(),
     sse_reconnect: signals::ref_new(new_sse_reconnect()),
     pending_sse_refresh: signals::ref_new(false),
     pending_sse_events: [],
     pending_http_done: [],
   }
+}
+
+fn Transport::enqueue_http_done(self : Transport, id : Int, status : Int, body : String) -> Unit {
+  self.pending_http_done.push((id, status, body))
+  hostapi::request_frame()
+}
+
+fn Transport::enqueue_sse_event(self : Transport, ev : ApiEvent) -> Unit {
+  self.pending_sse_events.push(ev)
+  hostapi::request_frame()
+}
+
+fn Transport::mark_sse_refresh(self : Transport) -> Unit {
+  self.pending_sse_refresh.v = true
+  hostapi::request_frame()
 }
 
 fn join_chunks_utf8(chunks : Array[Bytes]) -> String {
@@ -270,13 +285,13 @@ fn Transport::reset_sse_state(self : Transport) -> Unit {
   self.pending_sse_events.clear()
   self.pending_sse_refresh.v = false
   self.sse_has_connected_once.v = false
-  self.sse_reconnect_due_ms.v = 0.0
+  self.sse_reconnect_due_ms.v = -1.0
   self.sse_active_status.v = 0
 }
 
 pub fn Transport::stop_sse(self : Transport, reset_session : Bool) -> Unit {
   self.sse_running.v = false
-  self.sse_reconnect_due_ms.v = 0.0
+  self.sse_reconnect_due_ms.v = -1.0
   let active = self.sse_active_id.v
   if active != 0 {
     self.sse_active_id.v = 0
@@ -300,7 +315,11 @@ pub fn Transport::schedule_sse_reconnect(self : Transport) -> Unit {
   }
   let delay_ms = self.sse_reconnect.v.next_backoff_ms().to_double()
   self.sse_reconnect_due_ms.v = hostapi::now() + delay_ms
-  hostapi::wake_after(delay_ms)
+  if delay_ms <= 0.0 {
+    hostapi::request_frame()
+  } else {
+    hostapi::wake_after(delay_ms)
+  }
 }
 
 pub fn Transport::open_sse(self : Transport) -> Unit {
@@ -312,7 +331,7 @@ pub fn Transport::open_sse(self : Transport) -> Unit {
   }
   let _ = self.sse_parser.finish()
   self.sse_running.v = true
-  self.sse_reconnect_due_ms.v = 0.0
+  self.sse_reconnect_due_ms.v = -1.0
   self.sse_active_status.v = 0
   let id = self.next_id.v
   self.next_id.v = id + 1
@@ -530,7 +549,7 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
         match (doc.get_i64("status"), doc.get_str("body")) {
           (Some(st64), Some(pbody)) => {
             self.boot_prefetch_used.v = true
-            self.pending_http_done.push((id, st64.to_int(), pbody))
+            self.enqueue_http_done(id, st64.to_int(), pbody)
             return
           }
           _ => ()
@@ -548,7 +567,7 @@ pub fn Transport::handle(self : Transport, cmd : ApiCmd, emit : (ApiEvent) -> Un
     } else {
       "HTTP request was rejected by the host."
     }
-    self.pending_http_done.push((id, 0, "{\"code\":\"offline\",\"message\":" + json_quote(msg) + "}"))
+    self.enqueue_http_done(id, 0, "{\"code\":\"offline\",\"message\":" + json_quote(msg) + "}")
   }
 }
 
@@ -570,7 +589,7 @@ fn Transport::handle_sse_chunk(self : Transport, data : Bytes) -> Unit {
             match doc.get("payload") {
               Some(payload) =>
               match payload.get_str("recommendation_id") {
-                Some(rec_id) => self.pending_sse_events.push(ApiEvent::RecommendationReady(rec_id))
+                Some(rec_id) => self.enqueue_sse_event(ApiEvent::RecommendationReady(rec_id))
                 None => ()
               }
               None => ()
@@ -578,7 +597,7 @@ fn Transport::handle_sse_chunk(self : Transport, data : Bytes) -> Unit {
             Err(_) => ()
           }
         } else {
-          self.pending_sse_refresh.v = true
+          self.mark_sse_refresh()
         }
       }
     }
@@ -607,12 +626,12 @@ pub fn Transport::on_http_message(self : Transport, json_str : String, bytes : O
         if status >= 200 && status < 300 {
           self.sse_reconnect.v.on_connect_success()
           if self.sse_has_connected_once.v {
-            self.pending_sse_events.push(ApiEvent::SseReconnected)
-            self.pending_sse_refresh.v = true
+            self.enqueue_sse_event(ApiEvent::SseReconnected)
+            self.mark_sse_refresh()
           } else if self.boot_prefetch_used.v {
             hostapi::app_tell("open_loop.clear_prefetch", "1")
             self.boot_prefetch_used.v = false
-            self.pending_sse_refresh.v = true
+            self.mark_sse_refresh()
           }
           self.sse_has_connected_once.v = true
         } else if status == 401 || status == 403 {
@@ -678,12 +697,12 @@ pub fn Transport::on_http_message(self : Transport, json_str : String, bytes : O
       }
       self.http_status.remove(id)
       self.http_chunks.remove(id)
-      self.pending_http_done.push((id, status, body))
+      self.enqueue_http_done(id, status, body)
     }
     hostapi::HttpEvent::Error(_, why) => {
       self.http_status.remove(id)
       self.http_chunks.remove(id)
-      self.pending_http_done.push((id, 0, "{\"code\":\"offline\",\"message\":" + json_quote(why) + "}"))
+      self.enqueue_http_done(id, 0, "{\"code\":\"offline\",\"message\":" + json_quote(why) + "}")
     }
   }
 }
@@ -856,10 +875,10 @@ fn Transport::dispatch_response(self : Transport, req_id : Int, status : Int, bo
 
 pub fn Transport::poll(self : Transport) -> Bool {
   let mut handled = false
-  if self.sse_running.v && self.sse_active_id.v == 0 && self.sse_reconnect_due_ms.v > 0.0 {
+  if self.sse_running.v && self.sse_active_id.v == 0 && self.sse_reconnect_due_ms.v >= 0.0 {
     let now = hostapi::now()
     if now >= self.sse_reconnect_due_ms.v {
-      self.sse_reconnect_due_ms.v = 0.0
+      self.sse_reconnect_due_ms.v = -1.0
       self.open_sse()
       handled = true
     } else {

@@ -442,3 +442,120 @@ test "boot: App::start preserves W2 prefetch (3/3 hits, 0 clear_prefetch) and se
 
   hostapi::set_host(prev)
 }
+
+test "transport: HTTP completions, SSE events, prefetch hits, and sync failures request a render frame" {
+  let prev = hostapi::host()
+  let prev_http = hostapi::http_host()
+  let prev_http_cred = hostapi::http_open_with_credentials_hook()
+  let base_open = hostapi::http_open_count()
+  let http_log = FakeHttpLog::{ calls: [], cancelled: [], mode: hostapi::http_started }
+  install_fake_http(http_log)
+
+  let frame_reqs = signals::ref_new(0)
+  let wake_delays : Array[Double] = []
+  let pref_json = signals::ref_new("")
+  let h = hostapi::Host::noop()
+  h.now = fn() -> Double { 0.0 }
+  h.request_frame = fn() -> Unit { frame_reqs.v = frame_reqs.v + 1 }
+  h.wake_after = fn(ms : Double) -> Unit { wake_delays.push(ms) }
+  h.app_said = fn(name : String) -> String {
+    if name == "open_loop.take_prefetch:/api/v1/loops" { pref_json.v } else { "" }
+  }
+  hostapi::set_host(h)
+
+  let transport = Transport::new()
+  // Use a high app_id range so leaked wires from earlier tests in the shared batch cannot collide.
+  transport.next_id.v = 10000
+  let noop_emit = fn(_ev : ApiEvent) -> Unit { () }
+
+  // 1. Boot prefetch hit enqueues pending_http_done -> must request a frame.
+  pref_json.v = "{\"status\":200,\"body\":\"{\\\"loops\\\":[]}\"}"
+  frame_reqs.v = 0
+  transport.handle(ApiCmd::FetchLoops, noop_emit)
+  debug_assert(frame_reqs.v >= 1, "prefetch hit must request a frame")
+  ignore(transport.poll())
+  pref_json.v = ""
+
+  // 2. Synchronous http_open rejection enqueues pending_http_done -> must request a frame.
+  http_log.mode = hostapi::http_unsupported
+  frame_reqs.v = 0
+  transport.handle(ApiCmd::FetchLoops, noop_emit)
+  debug_assert(frame_reqs.v >= 1, "sync http_open failure must request a frame")
+  ignore(transport.poll())
+  http_log.mode = hostapi::http_started
+
+  // 3. Async HTTP End & Error -> each must request a frame so on_before_frame drains pending_http_done.
+  transport.handle(ApiCmd::FetchLoops, noop_emit)
+  let req1_id = http_log.calls[http_log.calls.length() - 1].wire
+  let (meta_j, _) = hostapi::http_message(hostapi::HttpEvent::Meta(req1_id, 200, "{}"))
+  transport.on_http_message(meta_j, None)
+  let (chunk_j, chunk_b) = hostapi::http_message(hostapi::HttpEvent::Chunk(req1_id, "{\"loops\":[]}".to_bytes()))
+  transport.on_http_message(chunk_j, Some(chunk_b))
+  frame_reqs.v = 0
+  let (end_j, _) = hostapi::http_message(hostapi::HttpEvent::End(req1_id))
+  transport.on_http_message(end_j, None)
+  debug_assert(frame_reqs.v >= 1, "HTTP End must request a frame")
+  ignore(transport.poll())
+
+  transport.handle(ApiCmd::FetchLoops, noop_emit)
+  let req2_id = http_log.calls[http_log.calls.length() - 1].wire
+  frame_reqs.v = 0
+  let (err_j, _) = hostapi::http_message(hostapi::HttpEvent::Error(req2_id, "network reset"))
+  transport.on_http_message(err_j, None)
+  debug_assert(frame_reqs.v >= 1, "HTTP Error must request a frame")
+  ignore(transport.poll())
+
+  // 4. SSE Meta 2xx after boot prefetch -> sets pending_sse_refresh and requests a frame.
+  transport.handle(ApiCmd::SubscribeEvents, noop_emit)
+  let sse1_id = http_log.calls[http_log.calls.length() - 1].wire
+  frame_reqs.v = 0
+  let (sse_meta1, _) = hostapi::http_message(hostapi::HttpEvent::Meta(sse1_id, 200, "{}"))
+  transport.on_http_message(sse_meta1, None)
+  debug_assert(frame_reqs.v >= 1, "SSE initial Meta after boot prefetch must request a frame")
+  ignore(transport.poll())
+
+  // 5. SSE Chunk (generic refresh + recommendation.ready) -> requests a frame; heartbeat/ping does not.
+  frame_reqs.v = 0
+  let (ping_j, ping_b) = hostapi::http_message(hostapi::HttpEvent::Chunk(sse1_id, "event: ping\ndata: {}\n\n".to_bytes()))
+  transport.on_http_message(ping_j, Some(ping_b))
+  debug_assert(frame_reqs.v == 0, "SSE ping should not request a frame")
+
+  frame_reqs.v = 0
+  let (ev_j, ev_b) = hostapi::http_message(hostapi::HttpEvent::Chunk(sse1_id, "event: loop.updated\ndata: {}\n\n".to_bytes()))
+  transport.on_http_message(ev_j, Some(ev_b))
+  debug_assert(frame_reqs.v >= 1, "SSE refresh event must request a frame")
+  ignore(transport.poll())
+
+  frame_reqs.v = 0
+  let (rec_j, rec_b) = hostapi::http_message(hostapi::HttpEvent::Chunk(sse1_id, "event: recommendation.ready\ndata: {\"payload\":{\"recommendation_id\":\"rec_1\"}}\n\n".to_bytes()))
+  transport.on_http_message(rec_j, Some(rec_b))
+  debug_assert(frame_reqs.v >= 1, "SSE recommendation.ready event must request a frame")
+  ignore(transport.poll())
+
+  // 6. SSE retry: 0 disconnect at now() == 0.0 -> requests frame (delay_ms <= 0.0), poll() auto-reopens SSE,
+  //    and reconnect Meta 2xx enqueues SseReconnected + refresh and requests a frame.
+  let (retry0_j, retry0_b) = hostapi::http_message(hostapi::HttpEvent::Chunk(sse1_id, "retry: 0\n\n".to_bytes()))
+  transport.on_http_message(retry0_j, Some(retry0_b))
+  let calls_before_drop = http_log.calls.length()
+  let wakes_before_drop = wake_delays.length()
+  frame_reqs.v = 0
+  let (sse_end, _) = hostapi::http_message(hostapi::HttpEvent::End(sse1_id))
+  transport.on_http_message(sse_end, None)
+  debug_assert(frame_reqs.v >= 1, "retry: 0 SSE disconnect must request a frame")
+  debug_assert(wake_delays.length() == wakes_before_drop, "retry: 0 SSE disconnect should use request_frame instead of wake_after")
+  debug_assert(transport.poll(), "poll() must fire scheduled retry: 0 reconnect even at now() == 0.0")
+  debug_assert(http_log.calls.length() == calls_before_drop + 1, "poll() must automatically reopen SSE on retry: 0")
+  let sse2_id = http_log.calls[http_log.calls.length() - 1].wire
+  frame_reqs.v = 0
+  let (sse_meta2, _) = hostapi::http_message(hostapi::HttpEvent::Meta(sse2_id, 200, "{}"))
+  transport.on_http_message(sse_meta2, None)
+  debug_assert(frame_reqs.v >= 1, "SSE reconnect Meta must request a frame")
+  ignore(transport.poll())
+
+  // 7. Clean up active SSE wire and restore shared hosts without leaking open wires.
+  transport.stop_sse(true)
+  debug_assert(hostapi::http_open_count() == base_open, "all HTTP/SSE wires opened by test must be closed")
+  hostapi::set_http_host(prev_http)
+  hostapi::set_http_open_with_credentials(prev_http_cred)
+  hostapi::set_host(prev)
+}
