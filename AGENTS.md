@@ -38,8 +38,8 @@
    - `GLEAM_VERSION`: `1.19.2`
    - `REBAR3_VERSION`: `3.27.3`
    - `BEAMC_VERSION`: `v2026.12.25`
-   - `PION_REV`: `3ce68b25c38f0c548c39889f92d0801c31f6e098`
-   - `INVAR_REV`: `07594fe031befb7cbb5261fc9829e542f471f496`
+   - `PION_REV`: `030817c757ddce4f0406a907bc19d6d8412a0feb`
+   - `INVAR_REV`: `15a9ac7dc2617d46f287068f8370d616f3bebec5`
 
 ## 2. Fast Verification Commands
 

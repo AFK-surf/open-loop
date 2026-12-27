@@ -11,17 +11,20 @@ members = [
 ]
 
 [workspace.dependencies]
-glass = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/glass" }
-headless = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/headless" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/hostapi" }
-icons = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/icons" }
-lg = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/lg" }
-motion = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/motion" }
-paint = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/paint" }
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/signals" }
-text = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/text" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/ui" }
-utf16 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "utf16-v0.1.1", subdir = "packages/utf16" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "07594fe031befb7cbb5261fc9829e542f471f496", subdir = "packages/view" }
+glass = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/glass" }
+headless = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/headless" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/hostapi" }
+icons = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/icons" }
+lg = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/lg" }
+motion = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/motion" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/paint" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/signals" }
+text = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/text" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/ui" }
+utf16 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "utf16-v0.1.2", subdir = "packages/utf16" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "15a9ac7dc2617d46f287068f8370d616f3bebec5", subdir = "packages/view" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
 sse = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c055498991124578335f422d456d87c05546713e", subdir = "packages/sse" }
+
+[native]
+allow_deps = ["halt", "hostapi"]
