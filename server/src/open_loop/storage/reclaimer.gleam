@@ -16,6 +16,7 @@ import logging
 import open_loop/storage/loop_fence
 import open_loop/storage/port.{type Entry, type Storage, type StorageError}
 import open_loop/store
+import utc_time.{now_ms}
 
 const sweep_interval_ms = 60_000
 
@@ -91,9 +92,6 @@ pub fn new_sweep(monotonic_now: Int) -> State {
 
 @external(erlang, "open_loop_reclaimer_ffi", "start")
 fn start_worker(run: fn() -> Nil) -> actor.StartResult(Nil)
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int
 
 fn worker(storage: Storage, state: State, backoff: Int) -> Nil {
   case step(storage, state, now_ms(), loop_fence.monotonic_ms()) {

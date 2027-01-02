@@ -15,6 +15,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import logging
+import mcp_protocol as mcp
 import open_loop/actor_call
 import open_loop/auth.{
   type AuthConfig, type Principal, GlobalToken, LocalAdmin, ScopedMcp, User,
@@ -38,6 +39,7 @@ import open_loop/workspace.{
   type Workspace, type WorkspaceError, type WorkspaceStore, ConnectorToken,
   WsConflict, WsForbidden, WsInvalid, WsIoError, WsNotFound,
 }
+import utc_time.{now_ms}
 
 pub type Context {
   Context(
@@ -3167,15 +3169,23 @@ pub fn mcp_tools_json() -> Json {
 }
 
 pub fn mcp_tools_json_for(actor: Principal) -> Json {
-  all()
-  |> list.filter(fn(op) { is_op_allowed_for_actor(op, actor) })
-  |> json.array(fn(op) {
+  visible_ops(actor)
+  |> list.map(mcp_tool)
+  |> json.array(fn(tool) {
     json.object([
-      #("name", json.string(op.mcp_name)),
-      #("description", json.string(op.summary)),
-      #("inputSchema", params_object_schema(op.params)),
+      #("name", json.string(tool.name)),
+      #("description", json.string(tool.description)),
+      #("inputSchema", tool.input_schema),
     ])
   })
+}
+
+fn visible_ops(actor: Principal) -> List(Op) {
+  list.filter(all(), is_op_allowed_for_actor(_, actor))
+}
+
+fn mcp_tool(op: Op) -> mcp.Tool {
+  mcp.Tool(op.mcp_name, None, op.summary, params_object_schema(op.params))
 }
 
 pub fn handle_mcp_request(ctx: Context, body: String) -> McpReply {
@@ -3187,6 +3197,8 @@ pub fn handle_mcp_request_at(
   body: String,
   started_at: Int,
 ) -> McpReply {
+  // Only single requests with an id may execute operations. Preserve the
+  // existing HTTP errors, notification policy and fixed initialize version.
   let req_decoder = {
     use id <- decode.optional_field("id", None, decode.optional(decode.dynamic))
     use method <- decode.field("method", decode.string)
@@ -3201,7 +3213,11 @@ pub fn handle_mcp_request_at(
     Error(_) ->
       McpJson(
         400,
-        rpc_error(None, -32_700, "Parse error: invalid JSON-RPC request"),
+        rpc_error(
+          None,
+          mcp.parse_error_code,
+          "Parse error: invalid JSON-RPC request",
+        ),
       )
     Ok(#(None, _method, _)) -> McpAccepted
     Ok(#(Some(id_val), "initialize", _)) ->
@@ -3222,123 +3238,126 @@ pub fn handle_mcp_request_at(
           ]),
         ),
       )
-    Ok(#(Some(id_val), "ping", _)) ->
-      McpJson(200, rpc_ok(Some(id_val), json.object([])))
-    Ok(#(Some(id_val), "tools/list", _)) ->
-      McpJson(
-        200,
-        rpc_ok(
-          Some(id_val),
-          json.object([#("tools", mcp_tools_json_for(ctx.actor))]),
-        ),
+    Ok(#(Some(id), "ping", _)) ->
+      dispatch_mcp(ctx, id, "ping", json.object([]), [], started_at)
+    Ok(#(Some(id), "tools/list", _)) ->
+      dispatch_mcp(
+        ctx,
+        id,
+        "tools/list",
+        json.object([]),
+        visible_ops(ctx.actor),
+        started_at,
       )
-    Ok(#(Some(id_val), "tools/call", params)) -> {
-      let id = Some(id_val)
+    Ok(#(Some(id), "tools/call", params)) -> {
       let name =
         dict.get(params, "name")
         |> result.try(fn(v) {
           decode.run(v, decode.string) |> result.replace_error(Nil)
         })
-      let arguments =
-        dict.get(params, "arguments")
-        |> result.try(fn(v) {
-          decode.run(v, decode.dict(decode.string, decode.dynamic))
-          |> result.replace_error(Nil)
-        })
-        |> result.unwrap(dict.new())
       case name {
         Error(_) ->
           McpJson(
             200,
             rpc_error(
-              id,
-              -32_602,
+              Some(id),
+              mcp.invalid_params_code,
               "tools/call requires string parameter 'name'",
             ),
           )
-        Ok(tool_name) ->
-          case list.find(all(), fn(op) { op.mcp_name == tool_name }) {
+        Ok(name) ->
+          case list.find(all(), fn(op) { op.mcp_name == name }) {
             Error(_) ->
               McpJson(
                 200,
-                rpc_error(id, -32_601, "Unknown MCP tool: " <> tool_name),
+                rpc_error(
+                  Some(id),
+                  mcp.method_not_found_code,
+                  "Unknown MCP tool: " <> name,
+                ),
               )
-            Ok(op) ->
-              case
-                execute(
-                  begin_at(ctx, started_at + op.timeout_ms),
-                  op,
-                  arguments,
-                )
-              {
-                Ok(res) ->
-                  McpJson(
-                    200,
-                    rpc_ok(
-                      id,
-                      json.object([
-                        #(
-                          "content",
-                          json.array(
-                            [
-                              json.object([
-                                #("type", json.string("text")),
-                                #("text", json.string(json.to_string(res.body))),
-                              ]),
-                            ],
-                            fn(x) { x },
-                          ),
-                        ),
-                        #("isError", json.bool(False)),
-                      ]),
-                    ),
-                  )
-                Error(err) -> {
-                  let #(status, code, msg) = failure_info(err)
-                  McpJson(
-                    200,
-                    rpc_ok(
-                      id,
-                      json.object([
-                        #(
-                          "content",
-                          json.array(
-                            [
-                              json.object([
-                                #("type", json.string("text")),
-                                #(
-                                  "text",
-                                  json.string(
-                                    json.to_string(
-                                      json.object([
-                                        #("code", json.string(code)),
-                                        #("message", json.string(msg)),
-                                        #("status", json.int(status)),
-                                      ]),
-                                    ),
-                                  ),
-                                ),
-                              ]),
-                            ],
-                            fn(x) { x },
-                          ),
-                        ),
-                        #("isError", json.bool(True)),
-                      ]),
-                    ),
-                  )
-                }
-              }
+            Ok(op) -> {
+              let args =
+                dict.get(params, "arguments")
+                |> result.try(fn(v) {
+                  decode.run(v, decode.dict(decode.string, decode.dynamic))
+                  |> result.replace_error(Nil)
+                })
+                |> result.unwrap(dict.new())
+              let params =
+                json.object([
+                  #("name", json.string(name)),
+                  #(
+                    "arguments",
+                    json.dict(args, fn(k) { k }, broker.json_value),
+                  ),
+                ])
+              dispatch_mcp(ctx, id, "tools/call", params, [op], started_at)
+            }
           }
       }
     }
-    Ok(#(Some(id_val), other, _)) ->
+    Ok(#(Some(id), other, _)) ->
       McpJson(
         200,
-        rpc_error(Some(id_val), -32_601, "Method not found: " <> other),
+        rpc_error(
+          Some(id),
+          mcp.method_not_found_code,
+          "Method not found: " <> other,
+        ),
       )
   }
 }
+
+fn dispatch_mcp(
+  ctx: Context,
+  id: Dynamic,
+  method: String,
+  params: Json,
+  operations: List(Op),
+  started_at: Int,
+) -> McpReply {
+  let body =
+    json.object([
+      #("jsonrpc", json.string("2.0")),
+      #("id", rpc_id_json(Some(id))),
+      #("method", json.string(method)),
+      #("params", params),
+    ])
+    |> json.to_string
+  let info = mcp.ServerInfo("open-loop", ctx.version, None)
+  let response =
+    mcp.handle_json(body, info, list.map(operations, mcp_tool), fn(name, args) {
+      let assert Ok(op) = list.find(operations, fn(op) { op.mcp_name == name })
+      case execute(begin_at(ctx, started_at + op.timeout_ms), op, args) {
+        Ok(res) -> Ok(mcp.text_result(json.to_string(res.body)))
+        Error(err) -> {
+          let #(status, code, msg) = failure_info(err)
+          Ok(
+            mcp.error_result(
+              json.to_string(
+                json.object([
+                  #("code", json.string(code)),
+                  #("message", json.string(msg)),
+                  #("status", json.int(status)),
+                ]),
+              ),
+            ),
+          )
+        }
+      }
+    })
+  case response {
+    mcp.Accepted -> McpAccepted
+    mcp.JsonReply(json) -> McpJson(200, encoded_reply(json))
+    mcp.BadRequest(json) -> McpJson(400, encoded_reply(json))
+  }
+}
+
+// gleam_json represents Json as iodata on Erlang. Only accept pre-encoded
+// replies produced by mcp_protocol, never untrusted request bytes.
+@external(erlang, "erlang", "iolist_to_binary")
+fn encoded_reply(json: String) -> Json
 
 fn rpc_id_json(id: Option(Dynamic)) -> Json {
   case id {
@@ -3892,9 +3911,6 @@ fn method_lower(m: Method) -> String {
     _ -> string.lowercase(http.method_to_string(m))
   }
 }
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String

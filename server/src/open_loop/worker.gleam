@@ -42,6 +42,7 @@ import open_loop/vcs.{
   type VcsProvider, ChecksFailed, ChecksPassed, ChecksPending, MergePending,
   MergeSucceeded, PrClosed, PrMerged, PrOpen,
 }
+import utc_time.{now_ms}
 
 pub type RuntimeDeps {
   RuntimeDeps(store: Store, hub: Hub, monoid: MonoidClient, vcs: VcsProvider)
@@ -4850,9 +4851,6 @@ fn map_store_err(e: store.StoreError) -> WorkerError {
     store.DecodeError(m) -> WorkerInternal("corrupt record: " <> m)
   }
 }
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String

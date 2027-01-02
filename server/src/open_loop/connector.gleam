@@ -31,6 +31,7 @@ import open_loop/serial_io
 import open_loop/storage/local_fs
 import open_loop/storage/port.{type Storage}
 import open_loop/workspace
+import utc_time.{now_ms}
 
 const heartbeat_interval_ms = 15_000
 
@@ -2552,9 +2553,6 @@ fn persist_seqs(
     Error(_) -> Error("could not persist connector sequences")
   }
 }
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String

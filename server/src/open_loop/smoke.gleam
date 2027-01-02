@@ -1,7 +1,7 @@
 //// Self-contained runtime smoke check (`open-loop smoke`).
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dict
 import gleam/io
 import gleam/json
@@ -14,7 +14,7 @@ import open_loop/monoid
 import open_loop/ops
 
 pub fn run(version: String) -> Bool {
-  let hash = crypto.hash(crypto.Sha256, <<"open-loop":utf8>>)
+  let hash = crypto_kit.sha256(<<"open-loop":utf8>>)
   let crypto_ok = bit_array.byte_size(hash) == 32
 
   let base =

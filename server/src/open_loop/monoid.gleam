@@ -5,6 +5,7 @@
 //// writing code, running tests, opening PRs, and reflecting post-merge — runs inside
 //// the loop's persistent Monoid Agent Chat and reports back via Open Loop's MCP tools.
 
+import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
@@ -20,6 +21,7 @@ import gleam/result
 import gleam/string
 import logging
 import open_loop/model.{type BuildRun, type Loop, type Solution, type Suggestion}
+import sse
 
 pub const mcp_session_timeout_ms = 50_000
 
@@ -727,31 +729,16 @@ fn send_mcp_http(
 }
 
 fn extract_sse_json(raw: String, expected_id: Option(Int)) -> String {
-  let events =
-    raw
-    |> string.replace("\r\n", "\n")
-    |> string.split("\n\n")
-    |> list.filter_map(fn(block) {
-      let data_lines =
-        block
-        |> string.split("\n")
-        |> list.filter_map(fn(line) {
-          case string.starts_with(line, "data:") {
-            True -> Ok(string.trim(string.drop_start(line, 5)))
-            False -> Error(Nil)
-          }
-        })
-      case data_lines {
-        [] -> Error(Nil)
-        lines -> {
-          let joined = string.join(lines, "\n")
-          case string.starts_with(joined, "{") {
-            True -> Ok(joined)
-            False -> Error(Nil)
-          }
-        }
-      }
-    })
+  // The HTTP client already buffered the full body. Flush a final event
+  // even if the server closed the stream without a blank line.
+  let parser = sse.parser_new_with_limit(bit_array.byte_size(<<raw:utf8>>) + 2)
+  let events = case sse.parser_feed(parser, raw <> "\n\n") {
+    Ok(#(_, frames)) ->
+      frames
+      |> list.map(fn(frame) { string.trim(frame.data) })
+      |> list.filter(string.starts_with(_, "{"))
+    Error(_) -> []
+  }
   case expected_id {
     Some(want_id) ->
       events

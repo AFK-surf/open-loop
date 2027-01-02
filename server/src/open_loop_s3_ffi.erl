@@ -1,17 +1,12 @@
 -module(open_loop_s3_ffi).
 -behaviour(gen_server).
--export([amz_date/0, request/6, start/1, log_failure/1]).
+-export([request/6, start/1, log_failure/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(IDLE_MS, 10000).
 -define(LOG_INTERVAL_MS, 1000).
 
 -record(pool, {idle, waiting = queue:new(), leased = #{}, failures = #{}}).
-
-amz_date() ->
-    {{Y, M, D}, {H, Min, S}} = calendar:universal_time(),
-    iolist_to_binary(io_lib:format("~4..0B~2..0B~2..0BT~2..0B~2..0B~2..0BZ",
-                                  [Y, M, D, H, Min, S])).
 
 request(Method, Url, Headers, Body, ConnectMs, RequestMs) ->
     Deadline = now_ms() + RequestMs,

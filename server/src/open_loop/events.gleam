@@ -16,6 +16,7 @@ import gleam/otp/actor
 import gleam/otp/supervision
 import mist
 import open_loop/broker/port as broker
+import sse
 
 pub type Event {
   Event(
@@ -202,14 +203,12 @@ fn event_json(event: Event) -> Json {
 }
 
 pub fn frame(delivery: Delivery) -> String {
-  let data = event_json(delivery.event)
-  "id: "
-  <> delivery.id
-  <> "\nevent: "
-  <> delivery.event.kind
-  <> "\ndata: "
-  <> json.to_string(data)
-  <> "\n\n"
+  sse.format_event(sse.Event(
+    id: Some(delivery.id),
+    event: Some(delivery.event.kind),
+    data: json.to_string(event_json(delivery.event)),
+    retry_ms: None,
+  ))
 }
 
 type SseMsg {
@@ -253,7 +252,7 @@ pub fn stream(
           }
         Tick -> {
           process.send_after(state.self, state.keepalive_ms, Tick)
-          mist.send_chunk(conn, <<": keepalive\n\n":utf8>>)
+          mist.send_chunk(conn, <<sse.format_comment("keepalive"):utf8>>)
         }
       }
       case sent {

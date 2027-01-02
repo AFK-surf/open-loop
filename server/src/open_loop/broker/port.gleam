@@ -1,5 +1,6 @@
 //// Volatile replica coordination. All durable records belong to Storage.
 
+import gleam/bit_array
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process
 import gleam/int
@@ -10,8 +11,12 @@ import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
 import open_loop/broker/config.{type Config, type Connection}
+import redis_resp
+import redis_resp/lease as redis_lease
+import utc_time
 
-pub type Client
+pub type Client =
+  redis_resp.Client
 
 pub type Broker {
   Broker(
@@ -67,14 +72,16 @@ pub fn start(config: Config) -> Result(actor.Started(Broker), String) {
 pub fn stop(broker: Broker) -> Nil {
   case broker.client {
     None -> Nil
-    Some(client) -> stop_client(client)
+    Some(client) -> redis_resp.stop(client)
   }
 }
 
 pub fn health(broker: Broker) -> Result(Nil, String) {
   case broker.client {
     None -> Ok(Nil)
-    Some(client) -> client_health(client)
+    Some(client) ->
+      redis_resp.health(client)
+      |> result.replace_error("Redis broker unavailable")
   }
 }
 
@@ -106,23 +113,36 @@ pub fn subscribe(
 ) -> Result(Nil, String) {
   case broker.client {
     None -> Ok(Nil)
-    Some(client) -> client_subscribe(client, key(broker, channel), on_message)
+    Some(client) ->
+      redis_resp.subscribe(
+        client,
+        bit_array.from_string(key(broker, channel)),
+        fn(bytes) {
+          case bit_array.to_string(bytes) {
+            Ok(message) -> on_message(message)
+            Error(_) -> Nil
+          }
+        },
+      )
+      |> result.replace_error("Redis broker unavailable")
   }
 }
 
 pub fn unsubscribe(broker: Broker, channel: String) -> Nil {
   case broker.client {
     None -> Nil
-    Some(client) -> client_unsubscribe(client, key(broker, channel))
+    Some(client) ->
+      redis_resp.unsubscribe(
+        client,
+        bit_array.from_string(key(broker, channel)),
+      )
   }
 }
 
 pub fn kv_get(broker: Broker, name: String) -> Result(Option(String), String) {
-  use reply <- result.try(command(broker, ["GET", key(broker, name)]))
-  case reply {
-    Text(value) -> Ok(Some(value))
-    Null -> Ok(None)
-    _ -> unexpected_reply()
+  case broker.client {
+    None -> Ok(None)
+    Some(client) -> redis_lease.owner(client, key(broker, name)) |> redact
   }
 }
 
@@ -133,7 +153,7 @@ pub fn missing_keys(
   keys: List(String),
 ) -> Result(List(String), String) {
   keys
-  |> list.sized_chunk(into: max_array_items() - 1)
+  |> list.sized_chunk(into: redis_resp.max_array_items() - 1)
   |> list.try_map(missing_batch(broker, _))
   |> result.map(list.flatten)
 }
@@ -160,9 +180,6 @@ fn missing_batch(
   }
 }
 
-@external(erlang, "open_loop_redis_ffi", "max_array_items")
-fn max_array_items() -> Int
-
 pub fn kv_set(
   broker: Broker,
   name: String,
@@ -187,14 +204,10 @@ pub fn kv_set_nx(
   value: String,
   ttl_ms: Int,
 ) -> Result(Bool, String) {
-  use reply <- result.try(command(
-    broker,
-    list.append(set_args(broker, name, value, ttl_ms), ["NX"]),
-  ))
-  case reply {
-    Text("OK") -> Ok(True)
-    Null -> Ok(False)
-    _ -> unexpected_reply()
+  case broker.client {
+    None -> Ok(False)
+    Some(client) ->
+      redis_lease.acquire(client, key(broker, name), value, ttl_ms) |> redact
   }
 }
 
@@ -309,11 +322,12 @@ fn command(broker: Broker, parts: List(String)) -> Result(Reply, String) {
 fn cast(broker: Broker, parts: List(String)) -> Nil {
   case broker.client {
     None -> Nil
-    Some(client) -> client_cast(client, parts)
+    Some(client) ->
+      redis_resp.cast_command(client, list.map(parts, bit_array.from_string))
   }
 }
 
-fn key(broker: Broker, name: String) -> String {
+pub fn key(broker: Broker, name: String) -> String {
   broker.prefix <> ":" <> name
 }
 
@@ -334,33 +348,40 @@ fn start_client(
   named: Bool,
 ) -> Result(actor.Started(Client), String)
 
-@external(erlang, "open_loop_redis_ffi", "stop")
-fn stop_client(client: Client) -> Nil
-
-@external(erlang, "open_loop_redis_ffi", "health")
-fn client_health(client: Client) -> Result(Nil, String)
-
-@external(erlang, "open_loop_redis_ffi", "command")
 fn client_command(
   client: Client,
-  command: List(String),
-) -> Result(Reply, String)
+  parts: List(String),
+) -> Result(Reply, String) {
+  redis_resp.command(client, list.map(parts, bit_array.from_string))
+  |> redact
+  |> result.try(reply)
+}
 
-@external(erlang, "open_loop_redis_ffi", "cast_command")
-fn client_cast(client: Client, command: List(String)) -> Nil
+// A server's error text may echo credentials or command arguments.
+pub fn redact(outcome: Result(a, String)) -> Result(a, String) {
+  case outcome {
+    Ok(value) -> Ok(value)
+    Error("redis unavailable") -> Error("Redis broker unavailable")
+    Error(_) -> Error("Redis rejected command")
+  }
+}
 
-@external(erlang, "open_loop_redis_ffi", "subscribe")
-fn client_subscribe(
-  client: Client,
-  channel: String,
-  handler: fn(String) -> Nil,
-) -> Result(Nil, String)
-
-@external(erlang, "open_loop_redis_ffi", "unsubscribe")
-fn client_unsubscribe(client: Client, channel: String) -> Nil
+fn reply(value: redis_resp.Reply) -> Result(Reply, String) {
+  case value {
+    redis_resp.Null -> Ok(Null)
+    redis_resp.Integer(n) -> Ok(Number(n))
+    redis_resp.Simple(bytes) | redis_resp.Bulk(bytes) ->
+      bit_array.to_string(bytes)
+      |> result.map(Text)
+      |> result.replace_error("Unexpected Redis reply")
+    redis_resp.Array(values) -> list.try_map(values, reply) |> result.map(Items)
+    redis_resp.RedisError(_) -> Ok(RedisError)
+  }
+}
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
 
-@external(erlang, "open_loop_redis_ffi", "now_ms")
-pub fn monotonic_ms() -> Int
+pub fn monotonic_ms() -> Int {
+  utc_time.monotonic_ms()
+}

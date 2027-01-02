@@ -2,8 +2,10 @@ import envoy
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import redis_resp
 
-pub type Connection
+pub type Connection =
+  redis_resp.Config
 
 pub type Config {
   Local
@@ -20,7 +22,10 @@ pub fn parse(url: Option(String), prefix: String) -> Result(Config, String) {
   case url {
     None | Some("") -> Ok(Local)
     Some(url) -> {
-      use connection <- result.try(parse_url(string.trim(url)))
+      use connection <- result.try(
+        redis_resp.parse_url(string.trim(url))
+        |> result.replace_error("invalid OPEN_LOOP_REDIS_URL"),
+      )
       case valid_prefix(prefix) {
         True -> Ok(Redis(connection:, prefix:))
         False ->
@@ -31,9 +36,6 @@ pub fn parse(url: Option(String), prefix: String) -> Result(Config, String) {
     }
   }
 }
-
-@external(erlang, "open_loop_redis_ffi", "parse_url")
-fn parse_url(url: String) -> Result(Connection, String)
 
 @external(erlang, "open_loop_redis_ffi", "valid_prefix")
 fn valid_prefix(prefix: String) -> Bool

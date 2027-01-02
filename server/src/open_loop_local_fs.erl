@@ -147,7 +147,7 @@ locked(Path, Fun) ->
         Result -> Result
     end.
 
-etag(Bytes) -> binary:encode_hex(crypto:hash(sha256, Bytes), lowercase).
+etag(Bytes) -> crypto_kit:sha256_hex(Bytes).
 
 failure(enoent) -> {error, not_found};
 failure(<<"enoent">>) -> {error, not_found};

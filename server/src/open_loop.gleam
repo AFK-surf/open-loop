@@ -1,9 +1,8 @@
 //// CLI entry point and single-root OTP RestForOne supervision tree
 //// (`open-loop [serve | smoke | version]`).
 
+import crypto_kit
 import envoy
-import gleam/bit_array
-import gleam/crypto
 import gleam/erlang/process
 import gleam/int
 import gleam/io
@@ -355,8 +354,7 @@ fn start_application(
       actor: auth.LocalAdmin,
       active_workspace: None,
     )
-  let secret_key_base =
-    crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
+  let assert Ok(secret_key_base) = crypto_kit.random_url_token(48)
 
   // Dependent application services retain their RestForOne startup order.
   //   [broker] -> workspaces -> [github_app] -> events -> connector -> recommendations -> registry -> workers -> mist
