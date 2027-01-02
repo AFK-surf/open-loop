@@ -104,15 +104,15 @@ verify_resp_limits() ->
     Depth17Bare = iolist_to_binary(lists:duplicate(17, <<"*1\r\n">>)),
     error = parse(Depth17Bare),
     error = feed_all_chunks(Depth17Bare, 1),
-    %% Unterminated line limit: 1024 bytes after type stays more; 1025 returns error.
+    %% Unterminated line limit: bounded by MAX_FRAME (no 1024-byte cap in redis_resp 0.1.2).
     Line1024 = binary:copy(<<"a">>, 1024),
     Line1025 = binary:copy(<<"a">>, 1025),
     more = parse(<<"+", Line1024/binary>>),
     {more, _} = feed_state(<<"+", Line1024/binary>>, 1),
     {ok, [{simple, Line1024}]} = feed_all_chunks(<<"+", Line1024/binary, "\r\n">>, 100),
-    error = parse(<<"+", Line1025/binary>>),
-    error = feed_all_chunks(<<"+", Line1025/binary>>, 1),
-    error = feed_all_chunks(<<"+", Line1025/binary>>, 256),
+    more = parse(<<"+", Line1025/binary>>),
+    {more, _} = feed_state(<<"+", Line1025/binary>>, 1),
+    {ok, [{simple, Line1025}]} = feed_all_chunks(<<"+", Line1025/binary, "\r\n">>, 256),
     %% Frame byte limit (4,194,304): exact boundary passes, +1 byte fails, bulk > MAX_FRAME-64 fails.
     BulkMax = binary:copy(<<"b">>, 4194240),
     MaxBulkFrame = <<"$4194240\r\n", BulkMax/binary, "\r\n">>,
@@ -184,6 +184,7 @@ drain_chunk(Parser, Data, ValuesRev) ->
     case redis_resp_ffi:parser_feed(Parser, Data) of
         {more, NextParser} -> {NextParser, ValuesRev};
         {ok, Value, Rest, NextParser} -> drain_chunk(NextParser, Rest, [Value | ValuesRev]);
+        too_large -> error;
         error -> error
     end.
 
