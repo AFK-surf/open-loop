@@ -19,8 +19,10 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import gleam/uri
+import jws
 import logging
 import open_loop/broker/port as broker
+import utc_time
 
 /// Safety margin before installation token expiry to force a fresh mint (2 minutes).
 const token_refresh_margin_ms = 120_000
@@ -131,7 +133,7 @@ pub fn normalize_private_key_pem(raw: String) -> Result(String, String) {
         Error(_) -> trimmed
       }
   }
-  use _ <- result.try(validate_rsa_pem(<<candidate:utf8>>))
+  use _ <- result.try(sign_jwt(candidate, json.object([])))
   Ok(candidate)
 }
 
@@ -550,27 +552,19 @@ pub fn mint_app_jwt(
   cfg: GitHubAppConfig,
   now_sec: Int,
 ) -> Result(String, String) {
-  let header =
-    json.object([
-      #("alg", json.string("RS256")),
-      #("typ", json.string("JWT")),
-    ])
-    |> json.to_string
-  let payload =
+  sign_jwt(
+    cfg.private_key_pem,
     json.object([
       #("iat", json.int(now_sec - 60)),
       #("exp", json.int(now_sec + 540)),
       #("iss", json.string(cfg.app_id)),
-    ])
-    |> json.to_string
-  let header_b64 = bit_array.base64_url_encode(<<header:utf8>>, False)
-  let payload_b64 = bit_array.base64_url_encode(<<payload:utf8>>, False)
-  let signing_input = header_b64 <> "." <> payload_b64
-  use sig <- result.try(
-    rs256_sign_pem(<<cfg.private_key_pem:utf8>>, <<signing_input:utf8>>),
+    ]),
   )
-  let sig_b64 = bit_array.base64_url_encode(sig, False)
-  Ok(signing_input <> "." <> sig_b64)
+}
+
+fn sign_jwt(pem: String, claims: json.Json) -> Result(String, String) {
+  jws.sign_rsa_pem(jws.Rs256, pem, None, Some("JWT"), claims)
+  |> result.replace_error("invalid RSA PEM private key")
 }
 
 /// Fetches authoritative metadata for a GitHub App installation using the App JWT.
@@ -578,7 +572,7 @@ pub fn fetch_installation(
   cfg: GitHubAppConfig,
   installation_id: Int,
 ) -> Result(InstallationInfo, String) {
-  use jwt <- result.try(mint_app_jwt(cfg, now_ms() / 1000))
+  use jwt <- result.try(mint_app_jwt(cfg, utc_time.now_seconds()))
   let url =
     strip_trailing_slash(cfg.api_base)
     <> "/app/installations/"
@@ -713,7 +707,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
         State(..state, tokens: dict.delete(state.tokens, installation_id)),
       )
     PutCandidates(workspace_id, user_id, installations, reply) -> {
-      let now = now_ms()
+      let now = utc_time.now_ms()
       let pruned = prune_candidates(state.candidates, now)
       let next_candidates = case installations {
         [] -> dict.delete(pruned, #(workspace_id, user_id))
@@ -731,7 +725,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(State(..state, candidates: next_candidates))
     }
     GetCandidates(workspace_id, user_id, reply) -> {
-      let now = now_ms()
+      let now = utc_time.now_ms()
       let pruned = prune_candidates(state.candidates, now)
       let found = case dict.get(pruned, #(workspace_id, user_id)) {
         Ok(entry) if entry.expires_at_ms > now -> entry.installations
@@ -741,7 +735,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       actor.continue(State(..state, candidates: pruned))
     }
     ConsumeCandidate(workspace_id, user_id, installation_id, reply) -> {
-      let now = now_ms()
+      let now = utc_time.now_ms()
       let pruned = prune_candidates(state.candidates, now)
       case dict.get(pruned, #(workspace_id, user_id)) {
         Ok(entry) if entry.expires_at_ms > now ->
@@ -789,7 +783,7 @@ fn handle(state: State, msg: Message) -> actor.Next(State, Message) {
       }
     }
     GetToken(installation_id, force_refresh, reply) -> {
-      let now = now_ms()
+      let now = utc_time.now_ms()
       let cached_opt = case force_refresh {
         True -> None
         False ->
@@ -900,7 +894,7 @@ fn mint_installation_token(
         Ok(#(token, expires_at_opt)) if token != "" -> {
           let expires_at_ms = case expires_at_opt {
             Some(ts) ->
-              case parse_rfc3339_ms(ts) {
+              case utc_time.parse_rfc3339(ts) {
                 Ok(ms) if ms > now -> ms
                 _ -> now + default_token_ttl_ms
               }
@@ -1114,15 +1108,3 @@ fn strip_trailing_slash(url: String) -> String {
     False -> trimmed
   }
 }
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int
-
-@external(erlang, "open_loop_ffi", "validate_rsa_pem")
-fn validate_rsa_pem(pem: BitArray) -> Result(Nil, String)
-
-@external(erlang, "open_loop_ffi", "rs256_sign_pem")
-fn rs256_sign_pem(pem: BitArray, input: BitArray) -> Result(BitArray, String)
-
-@external(erlang, "open_loop_ffi", "parse_rfc3339_ms")
-fn parse_rfc3339_ms(raw: String) -> Result(Int, Nil)

@@ -20,6 +20,7 @@ import open_loop/model
 import open_loop/serial_io
 import open_loop/storage/port.{type Storage, type StorageError}
 import open_loop/store
+import utc_time.{now_ms}
 
 const directory = "recommendations"
 
@@ -785,6 +786,3 @@ fn json_fields(rec: Recommendation) -> List(#(String, Json)) {
     #("updated_at_ms", json.int(rec.updated_at_ms)),
   ]
 }
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int

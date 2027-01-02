@@ -259,7 +259,7 @@ cp "$BIN" "$TMP/s3-native/open-loop"
 erlc -o "$TMP/s3-fixture" \
   "$ROOT/server/test/open_loop_s3_loopback.erl" \
   "$ROOT/server/test/open_loop_redis_mock.erl" \
-  "$ROOT/server/src/open_loop_redis_ffi.erl"
+  "$ROOT/server/build/packages/redis_resp/src/redis_resp_ffi.erl"
 erl -noshell -pa "$TMP/s3-fixture" \
   -eval '[Bin, Dir] = init:get_plain_arguments(), open_loop_s3_loopback:native_smoke(Bin, Dir), open_loop_s3_loopback:native_broker_smoke(Bin, Dir), halt(0).' \
   -extra "$TMP/s3-native/open-loop" "$TMP/s3-native"

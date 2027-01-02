@@ -2,8 +2,8 @@
 //// and multi-tenant Principal resolution (LocalAdmin, GlobalToken,
 //// ScopedMcp, and GitHub User identified by immutable `gh:<numeric_id>`).
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request.{type Request}
@@ -15,6 +15,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import utc_time
 
 pub const session_cookie_name = "open_loop_session"
 
@@ -82,8 +83,11 @@ pub fn derive_session_key(
   }
   case seed {
     Some(s) ->
-      crypto.hmac(<<"open-loop-session-v1":utf8>>, crypto.Sha256, <<s:utf8>>)
-    None -> crypto.strong_random_bytes(32)
+      crypto_kit.hmac_sha256(<<s:utf8>>, <<"open-loop-session-v1":utf8>>)
+    None -> {
+      let assert Ok(key) = crypto_kit.random_bytes(32)
+      key
+    }
   }
 }
 
@@ -127,22 +131,22 @@ pub fn is_github_user_allowed(cfg: AuthConfig, login: String) -> Bool {
 pub fn verify_token_secret(cfg: AuthConfig, given: String) -> Bool {
   case cfg.token {
     None -> False
-    Some(expected) -> crypto.secure_compare(<<given:utf8>>, <<expected:utf8>>)
+    Some(expected) -> crypto_kit.ct_equal_string(given, expected)
   }
 }
 
 fn token_fingerprint(token: String) -> String {
-  crypto.hmac(<<"open-loop-token-fp-v1":utf8>>, crypto.Sha256, <<token:utf8>>)
-  |> bit_array.base64_url_encode(False)
+  crypto_kit.hmac_sha256(<<token:utf8>>, <<"open-loop-token-fp-v1":utf8>>)
+  |> crypto_kit.base64url_encode
   |> string.slice(0, 22)
 }
 
 pub fn sign_value(key: BitArray, purpose: String, payload: String) -> String {
-  let encoded = bit_array.base64_url_encode(<<payload:utf8>>, False)
+  let encoded = crypto_kit.base64url_encode(<<payload:utf8>>)
   let signing_input = purpose <> ":" <> encoded
   let mac =
-    crypto.hmac(<<signing_input:utf8>>, crypto.Sha256, key)
-    |> bit_array.base64_url_encode(False)
+    crypto_kit.hmac_sha256(key, <<signing_input:utf8>>)
+    |> crypto_kit.base64url_encode
   encoded <> "." <> mac
 }
 
@@ -155,12 +159,12 @@ pub fn verify_value(
     [encoded, given_mac] -> {
       let signing_input = purpose <> ":" <> encoded
       let expected_mac =
-        crypto.hmac(<<signing_input:utf8>>, crypto.Sha256, key)
-        |> bit_array.base64_url_encode(False)
-      case crypto.secure_compare(<<given_mac:utf8>>, <<expected_mac:utf8>>) {
+        crypto_kit.hmac_sha256(key, <<signing_input:utf8>>)
+        |> crypto_kit.base64url_encode
+      case crypto_kit.ct_equal_string(given_mac, expected_mac) {
         False -> Error(Nil)
         True ->
-          case bit_array.base64_url_decode(encoded) {
+          case crypto_kit.base64url_decode(encoded) {
             Ok(bytes) -> bit_array.to_string(bytes)
             Error(_) -> Error(Nil)
           }
@@ -212,9 +216,7 @@ pub fn verify_oauth_state_cookie(
         Ok(#(expected_state, exp_sec, invite)) ->
           case
             exp_sec > now_sec
-            && crypto.secure_compare(<<given_state:utf8>>, <<
-              expected_state:utf8,
-            >>)
+            && crypto_kit.ct_equal_string(given_state, expected_state)
           {
             True -> Ok(invite)
             False -> Error(Nil)
@@ -285,9 +287,7 @@ pub fn verify_gh_install_state_cookie(
             exp_sec > now_sec
             && workspace_id != ""
             && user_id == expected_user_id
-            && crypto.secure_compare(<<given_state:utf8>>, <<
-              expected_state:utf8,
-            >>)
+            && crypto_kit.ct_equal_string(given_state, expected_state)
           {
             True -> {
               let valid_pending = case pending_inst {
@@ -369,11 +369,7 @@ pub fn verify_session_cookie_value(
     Ok(#(user, tfp)) if user.exp_sec > now_sec ->
       case user.method, cfg.token, tfp {
         "token", Some(tok), Some(given_fp) ->
-          case
-            crypto.secure_compare(<<given_fp:utf8>>, <<
-              token_fingerprint(tok):utf8,
-            >>)
-          {
+          case crypto_kit.ct_equal_string(given_fp, token_fingerprint(tok)) {
             True -> Ok(Some(user))
             False -> Ok(None)
           }
@@ -655,8 +651,9 @@ fn trim_trailing_slash(s: String) -> String {
   }
 }
 
-@external(erlang, "open_loop_ffi", "now_ms")
-pub fn now_ms() -> Int
+pub fn now_ms() -> Int {
+  utc_time.now_ms()
+}
 
 @external(erlang, "open_loop_ffi", "random_hex")
 pub fn random_hex(bytes: Int) -> String

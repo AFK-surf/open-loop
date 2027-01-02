@@ -16,6 +16,7 @@ import open_loop/storage/port.{
 }
 import open_loop/storage/s3_sigv4.{type Credentials, Credentials, Request}
 import open_loop/storage/s3_xml
+import utc_time
 
 pub fn transport_supervised() -> supervision.ChildSpecification(Nil) {
   supervision.worker(start_transport)
@@ -417,7 +418,12 @@ fn send(
   use response <- result.try(
     attempt(!conditional_write, retry_count, initial_backoff_ms, fn() {
       let headers =
-        s3_sigv4.sign(request, client.credentials, client.region, amz_date())
+        s3_sigv4.sign(
+          request,
+          client.credentials,
+          client.region,
+          utc_time.amz_date_now(),
+        )
       http_request(
         method,
         url,
@@ -490,6 +496,3 @@ fn http_request(
   connect_ms: Int,
   request_ms: Int,
 ) -> Result(#(Int, List(#(String, String)), BitArray), Nil)
-
-@external(erlang, "open_loop_s3_ffi", "amz_date")
-fn amz_date() -> String

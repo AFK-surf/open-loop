@@ -1,22 +1,16 @@
 //// Renewable, token-checked ownership in the volatile broker.
 
 import gleam/erlang/process.{type Pid}
-import gleam/int
 import gleam/list
 import gleam/option
 import gleam/result
 import gleam/string
 import open_loop/broker/port as broker
+import redis_resp/lease as redis_lease
 
 pub const ttl_ms = 30_000
 
 pub const renew_interval_ms = 10_000
-
-const renew_script =
-  "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end"
-
-const release_script =
-  "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 
 pub opaque type Lease {
   Lease(key: String, token: String, duration_ms: Int, deadline_ms: Int)
@@ -164,47 +158,35 @@ pub fn renew(broker: broker.Broker, lease: Lease) -> Result(Renewal, String) {
     False -> Ok(Lost)
     True -> {
       let deadline = broker.monotonic_ms() + lease.duration_ms
-      use reply <- result.try(
-        broker.eval_script(
-          broker,
-          renew_script,
-          [
-            lease.key,
-          ],
-          [lease.token, int.to_string(lease.duration_ms)],
-        ),
+      use client <- result.try(option.to_result(
+        broker.client,
+        "Unexpected Redis lease renewal reply",
+      ))
+      use renewed <- result.try(
+        redis_lease.renew(
+          client,
+          broker.key(broker, lease.key),
+          lease.token,
+          lease.duration_ms,
+        )
+        |> broker.redact,
       )
-      case reply {
-        broker.Number(1) -> {
-          let updated = Lease(..lease, deadline_ms: deadline)
-          case valid(lease), valid(updated) {
-            True, True -> Ok(Renewed(updated))
-            _, _ -> Ok(Lost)
-          }
-        }
-        broker.Number(0) -> Ok(Lost)
-        _ -> Error("Unexpected Redis lease renewal reply")
+      let updated = Lease(..lease, deadline_ms: deadline)
+      case renewed && valid(lease) && valid(updated) {
+        True -> Ok(Renewed(updated))
+        False -> Ok(Lost)
       }
     }
   }
 }
 
 pub fn release(broker: broker.Broker, lease: Lease) -> Result(Bool, String) {
-  use reply <- result.try(
-    broker.eval_script(
-      broker,
-      release_script,
-      [
-        lease.key,
-      ],
-      [lease.token],
-    ),
-  )
-  case reply {
-    broker.Number(1) -> Ok(True)
-    broker.Number(0) -> Ok(False)
-    _ -> Error("Unexpected Redis lease release reply")
-  }
+  use client <- result.try(option.to_result(
+    broker.client,
+    "Unexpected Redis lease release reply",
+  ))
+  redis_lease.release(client, broker.key(broker, lease.key), lease.token)
+  |> broker.redact
 }
 
 @external(erlang, "open_loop_ffi", "random_hex")

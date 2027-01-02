@@ -41,6 +41,9 @@ pub fn redis_config_and_auth_redaction_test() {
   let #(mock, port) = redis_mock.start(["fixture", "fixture:password"])
   let instance = redis_mock.broker_on(port, "config")
   assert redis_mock.command_status_redacted(instance, "fixture:password")
+  // Even if a command error echoes its arguments, the broker never returns it.
+  assert broker.eval_script(instance, "fixture error", [], [])
+    == Error("Redis rejected command")
   let assert Ok(wrong) =
     config.parse(
       Some(

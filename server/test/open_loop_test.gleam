@@ -1168,6 +1168,35 @@ pub fn manual_merge_policy_and_one_click_merge_test() {
 
 // --- 5. HTTP ergonomics, CSRF/auth, OpenAPI 3.1, and MCP parity --------------
 
+pub fn mcp_single_request_contract_test() {
+  let #(ctx, _) = start_test_ctx(None)
+  let call =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"loop_create\"}}"
+  assert ops.handle_mcp_request(ctx, call) == ops.McpAccepted
+  let assert ops.McpJson(400, _) =
+    ops.handle_mcp_request(ctx, "[" <> call <> "]")
+  let assert ops.McpJson(200, init) =
+    ops.handle_mcp_request(
+      ctx,
+      "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":\"abc\"}",
+    )
+  assert json.parse(
+      json.to_string(init),
+      decode.at(["result", "protocolVersion"], decode.string),
+    )
+    == Ok("2025-03-26")
+  let assert ops.McpJson(200, unknown) =
+    ops.handle_mcp_request(
+      ctx,
+      "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\"},\"id\":1}",
+    )
+  assert json.parse(
+      json.to_string(unknown),
+      decode.at(["error", "code"], decode.int),
+    )
+    == Ok(-32_601)
+}
+
 pub fn http_ergonomics_security_and_mcp_parity_test() {
   let #(ctx, _tmp) = start_test_ctx(Some("secret-tok"))
 

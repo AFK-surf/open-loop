@@ -13,6 +13,7 @@ import gleam/result
 import gleam/string
 import open_loop/model.{type Loop}
 import open_loop/storage/port.{type Storage, type StorageError}
+import utc_time
 
 pub const publication_interrupted =
   "Loop publication did not commit; retry the request"
@@ -435,8 +436,9 @@ pub fn reserve_effect(
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String
 
-@external(erlang, "open_loop_ffi", "monotonic_ms")
-pub fn monotonic_ms() -> Int
+pub fn monotonic_ms() -> Int {
+  utc_time.monotonic_ms()
+}
 
 @external(erlang, "rand", "uniform")
 fn jitter(up_to: Int) -> Int

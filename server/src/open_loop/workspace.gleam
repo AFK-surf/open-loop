@@ -6,8 +6,8 @@
 //// (except removing the last member), and mint/revoke per-workspace station
 //// connector (`ol_conn_*`) and MCP (`ol_mcp_*`) tokens.
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Subject}
 import gleam/int
@@ -22,6 +22,7 @@ import gleam/string
 import logging
 import open_loop/storage/local_fs
 import open_loop/storage/port.{type Storage, type StorageError}
+import utc_time.{now_ms}
 
 pub const local_workspace_id = "ws_local"
 
@@ -672,7 +673,7 @@ fn verify_token_from_storage(
       token.id == token_id
       && token.kind == kind
       && option.is_none(token.revoked_at_ms)
-      && crypto.secure_compare(<<token.token_hash:utf8>>, <<hash:utf8>>)
+      && crypto_kit.ct_equal_string(token.token_hash, hash)
     })
     |> result.replace_error(WsNotFound("token not found")),
   )
@@ -879,9 +880,7 @@ pub fn token_to_json(tok: WorkspaceToken) -> Json {
 }
 
 fn sha256_hex(raw: String) -> String {
-  crypto.hash(crypto.Sha256, <<raw:utf8>>)
-  |> bit_array.base16_encode
-  |> string.lowercase
+  crypto_kit.sha256_hex(<<raw:utf8>>)
 }
 
 const workspace_dir = "workspaces"
@@ -1392,7 +1391,7 @@ fn valid_invite(
 ) -> Result(Invite, WorkspaceError) {
   use invite <- result.try(
     list.find(w.invites, fn(i) {
-      i.id == id && crypto.secure_compare(<<i.token_hash:utf8>>, <<hash:utf8>>)
+      i.id == id && crypto_kit.ct_equal_string(i.token_hash, hash)
     })
     |> result.replace_error(invalid_invite()),
   )
@@ -1737,9 +1736,6 @@ fn workspace_decoder() -> Decoder(Workspace) {
     github_installations:,
   ))
 }
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int
 
 @external(erlang, "open_loop_ffi", "random_hex")
 fn random_hex(bytes: Int) -> String

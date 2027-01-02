@@ -20,14 +20,21 @@ command_status_redacted({broker, _, _, _, {some, {Cmd, Sub}}}, Sensitive) ->
         binary:match(iolist_to_binary(io_lib:format("~p", [Status])), Sensitive) =:= nomatch
     end, [Cmd, Sub]).
 
+parse(Bytes) ->
+    case redis_resp_ffi:parse(Bytes) of
+        {ok, {Reply, Rest}} -> {ok, Reply, Rest};
+        {error, incomplete} -> more;
+        {error, protocol_error} -> error
+    end.
+
 verify_resp() ->
     <<"*2\r\n$3\r\nGET\r\n$4\r\na\r\nb\r\n">> =
-        iolist_to_binary(open_loop_redis_ffi:encode([<<"GET">>, <<"a\r\nb">>])),
-    {ok, {items, [{text, <<"hello">>}, {number, -9}, null]}, <<"+PONG\r\n">>} =
-        open_loop_redis_ffi:parse(<<"*3\r\n$5\r\nhello\r\n:-9\r\n$-1\r\n+PONG\r\n">>),
-    more = open_loop_redis_ffi:parse(<<"*1\r\n$5\r\nhe">>),
-    error = open_loop_redis_ffi:parse(<<"$3\r\nabczx">>),
-    {ok, redis_error, <<>>} = open_loop_redis_ffi:parse(<<"-ERR sensitive value\r\n">>),
+        iolist_to_binary(redis_resp_ffi:encode([<<"GET">>, <<"a\r\nb">>])),
+    {ok, {array, [{bulk, <<"hello">>}, {integer, -9}, null]}, <<"+PONG\r\n">>} =
+        parse(<<"*3\r\n$5\r\nhello\r\n:-9\r\n$-1\r\n+PONG\r\n">>),
+    more = parse(<<"*1\r\n$5\r\nhe">>),
+    error = parse(<<"$3\r\nabczx">>),
+    {ok, {redis_error, <<"ERR sensitive value">>}, <<>>} = parse(<<"-ERR sensitive value\r\n">>),
     verify_resp_streaming(),
     verify_resp_limits(),
     true.
@@ -36,8 +43,8 @@ verify_resp_streaming() ->
     %% 16,384-element MGET array (~530 KB) matches parse/1 under 1-byte and 1460-byte feeds.
     LargeKeys = [list_to_binary("discovery:lease:loop_" ++ integer_to_list(I))
                  || I <- lists:seq(0, 16382)],
-    LargeFrame = iolist_to_binary(open_loop_redis_ffi:encode([<<"MGET">> | LargeKeys])),
-    {ok, LargeExpected, <<>>} = open_loop_redis_ffi:parse(LargeFrame),
+    LargeFrame = iolist_to_binary(redis_resp_ffi:encode([<<"MGET">> | LargeKeys])),
+    {ok, LargeExpected, <<>>} = parse(LargeFrame),
     {ok, [LargeExpected]} = feed_all_chunks(LargeFrame, 1460),
     {ok, [LargeExpected]} = feed_all_chunks(LargeFrame, 1),
     %% Nested arrays, nulls, integers, statuses, errors, empty values, CRLF bulk, pipelining.
@@ -64,9 +71,9 @@ verify_resp_streaming() ->
     SplitExpected = parse_all(SplitLine),
     {ok, SplitExpected} = feed_exact_chunks(SplitLine, [<<"+hello\r">>, <<"\n+world\r">>, <<"\r\n$5\r\n12">>, <<"345\r">>, <<"\n">>]),
     %% Partial bulk body missing trailing CRLF returns more; bad trailer returns error.
-    {more, P1} = open_loop_redis_ffi:parser_feed(open_loop_redis_ffi:parser_new(), <<"$3\r\nabc">>),
-    {more, P2} = open_loop_redis_ffi:parser_feed(P1, <<"\r">>),
-    {ok, {text, <<"abc">>}, <<>>, _} = open_loop_redis_ffi:parser_feed(P2, <<"\n">>),
+    {more, P1} = redis_resp_ffi:parser_feed(redis_resp_ffi:parser_new(), <<"$3\r\nabc">>),
+    {more, P2} = redis_resp_ffi:parser_feed(P1, <<"\r">>),
+    {ok, {bulk, <<"abc">>}, <<>>, _} = redis_resp_ffi:parser_feed(P2, <<"\n">>),
     error = feed_all_chunks(<<"$3\r\nabczx">>, 1),
     error = feed_all_chunks(<<"$3\r\nabczx">>, 1460),
     error = feed_all_chunks(<<"!bad\r\n">>, 1),
@@ -78,48 +85,48 @@ verify_resp_streaming() ->
 verify_resp_limits() ->
     %% Exact array item limit (16,384) succeeds; 16,385 fails immediately.
     MaxEmptyArray = iolist_to_binary([<<"*16384\r\n">>, lists:duplicate(16384, <<"+x\r\n">>)]),
-    {ok, {items, MaxEmptyItems}} = parse_single(MaxEmptyArray),
+    {ok, {array, MaxEmptyItems}} = parse_single(MaxEmptyArray),
     16384 = length(MaxEmptyItems),
-    {ok, [{items, MaxEmptyItems}]} = feed_all_chunks(MaxEmptyArray, 1460),
-    error = open_loop_redis_ffi:parse(<<"*16385\r\n">>),
+    {ok, [{array, MaxEmptyItems}]} = feed_all_chunks(MaxEmptyArray, 1460),
+    error = parse(<<"*16385\r\n">>),
     error = feed_all_chunks(<<"*16385\r\n">>, 1),
     %% Depth 16 non-empty succeeds; depth 17 ending in *0 succeeds (matches parse/1);
     %% depth 17 with non-empty array fails immediately.
     Depth16 = iolist_to_binary([lists:duplicate(16, <<"*1\r\n">>), <<"$1\r\na\r\n">>]),
-    {ok, Depth16Val, <<>>} = open_loop_redis_ffi:parse(Depth16),
+    {ok, Depth16Val, <<>>} = parse(Depth16),
     {ok, [Depth16Val]} = feed_all_chunks(Depth16, 1),
     Depth17Empty = iolist_to_binary([lists:duplicate(17, <<"*1\r\n">>), <<"*0\r\n">>]),
-    error = open_loop_redis_ffi:parse(Depth17Empty),
+    error = parse(Depth17Empty),
     error = feed_all_chunks(Depth17Empty, 1),
     Depth16Empty = iolist_to_binary([lists:duplicate(16, <<"*1\r\n">>), <<"*0\r\n">>]),
-    {ok, Depth16EmptyVal, <<>>} = open_loop_redis_ffi:parse(Depth16Empty),
+    {ok, Depth16EmptyVal, <<>>} = parse(Depth16Empty),
     {ok, [Depth16EmptyVal]} = feed_all_chunks(Depth16Empty, 1),
     Depth17Bare = iolist_to_binary(lists:duplicate(17, <<"*1\r\n">>)),
-    error = open_loop_redis_ffi:parse(Depth17Bare),
+    error = parse(Depth17Bare),
     error = feed_all_chunks(Depth17Bare, 1),
     %% Unterminated line limit: 1024 bytes after type stays more; 1025 returns error.
     Line1024 = binary:copy(<<"a">>, 1024),
     Line1025 = binary:copy(<<"a">>, 1025),
-    more = open_loop_redis_ffi:parse(<<"+", Line1024/binary>>),
+    more = parse(<<"+", Line1024/binary>>),
     {more, _} = feed_state(<<"+", Line1024/binary>>, 1),
-    {ok, [{text, Line1024}]} = feed_all_chunks(<<"+", Line1024/binary, "\r\n">>, 100),
-    error = open_loop_redis_ffi:parse(<<"+", Line1025/binary>>),
+    {ok, [{simple, Line1024}]} = feed_all_chunks(<<"+", Line1024/binary, "\r\n">>, 100),
+    error = parse(<<"+", Line1025/binary>>),
     error = feed_all_chunks(<<"+", Line1025/binary>>, 1),
     error = feed_all_chunks(<<"+", Line1025/binary>>, 256),
     %% Frame byte limit (4,194,304): exact boundary passes, +1 byte fails, bulk > MAX_FRAME-64 fails.
     BulkMax = binary:copy(<<"b">>, 4194240),
     MaxBulkFrame = <<"$4194240\r\n", BulkMax/binary, "\r\n">>,
-    {ok, {text, BulkMax}, <<>>} = open_loop_redis_ffi:parse(MaxBulkFrame),
-    {ok, [{text, BulkMax}]} = feed_all_chunks(MaxBulkFrame, 65536),
-    error = open_loop_redis_ffi:parse(<<"$4194241\r\n">>),
+    {ok, {bulk, BulkMax}, <<>>} = parse(MaxBulkFrame),
+    {ok, [{bulk, BulkMax}]} = feed_all_chunks(MaxBulkFrame, 65536),
+    error = parse(<<"$4194241\r\n">>),
     error = feed_all_chunks(<<"$4194241\r\n">>, 1),
     ExactFrame = <<"*2\r\n", MaxBulkFrame/binary, "$41\r\n", (binary:copy(<<"c">>, 41))/binary, "\r\n">>,
     4194304 = byte_size(ExactFrame),
-    {ok, ExactVal, <<>>} = open_loop_redis_ffi:parse(ExactFrame),
+    {ok, ExactVal, <<>>} = parse(ExactFrame),
     {ok, [ExactVal]} = feed_all_chunks(ExactFrame, 65536),
     OverFrame = <<"*2\r\n", MaxBulkFrame/binary, "$42\r\n", (binary:copy(<<"c">>, 42))/binary, "\r\n">>,
     4194305 = byte_size(OverFrame),
-    error = open_loop_redis_ffi:parse(OverFrame),
+    error = parse(OverFrame),
     error = feed_all_chunks(OverFrame, 65536),
     %% Frame spanning two 2 MB bulk items exceeds MAX_FRAME on the second header.
     TwoMegHeader = <<"*2\r\n$2097152\r\n", (binary:copy(<<"d">>, 2097152))/binary, "\r\n$2097152\r\n">>,
@@ -127,29 +134,29 @@ verify_resp_limits() ->
     %% Near-MAX_FRAME unterminated line exceeds MAX_FRAME even though line length =< 1024.
     NearMaxLine = <<"*2\r\n", MaxBulkFrame/binary, "+", (binary:copy(<<"e">>, 48))/binary>>,
     4194305 = byte_size(NearMaxLine),
-    error = open_loop_redis_ffi:parse(NearMaxLine),
+    error = parse(NearMaxLine),
     error = feed_all_chunks(NearMaxLine, 65536),
     %% Pipelined frames individually within MAX_FRAME succeed even when combined > MAX_FRAME.
     PipelinedOver = <<MaxBulkFrame/binary, MaxBulkFrame/binary>>,
-    {ok, [{text, BulkMax}, {text, BulkMax}]} = feed_all_chunks(PipelinedOver, 65536),
+    {ok, [{bulk, BulkMax}, {bulk, BulkMax}]} = feed_all_chunks(PipelinedOver, 65536),
     ok.
 
 parse_single(Bin) ->
-    case open_loop_redis_ffi:parse(Bin) of
+    case parse(Bin) of
         {ok, Val, <<>>} -> {ok, Val};
         Other -> Other
     end.
 
 parse_all(<<>>) -> [];
 parse_all(Bin) ->
-    {ok, Val, Rest} = open_loop_redis_ffi:parse(Bin),
+    {ok, Val, Rest} = parse(Bin),
     [Val | parse_all(Rest)].
 
 feed_state(Bin, ChunkSize) ->
-    feed_chunks(chunks(Bin, ChunkSize), open_loop_redis_ffi:parser_new(), []).
+    feed_chunks(chunks(Bin, ChunkSize), redis_resp_ffi:parser_new(), []).
 
 feed_all_chunks(Bin, ChunkSize) ->
-    case feed_chunks(chunks(Bin, ChunkSize), open_loop_redis_ffi:parser_new(), []) of
+    case feed_chunks(chunks(Bin, ChunkSize), redis_resp_ffi:parser_new(), []) of
         {ok, Values} -> {ok, Values};
         {more, _} -> error;
         error -> error
@@ -157,13 +164,13 @@ feed_all_chunks(Bin, ChunkSize) ->
 
 feed_exact_chunks(ExpectedBin, ChunkList) ->
     ExpectedBin = iolist_to_binary(ChunkList),
-    case feed_chunks(ChunkList, open_loop_redis_ffi:parser_new(), []) of
+    case feed_chunks(ChunkList, redis_resp_ffi:parser_new(), []) of
         {ok, Values} -> {ok, Values};
         _ -> error
     end.
 
 feed_chunks([], Parser, ValuesRev) ->
-    case Parser =:= open_loop_redis_ffi:parser_new() of
+    case Parser =:= redis_resp_ffi:parser_new() of
         true -> {ok, lists:reverse(ValuesRev)};
         false -> {more, Parser}
     end;
@@ -174,7 +181,7 @@ feed_chunks([Chunk | Rest], Parser, ValuesRev) ->
     end.
 
 drain_chunk(Parser, Data, ValuesRev) ->
-    case open_loop_redis_ffi:parser_feed(Parser, Data) of
+    case redis_resp_ffi:parser_feed(Parser, Data) of
         {more, NextParser} -> {NextParser, ValuesRev};
         {ok, Value, Rest, NextParser} -> drain_chunk(NextParser, Rest, [Value | ValuesRev]);
         error -> error
@@ -201,17 +208,17 @@ verify_tls() ->
     {ok, Mock} = gen_server:start_link(?MODULE, {tls, Options}, []),
     Port = integer_to_binary(gen_server:call(Mock, port)),
     try
-        {ok, Untrusted} = open_loop_redis_ffi:parse_url(<<"rediss://localhost:", Port/binary>>),
-        {error, _} = open_loop_redis_ffi:start(Untrusted, false),
+        {ok, Untrusted} = redis_resp_ffi:parse_url(<<"rediss://localhost:", Port/binary>>),
+        {error, _} = redis_resp_ffi:start(Untrusted),
         _ = public_key:cacerts_clear(),
         ok = public_key:cacerts_load(File),
-        {ok, {started, _, Client}} = open_loop_redis_ffi:start(Untrusted, false),
+        {ok, Client} = redis_resp_ffi:start(Untrusted),
         try
-            {ok, {text, <<"PONG">>}} = open_loop_redis_ffi:command(Client, [<<"PING">>]),
-            {ok, Mismatch} = open_loop_redis_ffi:parse_url(<<"rediss://127.0.0.1:", Port/binary>>),
-            {error, _} = open_loop_redis_ffi:start(Mismatch, false),
+            {ok, {simple, <<"PONG">>}} = redis_resp_ffi:command(Client, [<<"PING">>]),
+            {ok, Mismatch} = redis_resp_ffi:parse_url(<<"rediss://127.0.0.1:", Port/binary>>),
+            {error, _} = redis_resp_ffi:start(Mismatch),
             true
-        after open_loop_redis_ffi:stop(Client)
+        after redis_resp_ffi:stop(Client)
         end
     after
         stop(Mock),
@@ -312,7 +319,7 @@ start_client({tls, Socket}, Server) ->
 new_client(Conn, Server) ->
     ok = gen_server:call(Server, {client, self()}),
     case activate(Conn) of
-        ok -> connected(Conn, Server, open_loop_redis_ffi:parser_new());
+        ok -> connected(Conn, Server, redis_resp_ffi:parser_new());
         _ -> close(Conn)
     end.
 
@@ -345,10 +352,10 @@ close({tcp, Socket}) -> gen_tcp:close(Socket);
 close({tls, Socket}) -> ssl:close(Socket).
 
 commands(Socket, Server, Parser, Data) ->
-    case open_loop_redis_ffi:parser_feed(Parser, Data) of
+    case redis_resp_ffi:parser_feed(Parser, Data) of
         {more, NextParser} -> NextParser;
-        {ok, {items, Items}, Rest, NextParser} ->
-            Parts = [P || {text, P} <- Items],
+        {ok, {array, Items}, Rest, NextParser} ->
+            Parts = [P || {bulk, P} <- Items],
             case gen_server:call(Server, {command, self(), Parts}) of
                 disconnect -> disconnect;
                 Frames ->
@@ -431,7 +438,7 @@ kv([<<"SET">>, Key, Value | Opts], Db, State) ->
     case lists:member(<<"NX">>, Opts) andalso value(Db, Key, State) =/= null of
         true -> {null, State};
         false ->
-            Ttl = case Opts of
+            Ttl = case lists:delete(<<"NX">>, Opts) of
                 [<<"PX">>, Millis | _] -> now(State) + binary_to_integer(Millis);
                 [<<"EX">>, Seconds | _] -> now(State) + binary_to_integer(Seconds) * 1000;
                 _ -> infinity
@@ -482,4 +489,5 @@ eval(<<"if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', K
     end;
 eval(<<"return redis.call('GET', KEYS[1])">>, Db, [Key], [], State) ->
     {value(Db, Key, State), State};
+eval(<<"fixture error">>, _, [], [], State) -> {{error, <<"ERR sensitive value">>}, State};
 eval(_, _, _, _, State) -> {{error, <<"ERR unsupported test script">>}, State}.

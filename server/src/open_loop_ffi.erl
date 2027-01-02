@@ -4,8 +4,6 @@
     version/0,
     web_asset/2,
     web_asset_from_dir/3,
-    now_ms/0,
-    monotonic_ms/0,
     random_hex/1,
     ensure_dir/1,
     write_atomic/2,
@@ -13,10 +11,7 @@
     safe_call/2,
     dependency_call/2,
     new_request_gate/0, admit_request/1, expire_request/1,
-    send_to_subject_owner/3,
-    validate_rsa_pem/1,
-    rs256_sign_pem/2,
-    parse_rfc3339_ms/1
+    send_to_subject_owner/3
 ]).
 
 plain_arguments() ->
@@ -31,14 +26,9 @@ version() ->
             version()
     end.
 
-now_ms() ->
-    erlang:system_time(millisecond).
-
-monotonic_ms() ->
-    erlang:monotonic_time(millisecond).
-
 random_hex(Bytes) ->
-    binary:encode_hex(crypto:strong_rand_bytes(Bytes), lowercase).
+    {ok, Hex} = crypto_kit:random_hex(Bytes),
+    Hex.
 
 ensure_dir(Dir) ->
     case filelib:ensure_path(unicode:characters_to_list(Dir)) of
@@ -51,7 +41,7 @@ write_atomic(Path, Content) ->
     Dir = filename:dirname(PathStr),
     case filelib:ensure_path(Dir) of
         ok ->
-            Suffix = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(6), lowercase)),
+            Suffix = binary_to_list(random_hex(6)),
             Tmp = PathStr ++ ".tmp." ++ Suffix,
             case write_and_sync(Tmp, Content) of
                 ok ->
@@ -282,7 +272,7 @@ build_encoded_asset(BaseDir, Path, Segments, Enc) ->
             Ext = string:lowercase(filename:extension(Path)),
             case encode_asset_bytes(Ext, RawBytes, Enc) of
                 {ok, Bytes} ->
-                    Hash = binary:encode_hex(crypto:hash(sha256, Bytes), lowercase),
+                    Hash = crypto_kit:sha256_hex(Bytes),
                     Prefix = binary:part(Hash, 0, 32),
                     Suffix = etag_suffix(Enc),
                     ETag = <<$", Prefix/binary, Suffix/binary, $">>,
@@ -335,54 +325,3 @@ content_type(<<".json">>) -> <<"application/json">>;
 content_type(<<".svg">>) -> <<"image/svg+xml">>;
 content_type(<<".png">>) -> <<"image/png">>;
 content_type(_) -> <<"application/octet-stream">>.
-
-validate_rsa_pem(PemBin) when is_binary(PemBin) ->
-    case rs256_sign_pem(PemBin, <<"open-loop-pem-check">>) of
-        {ok, _Sig} -> {ok, nil};
-        {error, Reason} -> {error, Reason}
-    end.
-
-rs256_sign_pem(PemBin, SigningInput) when is_binary(PemBin), is_binary(SigningInput) ->
-    case decode_rsa_private_key(PemBin) of
-        {ok, Key} ->
-            try
-                Sig = public_key:sign(SigningInput, sha256, Key),
-                {ok, Sig}
-            catch
-                Class:Reason ->
-                    {error, iolist_to_binary(io_lib:format("RS256 signing failed: ~p:~p", [Class, Reason]))}
-            end;
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
-decode_rsa_private_key(PemBin) ->
-    try
-        case public_key:pem_decode(PemBin) of
-            [Entry | _] ->
-                Key = public_key:pem_entry_decode(Entry),
-                Tag = case is_tuple(Key) andalso tuple_size(Key) > 0 of
-                    true -> element(1, Key);
-                    false -> invalid
-                end,
-                case Tag of
-                    'RSAPrivateKey' -> {ok, Key};
-                    'PrivateKeyInfo' -> {ok, Key};
-                    _ -> {error, <<"PEM does not contain an RSA private key">>}
-                end;
-            [] ->
-                {error, <<"invalid or empty RSA PEM private key">>}
-        end
-    catch
-        Class:Reason ->
-            {error, iolist_to_binary(io_lib:format("invalid RSA PEM private key: ~p:~p", [Class, Reason]))}
-    end.
-
-parse_rfc3339_ms(Bin) when is_binary(Bin) ->
-    try
-        Ms = calendar:rfc3339_to_system_time(binary_to_list(Bin), [{unit, millisecond}]),
-        {ok, Ms}
-    catch
-        _:_ ->
-            {error, nil}
-    end.

@@ -1,7 +1,6 @@
 //// VcsProvider port: pull request creation, status observation, and automated PR merge.
 
-import gleam/bit_array
-import gleam/crypto
+import crypto_kit
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
@@ -18,6 +17,7 @@ import logging
 import open_loop/github_app.{type GitHubApp}
 import open_loop/model.{type MergeMethod}
 import open_loop/workspace.{type WorkspaceStore}
+import utc_time.{now_ms}
 
 pub type OpenPrSpec {
   OpenPrSpec(
@@ -857,11 +857,8 @@ pub fn dry_run_vcs_provider() -> VcsProvider {
       commit_title,
       _expected_sha,
     ) {
-      let digest =
-        crypto.hash(crypto.Sha256, <<{ repo <> ":" <> commit_title }:utf8>>)
       let sha =
-        bit_array.base16_encode(digest)
-        |> string.lowercase
+        crypto_kit.sha256_hex(<<{ repo <> ":" <> commit_title }:utf8>>)
         |> string.slice(0, 12)
       Ok(MergeSucceeded(sha))
     },
@@ -957,6 +954,3 @@ pub fn parse_rate_limit_retry_sec(msg: String) -> Option(Int) {
       }
   }
 }
-
-@external(erlang, "open_loop_ffi", "now_ms")
-fn now_ms() -> Int

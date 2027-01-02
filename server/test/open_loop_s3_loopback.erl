@@ -436,29 +436,29 @@ await_native_loop(Url, Matches, Left) ->
     end.
 
 await_native_lease(Url, LoopId, Previous) ->
-    {ok, Config} = open_loop_redis_ffi:parse_url(list_to_binary(Url)),
-    {ok, {started, _, Client}} = open_loop_redis_ffi:start(Config, false),
+    {ok, Config} = redis_resp_ffi:parse_url(list_to_binary(Url)),
+    {ok, Client} = redis_resp_ffi:start(Config),
     try await_native_lease(Client, <<"native-smoke:lease:loop:", LoopId/binary>>, Previous, 150)
-    after open_loop_redis_ffi:stop(Client)
+    after redis_resp_ffi:stop(Client)
     end.
 
 await_native_lease(_, _, _, 0) -> error(native_loop_lease_timeout);
 await_native_lease(Client, Key, Previous, Left) ->
-    case open_loop_redis_ffi:command(Client, [<<"GET">>, Key]) of
-        {ok, {text, Token}} when Token =/= Previous -> Token;
+    case redis_resp_ffi:command(Client, [<<"GET">>, Key]) of
+        {ok, {bulk, Token}} when Token =/= Previous -> Token;
         _ -> timer:sleep(50), await_native_lease(Client, Key, Previous, Left - 1)
     end.
 
 flush_redis(Url) ->
-    {ok, Config} = open_loop_redis_ffi:parse_url(list_to_binary(Url)),
-    {ok, {started, _, Client}} = open_loop_redis_ffi:start(Config, false),
+    {ok, Config} = redis_resp_ffi:parse_url(list_to_binary(Url)),
+    {ok, Client} = redis_resp_ffi:start(Config),
     try
         Key = <<"native-smoke:ephemeral">>,
-        {ok, {text, <<"OK">>}} = open_loop_redis_ffi:command(Client, [<<"SET">>, Key, <<"temporary">>, <<"EX">>, <<"300">>]),
-        {ok, {text, <<"OK">>}} = open_loop_redis_ffi:command(Client, [<<"FLUSHALL">>]),
-        {ok, null} = open_loop_redis_ffi:command(Client, [<<"GET">>, Key]),
+        {ok, {simple, <<"OK">>}} = redis_resp_ffi:command(Client, [<<"SET">>, Key, <<"temporary">>, <<"EX">>, <<"300">>]),
+        {ok, {simple, <<"OK">>}} = redis_resp_ffi:command(Client, [<<"FLUSHALL">>]),
+        {ok, null} = redis_resp_ffi:command(Client, [<<"GET">>, Key]),
         ok
-    after open_loop_redis_ffi:stop(Client)
+    after redis_resp_ffi:stop(Client)
     end.
 
 native_broker_ready(Url) ->
